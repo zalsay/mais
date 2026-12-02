@@ -1,0 +1,157 @@
+import type { HubNodeInfo, HubSessionSummary } from '@dsh-hub/protocol'
+
+export type SessionStatusCategory = 'running' | 'pending' | 'error' | 'idle'
+
+export interface ToolCallEntry {
+  readonly callId: string
+  readonly name: string
+  readonly argumentsRaw: string
+  readonly status: 'running' | 'completed' | 'failed'
+  readonly output?: string
+  readonly isError?: boolean
+}
+
+export interface ChatTimelineNode {
+  readonly id: string
+  readonly seq: number
+  readonly role: 'user' | 'assistant' | 'system-notice'
+  readonly time: number
+  readonly text: string
+  readonly reasoning?: string
+  readonly toolCalls?: ToolCallEntry[]
+  readonly isStreaming?: boolean
+  readonly isSteer?: boolean
+  readonly noticeKind?: 'error' | 'max-tokens' | 'compaction'
+}
+
+export interface PendingApproval {
+  readonly rpcId: string
+  readonly approvalId: string
+  readonly sessionId: string
+  readonly toolName: string
+  readonly callId?: string
+  readonly reason?: string
+}
+
+export interface AskQuestionOption {
+  readonly label: string
+  readonly description?: string
+}
+
+export interface AskQuestionItem {
+  readonly id: string
+  readonly question: string
+  readonly header?: string
+  readonly detail?: string
+  readonly options?: readonly AskQuestionOption[]
+  readonly multiSelect?: boolean
+  readonly intent?: { readonly kind: 'plan-review'; readonly approve: string }
+}
+
+export interface PendingQuestion {
+  readonly rpcId: string
+  readonly sessionId: string
+  readonly questions: readonly AskQuestionItem[]
+}
+
+export interface QueuedMessageItem {
+  readonly id: string
+  readonly placement: 'queued' | 'steering' | 'context'
+  readonly text: string
+}
+
+export interface BackgroundJobItem {
+  readonly id: string
+  readonly kind?: string
+  readonly command?: string
+  readonly status: string
+}
+
+export interface TodoEntry {
+  readonly content: string
+  readonly status: 'pending' | 'in_progress' | 'completed'
+}
+
+export interface ModelOptionInfo {
+  readonly provider: string
+  readonly providerName: string
+  readonly model: string
+  readonly modelName: string
+  readonly description?: string
+}
+
+export interface SessionModelsSnapshot {
+  readonly current: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }
+  readonly routable: boolean
+  readonly groups: ReadonlyArray<{
+    readonly id: string
+    readonly name: string
+    readonly models: ReadonlyArray<{ readonly id: string; readonly name: string; readonly description?: string }>
+  }>
+}
+
+export interface AgentPresetItem {
+  readonly id: string
+  readonly name?: string
+  readonly isDefault?: boolean
+  readonly broken?: string
+}
+
+export interface DirectoryListing {
+  readonly path: string
+  readonly ancestors: readonly string[]
+  readonly home: string
+  readonly entries: ReadonlyArray<{ readonly name: string; readonly path: string; readonly hidden?: boolean }>
+}
+
+export interface HubSessionView extends HubSessionSummary {
+  /** Composite UI key `${serverId}::${sessionId}`. */
+  readonly key: string
+  readonly icon: string
+  readonly category: string
+  readonly modelLabel: string
+  readonly summaryText: string
+  readonly stepLabel: string
+  readonly lastError?: string
+  readonly statusCategory: SessionStatusCategory
+  readonly pendingApproval?: PendingApproval
+  readonly pendingQuestion?: PendingQuestion
+  readonly queue: QueuedMessageItem[]
+  readonly jobs: BackgroundJobItem[]
+  readonly todos: TodoEntry[]
+  readonly messages: ChatTimelineNode[]
+  readonly hasMoreHistory: boolean
+  readonly earliestSeq?: number
+  readonly historyLoaded: boolean
+  readonly historyLoading?: boolean
+  readonly historyError?: string
+  readonly models?: SessionModelsSnapshot
+  readonly presets?: ReadonlyArray<{ readonly id: string; readonly name?: string; readonly broken?: string }>
+}
+
+export interface CoordinatorMessage {
+  readonly id: string
+  readonly role: 'user' | 'assistant'
+  readonly text: string
+  readonly badge?: string
+  readonly mentions?: readonly string[]
+  readonly time: number
+}
+
+export interface PublicUserView {
+  readonly username: string
+  readonly displayName: string
+  readonly role: 'admin' | 'user'
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface AuthStatusResponse {
+  readonly authEnabled: boolean
+  readonly userAuthEnabled: boolean
+  readonly hasUsers: boolean
+  readonly requiresLogin: boolean
+  readonly user: PublicUserView | null
+}
+
+export type { HubNodeInfo, HubSessionSummary }

@@ -1,0 +1,102 @@
+import { hostname } from 'node:os'
+import Schema from '@deepseek-ai/schemastery'
+import { sha256Hex, type TokenDigestEntry } from '@dsh-hub/protocol'
+
+export interface AcpNodePluginConfig {
+  /** Mais URL for reverse registration (e.g. https://pie.meetlife.com.cn/dsh-hub). */
+  hubUrl?: string
+  /** API Key issued by Mais when adding the node (server assigns nodeId upon registration). */
+  apiKey?: string
+  /** Optional deprecated alias for apiKey (hidden from plugin UI). */
+  hubToken?: string
+  /** Optional nodeId for standalone forward mode (hidden in UI; Hub issues nodeId in reverse mode). */
+  nodeId?: string
+  /** Optional displayName for standalone forward mode (hidden in UI; Hub issues displayName in reverse mode). */
+  displayName?: string
+  /** Attach the forward ACP WebSocket upgrade route onto ctx.webServer if available. */
+  mountOnWebServer?: boolean
+  /** Path for forward ACP WebSocket upgrades (default '/acp'). */
+  listenPath?: string
+  /** Standalone HTTP/WS bind host when not relying solely on ctx.webServer or reverse tunnel. */
+  listenHost?: string
+  /** Standalone HTTP/WS bind port (0 for ephemeral). */
+  listenPort?: number
+  /** Pre-hashed SHA-256 bearer token entries for authenticating incoming Hub connections. */
+  tokenDigests?: TokenDigestEntry[]
+  /** Optional plaintext tokens (hashed immediately in memory at plugin boot; prefer tokenDigests). */
+  tokens?: Array<{ id: string; token: string }>
+  /** Initial reconnect delay in milliseconds for reverse tunnel (default 1000). */
+  reconnectMinMs?: number
+  /** Maximum reconnect delay in milliseconds for reverse tunnel (default 30000). */
+  reconnectMaxMs?: number
+  /** Maximum WebSocket JSON-RPC message size in bytes (default 32 MiB). */
+  maxWsMessageBytes?: number
+}
+
+export const Config: Schema<AcpNodePluginConfig> = Schema.object({
+  hubUrl: Schema.string().description('Mais 服务地址（例如 https://pie.meetlife.com.cn/dsh-hub），填写后将主动向 Mais 注册并建立授信连接'),
+  apiKey: Schema.string().role('secret').description('在 Mais 添加节点时签发的 API Key（nodeId 由 Mais 服务端自动下发）'),
+  mountOnWebServer: Schema.boolean().default(false).description('正向模式：是否挂载到 dsh 内置 WebServer（内网反向连接 Mais 时保持关闭）'),
+  listenPath: Schema.string().default('/acp').description('正向模式：WebSocket 监听路径'),
+  listenHost: Schema.string().description('正向模式（可选）：独立监听地址'),
+  listenPort: Schema.number().description('正向模式（可选）：独立监听端口'),
+  tokens: Schema.array(Schema.object({
+    id: Schema.string().required(),
+    token: Schema.string().role('secret').required(),
+  })).description('正向模式（可选）：入站鉴权 Token'),
+  tokenDigests: Schema.array(Schema.object({
+    id: Schema.string().required(),
+    sha256: Schema.string().required(),
+  })).hidden(),
+  nodeId: Schema.string().hidden(),
+  displayName: Schema.string().hidden(),
+  hubToken: Schema.string().role('secret').hidden(),
+  reconnectMinMs: Schema.number().default(1000).description('反向隧道最小重连间隔（毫秒）'),
+  reconnectMaxMs: Schema.number().default(30000).description('反向隧道最大重连间隔（毫秒）'),
+  maxWsMessageBytes: Schema.number().default(32 * 1024 * 1024).description('WebSocket 单消息最大字节数'),
+})
+
+export interface ResolvedNodeConfig {
+  nodeId: string
+  displayName: string
+  readonly mountOnWebServer: boolean
+  readonly listenPath: string
+  readonly listenHost?: string
+  readonly listenPort?: number
+  readonly tokenDigests: readonly TokenDigestEntry[]
+  readonly hubUrl?: string
+  readonly apiKey?: string
+  readonly hubToken?: string
+  readonly reconnectMinMs: number
+  readonly reconnectMaxMs: number
+  readonly maxWsMessageBytes: number
+}
+
+/** Normalize raw plugin config and convert any plaintext tokens to SHA-256 digests. */
+export function resolveNodeConfig(raw: AcpNodePluginConfig): ResolvedNodeConfig {
+  const host = hostname()
+  const digests: TokenDigestEntry[] = [
+    ...(raw.tokenDigests ?? []),
+    ...(raw.tokens ?? []).map(entry => ({ id: entry.id, sha256: sha256Hex(entry.token) })),
+  ]
+  const path = (raw.listenPath ?? '/acp').startsWith('/')
+    ? (raw.listenPath ?? '/acp')
+    : `/${raw.listenPath}`
+  const apiKey = raw.apiKey?.trim() || raw.hubToken?.trim() || undefined
+
+  return {
+    nodeId: raw.nodeId?.trim() || host,
+    displayName: raw.displayName?.trim() || raw.nodeId?.trim() || host,
+    mountOnWebServer: raw.mountOnWebServer ?? false,
+    listenPath: path,
+    listenHost: raw.listenHost,
+    listenPort: raw.listenPort,
+    tokenDigests: digests,
+    hubUrl: raw.hubUrl?.trim() || undefined,
+    apiKey,
+    hubToken: apiKey,
+    reconnectMinMs: Math.max(200, raw.reconnectMinMs ?? 1000),
+    reconnectMaxMs: Math.max(1000, raw.reconnectMaxMs ?? 30000),
+    maxWsMessageBytes: raw.maxWsMessageBytes ?? 32 * 1024 * 1024,
+  }
+}

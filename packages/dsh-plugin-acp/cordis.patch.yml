@@ -1,0 +1,8 @@
+- insert:
+    - id: acp-node
+      name: '@dsh-hub/dsh-plugin-acp'
+      config:
+        mountOnWebServer: false
+        listenPath: /acp
+        reconnectMinMs: 1000
+        reconnectMaxMs: 30000

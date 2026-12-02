@@ -1,0 +1,370 @@
+import type { ApiKeyInfo, CoordinatorEvent, HubDownlinkEvent, HubNodeInfo, HubSessionSummary } from '@dsh-hub/protocol'
+import type { AuthStatusResponse, PublicUserView } from '../types.js'
+
+export interface HubClientConfig {
+  baseUrl: string
+  token: string
+}
+
+export interface RpcEnvelope {
+  readonly rpcId: string
+  readonly result:
+    | { readonly ok: true; readonly value: unknown }
+    | { readonly ok: false; readonly error: { readonly code: string; readonly message: string; readonly details?: unknown } }
+}
+
+export class HubApiError extends Error {
+  readonly status: number
+  readonly code?: string
+
+  constructor(status: number, message: string, code?: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+export function resolveEffectiveBaseUrl(explicitBaseUrl: string): string {
+  const trimmed = explicitBaseUrl.replace(/\/+$/, '')
+  if (trimmed) return trimmed
+  if (typeof location === 'undefined') return ''
+  const pathname = location.pathname
+  const baseDir = pathname.endsWith('/')
+    ? pathname.slice(0, -1)
+    : pathname.replace(/\/[^/]*$/, '')
+  return baseDir === '' || baseDir === '/' ? '' : baseDir
+}
+
+export class HubClient {
+  private baseUrl: string
+  private token: string
+
+  constructor(
+    config: HubClientConfig,
+    private readonly onNodeOffline?: (serverId: string) => void,
+    private readonly onAuthExpired?: () => void,
+  ) {
+    this.baseUrl = config.baseUrl.replace(/\/+$/, '')
+    this.token = config.token
+  }
+
+  updateConfig(config: HubClientConfig): void {
+    this.baseUrl = config.baseUrl.replace(/\/+$/, '')
+    this.token = config.token
+  }
+
+  private headers(extra?: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = { ...extra }
+    if (this.token) {
+      out['authorization'] = `Bearer ${this.token}`
+    }
+    return out
+  }
+
+  private url(path: string): string {
+    return `${resolveEffectiveBaseUrl(this.baseUrl)}${path}`
+  }
+
+  private async request(path: string, init?: RequestInit): Promise<Response> {
+    const url = this.url(path)
+    const token = this.token
+    const res = await fetch(url, {
+      credentials: 'include',
+      ...init,
+      headers: this.headers(init?.headers as Record<string, string> | undefined),
+    })
+    if (
+      res.status === 401
+      && token === this.token && url === this.url(path)
+      && !['/api/auth/login', '/api/auth/setup', '/api/auth/logout'].includes(path)
+    ) {
+      this.onAuthExpired?.()
+    }
+    return res
+  }
+
+  private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+    const res = await this.request(path, init)
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({})) as { error?: string; message?: string }
+      throw new HubApiError(res.status, body.message || body.error || res.statusText, body.error)
+    }
+    return res.json() as Promise<T>
+  }
+
+  async checkHealth(): Promise<{ status: string }> {
+    return this.requestJson('/healthz')
+  }
+
+  async fetchAuthStatus(): Promise<AuthStatusResponse> {
+    return this.requestJson('/api/auth/status')
+  }
+
+  async setupAdmin(payload: { username: string; password: string; displayName?: string }): Promise<{ token: string; user: PublicUserView }> {
+    return this.requestJson('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async login(payload: { username: string; password: string }): Promise<{ token: string; user: PublicUserView }> {
+    return this.requestJson('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async logout(): Promise<void> {
+    await this.requestJson('/api/auth/logout', { method: 'POST' })
+  }
+
+  async changePassword(payload: { currentPassword: string; newPassword: string }): Promise<void> {
+    await this.requestJson('/api/auth/change-password', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async listUsers(): Promise<PublicUserView[]> {
+    const data = await this.requestJson<{ users: PublicUserView[] }>('/api/auth/users')
+    return data.users
+  }
+
+  async createUser(payload: { username: string; password: string; displayName?: string; role: 'admin' | 'user' }): Promise<PublicUserView> {
+    const data = await this.requestJson<{ user: PublicUserView }>('/api/auth/users', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    return data.user
+  }
+
+  async deleteUser(username: string): Promise<void> {
+    await this.requestJson(`/api/auth/users/${encodeURIComponent(username)}`, {
+      method: 'DELETE',
+    })
+  }
+
+  async fetchNodes(): Promise<HubNodeInfo[]> {
+    const data = await this.requestJson<{ nodes: HubNodeInfo[] }>('/api/nodes')
+    return data.nodes
+  }
+
+  async addForwardNode(payload: {
+    serverId: string
+    displayName?: string
+    url: string
+    token: string
+    tags?: string[]
+  }): Promise<HubNodeInfo> {
+    const data = await this.requestJson<{ node: HubNodeInfo }>('/api/nodes', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    return data.node
+  }
+
+  async renameNode(serverId: string, displayName: string): Promise<HubNodeInfo> {
+    const data = await this.requestJson<{ node: HubNodeInfo }>(`/api/nodes/${encodeURIComponent(serverId)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ displayName }),
+    })
+    return data.node
+  }
+
+  async removeNode(serverId: string): Promise<void> {
+    await this.requestJson(`/api/nodes/${encodeURIComponent(serverId)}`, {
+      method: 'DELETE',
+    })
+  }
+
+  async revokeNodeTrust(serverId: string): Promise<void> {
+    await this.requestJson(`/api/nodes/${encodeURIComponent(serverId)}/revoke-trust`, {
+      method: 'POST',
+    })
+  }
+
+  async listApiKeys(): Promise<{ keys: ApiKeyInfo[]; configKeyCount: number; fileEnabled: boolean }> {
+    return this.requestJson('/api/api-keys')
+  }
+
+  async createApiKey(payload: { name: string; displayName?: string; tags?: string[] }): Promise<{ apiKey: string; info: ApiKeyInfo }> {
+    return this.requestJson('/api/api-keys', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async deleteApiKey(id: string): Promise<void> {
+    await this.requestJson(`/api/api-keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  }
+
+  async fetchSessions(): Promise<{ items: HubSessionSummary[]; errors: Array<{ serverId: string; message: string }> }> {
+    return this.requestJson('/api/sessions')
+  }
+
+  async runCoordinator(text: string, onEvent: (event: CoordinatorEvent) => void, signal: AbortSignal): Promise<void> {
+    const res = await this.request('/api/coordinator/turn', {
+      method: 'POST', signal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({})) as { error?: string; message?: string }
+      throw new HubApiError(res.status, body.message || '主 Agent 暂不可用。', body.error)
+    }
+    if (!res.body || !res.headers.get('content-type')?.includes('application/x-ndjson')) throw new Error('主 Agent 返回了无效的流。')
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    try {
+      for (;;) {
+        const next = await reader.read()
+        if (next.done) throw new Error('主 Agent 连接中断，未收到本轮结果。')
+        buffer += decoder.decode(next.value, { stream: true })
+        if (buffer.length > 256_000) throw new Error('主 Agent 响应超过限制。')
+        let end: number
+        while ((end = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, end)
+          buffer = buffer.slice(end + 1)
+          const event = JSON.parse(line) as CoordinatorEvent
+          if (event.type === 'error') throw new Error(event.message)
+          if (event.type === 'done') return
+          onEvent(event)
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {})
+      reader.releaseLock()
+    }
+  }
+
+  async callRpc<T = unknown>(serverId: string, method: string, payload: unknown = {}): Promise<T> {
+    const res = await this.requestJson<RpcEnvelope>(`/api/nodes/${encodeURIComponent(serverId)}/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ method, payload }),
+    }).catch((error: unknown) => {
+      if (error instanceof HubApiError && error.status === 503 && error.code === 'node_offline') {
+        this.onNodeOffline?.(serverId)
+      }
+      throw error
+    })
+    if (!res.result.ok) {
+      throw new HubApiError(400, res.result.error.message, res.result.error.code)
+    }
+    return res.result.value as T
+  }
+
+  async callTypert<T = unknown>(serverId: string, endpoint: string, args: Record<string, unknown> = {}): Promise<T> {
+    const res = await this.requestJson<{ ok: boolean; value?: T; error?: { code: string; message: string } }>(
+      `/api/nodes/${encodeURIComponent(serverId)}/typert`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ endpoint, args }),
+      },
+    )
+    if (!res.ok) {
+      throw new HubApiError(400, res.error?.message ?? 'Typert error', res.error?.code)
+    }
+    return res.value as T
+  }
+
+  async respond(
+    serverId: string,
+    rpcId: string,
+    kind: 'approval' | 'question',
+    payload: unknown,
+  ): Promise<void> {
+    await this.requestJson(`/api/nodes/${encodeURIComponent(serverId)}/respond`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ rpcId, kind, payload }),
+    })
+  }
+
+  async downloadSessionExport(serverId: string, sessionId: string): Promise<void> {
+    const res = await this.request(`/api/nodes/${encodeURIComponent(serverId)}/session.export?sessionId=${encodeURIComponent(sessionId)}`)
+    if (!res.ok) {
+      throw new HubApiError(res.status, `Export failed: ${res.statusText}`)
+    }
+    const blob = await res.blob()
+    const href = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = href
+    link.download = `${serverId}-${sessionId}.zip`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(href)
+  }
+
+  connectEvents(
+    onEvent: (event: HubDownlinkEvent) => void,
+    onStateChange: (connected: boolean) => void,
+    onUnexpectedDisconnect?: () => void,
+  ): () => void {
+    let closed = false
+    let ws: WebSocket | undefined
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+
+    const buildWsUrl = (): string => {
+      const effective = resolveEffectiveBaseUrl(this.baseUrl)
+      const origin = /^https?:\/\//i.test(effective)
+        ? effective.replace(/^http/i, 'ws')
+        : `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}${effective}`
+      const qs = this.token ? `?token=${encodeURIComponent(this.token)}` : ''
+      return `${origin}/api/events${qs}`
+    }
+
+    const open = (): void => {
+      if (closed) return
+      let opened = false
+      ws = new WebSocket(buildWsUrl())
+      ws.addEventListener('open', () => {
+        if (closed) return
+        opened = true
+        onStateChange(true)
+      })
+      ws.addEventListener('message', (msg) => {
+        if (closed) return
+        try {
+          const parsed = JSON.parse(String(msg.data)) as HubDownlinkEvent
+          onEvent(parsed)
+        } catch {
+          // Ignore malformed frame
+        }
+      })
+      ws.addEventListener('close', () => {
+        if (closed) return
+        onStateChange(false)
+        if (opened) {
+          onUnexpectedDisconnect?.()
+        }
+        if (!closed) {
+          reconnectTimer = setTimeout(open, 2000)
+        }
+      })
+      ws.addEventListener('error', () => {
+        if (!closed) onStateChange(false)
+      })
+    }
+
+    open()
+
+    return () => {
+      closed = true
+      if (reconnectTimer) clearTimeout(reconnectTimer)
+      ws?.close()
+    }
+  }
+}

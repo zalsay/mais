@@ -1,0 +1,890 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { PassThrough } from 'node:stream'
+import { extname, join, normalize, resolve } from 'node:path'
+import websocket from '@fastify/websocket'
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
+import { z } from 'zod'
+import {
+  extractApiKey,
+  extractBearerToken,
+  HUB_NODE_ENDPOINTS,
+  NODE_HEADERS,
+  verifyTokenAgainstDigests,
+  type CoordinatorEvent,
+  type DshRespondExtParams,
+  type HubDownlinkEvent,
+  type TokenDigestEntry,
+  type WebSocketLike,
+} from '@dsh-hub/protocol'
+import { ApiKeyStore, type VerifiedApiKeyPrincipal } from './api-key-store.js'
+import type { HubServerConfig } from './config.js'
+import { CoordinatorError } from './coordinator.js'
+import { createCoordinator } from './coordinator-runtime.js'
+import type { AcpNodeConnection } from './node-connection.js'
+import { NodeRegistry } from './node-registry.js'
+import type { PersistedTrustedNodeRecord } from './node-store.js'
+import { AuthSessionManager, UserStore, type AuthSession, type PublicUserView } from './user-store.js'
+
+const SESSION_COOKIE_NAME = 'dsh_hub_session'
+
+const setupBodySchema = z.object({
+  username: z.string().min(2),
+  password: z.string().min(4),
+  displayName: z.string().optional(),
+})
+
+const loginBodySchema = z.object({
+  username: z.string().min(1),
+  password: z.string().min(1),
+})
+
+const createUserBodySchema = z.object({
+  username: z.string().min(2),
+  password: z.string().min(4),
+  displayName: z.string().optional(),
+  role: z.enum(['admin', 'user']).default('user'),
+})
+
+const changePasswordBodySchema = z.object({
+  currentPassword: z.string().min(1),
+  newPassword: z.string().min(4),
+})
+
+const createApiKeyBodySchema = z.object({
+  name: z.string().min(1),
+  displayName: z.string().min(1).optional(),
+  tags: z.array(z.string()).optional(),
+})
+
+const nodeRegisterBodySchema = z.object({
+  pluginVersion: z.string().optional(),
+})
+
+const addNodeBodySchema = z.object({
+  serverId: z.string().min(1),
+  displayName: z.string().min(1).optional(),
+  url: z.string().url(),
+  token: z.string().min(1).default(''),
+  tags: z.array(z.string()).optional(),
+})
+
+const renameNodeBodySchema = z.object({
+  displayName: z.string().trim().min(1).max(100),
+})
+
+const rpcBodySchema = z.object({
+  method: z.string().min(1),
+  payload: z.unknown().default({}),
+  rpcId: z.string().optional(),
+})
+
+const typertBodySchema = z.object({
+  endpoint: z.string().min(1),
+  args: z.record(z.string(), z.unknown()).optional(),
+})
+
+const respondBodySchema = z.object({
+  rpcId: z.string().min(1),
+  kind: z.enum(['approval', 'question']),
+  payload: z.unknown(),
+})
+
+function headerString(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value
+}
+
+function parseSessionCookie(cookieHeader: string | string[] | undefined): string | undefined {
+  const raw = headerString(cookieHeader)
+  if (!raw) return undefined
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx <= 0) continue
+    const key = part.slice(0, idx).trim()
+    if (key === SESSION_COOKIE_NAME) {
+      return decodeURIComponent(part.slice(idx + 1).trim())
+    }
+  }
+  return undefined
+}
+
+function extractCallerToken(request: FastifyRequest, allowQueryToken = false): string | undefined {
+  const queryToken = allowQueryToken
+    ? (request.query as { token?: string } | undefined)?.token
+    : undefined
+  return extractBearerToken(request.headers.authorization)
+    ?? queryToken
+    ?? parseSessionCookie(request.headers.cookie)
+}
+
+function authenticateNodeApiKey(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  apiKeyStore: ApiKeyStore,
+  configDigests: readonly TokenDigestEntry[],
+): VerifiedApiKeyPrincipal | undefined {
+  const rawKey = extractApiKey(request.headers)
+  const matched = apiKeyStore.verifyKey(rawKey, configDigests)
+  if (!matched) {
+    void reply.code(401).send({
+      error: 'invalid_api_key',
+      message: '无效或缺失 API Key，无法完成节点注册',
+    })
+    return undefined
+  }
+  return matched
+}
+
+function authenticateWebCaller(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  config: HubServerConfig,
+  userStore: UserStore,
+  sessionManager: AuthSessionManager,
+  allowQueryToken = false,
+): { readonly ok: true; readonly session?: AuthSession } | { readonly ok: false } {
+  const token = extractCallerToken(request, allowQueryToken)
+
+  if (token && config.webTokenDigests.length > 0 && verifyTokenAgainstDigests(token, config.webTokenDigests)) {
+    return { ok: true }
+  }
+
+  if (userStore.enabled) {
+    const session = sessionManager.verify(token)
+    if (session && userStore.getUser(session.username)) {
+      return { ok: true, session }
+    }
+    void reply.code(401).send({ error: 'unauthorized' })
+    return { ok: false }
+  }
+
+  if (config.webTokenDigests.length === 0) {
+    return { ok: true }
+  }
+
+  void reply.code(401).send({ error: 'unauthorized' })
+  return { ok: false }
+}
+
+function setSessionCookie(reply: FastifyReply, token: string): void {
+  void reply.header(
+    'set-cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}`,
+  )
+}
+
+function clearSessionCookie(reply: FastifyReply): void {
+  void reply.header(
+    'set-cookie',
+    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+  )
+}
+
+function requireOnlineConnection(
+  registry: NodeRegistry,
+  serverId: string,
+  reply: FastifyReply,
+): AcpNodeConnection | undefined {
+  const info = registry.getNodeInfo(serverId)
+  if (!info) {
+    void reply.code(404).send({ error: 'node_not_found', serverId })
+    return undefined
+  }
+  const conn = registry.getConnection(serverId)
+  if (!conn) {
+    void reply.code(503).send({ error: 'node_offline', serverId, status: info.status })
+    return undefined
+  }
+  return conn
+}
+
+interface UiSubscriptionFilter {
+  serverIds?: Set<string>
+  sessionIds?: Set<string>
+}
+
+function matchesUiFilter(event: HubDownlinkEvent, filter: UiSubscriptionFilter): boolean {
+  if (event.channel === 'hub') return true
+  if (filter.serverIds && !filter.serverIds.has(event.serverId)) return false
+  if (filter.sessionIds && (event.channel === 'mux' || event.channel === 'acp')) {
+    const sid = event.channel === 'acp'
+      ? event.notification.sessionId
+      : (event.frame['sessionId'] as string | undefined)
+    if (sid && !filter.sessionIds.has(sid)) return false
+  }
+  return true
+}
+
+export async function buildHubApp(
+  config: HubServerConfig,
+  registry: NodeRegistry = new NodeRegistry(config),
+): Promise<{
+  readonly app: FastifyInstance
+  readonly registry: NodeRegistry
+  readonly userStore: UserStore
+  readonly apiKeyStore: ApiKeyStore
+}> {
+  const coordinator = config.coordinator ? createCoordinator(config.coordinator, registry) : undefined
+  const userStore = new UserStore(config.usersFile)
+  const apiKeyStore = new ApiKeyStore(config.apiKeysFile)
+  const sessionManager = new AuthSessionManager()
+  const verifiedWsKeyMap = new WeakMap<FastifyRequest, VerifiedApiKeyPrincipal>()
+  const verifiedTrustedSocketMap = new WeakMap<FastifyRequest, PersistedTrustedNodeRecord>()
+  const app = Fastify({
+    logger: false,
+    bodyLimit: config.maxHttpBodyBytes,
+  })
+
+  await app.register(websocket, {
+    options: { maxPayload: config.maxWsMessageBytes },
+  })
+
+  app.addHook('onClose', async () => {
+    await registry.closeAll()
+  })
+
+  app.addHook('preClose', async () => { coordinator?.close() })
+
+  app.post('/api/coordinator/turn', { bodyLimit: 100_000 }, async (request, reply) => {
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return
+    if (!coordinator) return reply.code(503).send({ error: 'coordinator_unconfigured', message: '主 Agent 未配置。' })
+    const owner = auth.session && userStore.getUser(auth.session.username)
+    if (!owner) return reply.code(403).send({ error: 'user_session_required', message: '请使用个人账户登录主 Agent。' })
+    const input = z.object({ text: z.string().trim().min(1).max(16000) }).safeParse(request.body)
+    if (!input.success) return reply.code(400).send({ error: 'invalid_request', message: '请输入 1–16000 字符的消息。' })
+
+    const output = new PassThrough()
+    const abort = new AbortController()
+    let bytes = 0
+    const emit = (event: CoordinatorEvent) => {
+      if (output.destroyed) return
+      const line = JSON.stringify(event) + '\n'
+      bytes += Buffer.byteLength(line)
+      if (bytes > 256_000 || output.writableLength > 64_000) {
+        abort.abort()
+        output.destroy()
+        return
+      }
+      output.write(line)
+    }
+    let running: Promise<void>
+    try {
+      running = coordinator.start(JSON.stringify([owner.username, owner.createdAt]), input.data.text, emit, abort.signal)
+    } catch (error) {
+      if (error instanceof CoordinatorError) return reply.code(error.status).send({ error: 'coordinator_unavailable', message: error.message })
+      throw error
+    }
+    // A browser reload may discard its stream, but must not discard the DSH context.
+    const cancel = () => output.destroy()
+    reply.raw.once('close', cancel)
+    void running.then(
+      () => emit({ type: 'done' }),
+      error => emit({ type: 'error', message: error instanceof Error && error.message.startsWith('主 Agent') ? error.message : '主 Agent 未能完成本轮，已保留未丢失的会话。' }),
+    ).finally(() => output.end())
+    return reply.header('cache-control', 'no-store').header('x-accel-buffering', 'no')
+      .type('application/x-ndjson; charset=utf-8').send(output)
+  })
+
+  app.get('/healthz', async () => ({ status: 'ok' }))
+  app.get('/readyz', async () => {
+    const nodes = registry.listNodes()
+    return {
+      status: 'ready',
+      nodeCount: nodes.length,
+      onlineCount: nodes.filter(n => n.status === 'online').length,
+    }
+  })
+
+  // ---- Authentication & YAML User Management ----
+
+  app.get('/api/auth/status', async (request) => {
+    const token = extractCallerToken(request, false)
+    const session = userStore.enabled ? sessionManager.verify(token) : undefined
+    const user: PublicUserView | undefined = session ? userStore.getUser(session.username) : undefined
+    const hasUsers = userStore.enabled ? userStore.hasUsers() : false
+    const authEnabled = userStore.enabled || config.webTokenDigests.length > 0
+    return {
+      authEnabled,
+      userAuthEnabled: userStore.enabled,
+      hasUsers,
+      requiresLogin: userStore.enabled || config.webTokenDigests.length > 0,
+      user: user ?? null,
+    }
+  })
+
+  app.post('/api/auth/setup', async (request, reply) => {
+    if (!userStore.enabled) {
+      return reply.code(400).send({ error: 'user_auth_disabled' })
+    }
+    if (userStore.hasUsers()) {
+      return reply.code(403).send({ error: 'already_initialized' })
+    }
+    const parsed = setupBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    try {
+      const user = userStore.createUser({
+        username: parsed.data.username,
+        password: parsed.data.password,
+        displayName: parsed.data.displayName,
+        role: 'admin',
+      })
+      const { token } = sessionManager.issue(user)
+      setSessionCookie(reply, token)
+      return { token, user }
+    } catch (error) {
+      return reply.code(400).send({
+        error: 'setup_failed',
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  })
+
+  app.post('/api/auth/login', async (request, reply) => {
+    if (!userStore.enabled) {
+      return reply.code(400).send({ error: 'user_auth_disabled' })
+    }
+    const parsed = loginBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    const user = userStore.authenticate(parsed.data.username, parsed.data.password)
+    if (!user) {
+      return reply.code(401).send({ error: 'invalid_credentials', message: '用户名或密码错误' })
+    }
+    const { token } = sessionManager.issue(user)
+    setSessionCookie(reply, token)
+    return { token, user }
+  })
+
+  app.post('/api/auth/logout', async (request, reply) => {
+    const token = extractCallerToken(request, false)
+    sessionManager.revoke(token)
+    clearSessionCookie(reply)
+    return { ok: true }
+  })
+
+  app.post('/api/auth/change-password', async (request, reply) => {
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return
+    if (!auth.session) {
+      return reply.code(403).send({ error: 'user_session_required' })
+    }
+    const parsed = changePasswordBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    try {
+      userStore.changePassword(auth.session.username, parsed.data.currentPassword, parsed.data.newPassword)
+      return { ok: true }
+    } catch (error) {
+      return reply.code(400).send({
+        error: 'password_change_failed',
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  })
+
+  app.get('/api/auth/users', async (request, reply) => {
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return
+    if (!userStore.enabled) return { users: [] }
+    if (auth.session && auth.session.role !== 'admin') {
+      return reply.code(403).send({ error: 'forbidden' })
+    }
+    return { users: userStore.listUsers() }
+  })
+
+  app.post('/api/auth/users', async (request, reply) => {
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return
+    if (!userStore.enabled) {
+      return reply.code(400).send({ error: 'user_auth_disabled' })
+    }
+    if (auth.session && auth.session.role !== 'admin') {
+      return reply.code(403).send({ error: 'forbidden' })
+    }
+    const parsed = createUserBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    try {
+      const user = userStore.createUser(parsed.data)
+      return { user }
+    } catch (error) {
+      return reply.code(400).send({
+        error: 'create_user_failed',
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  })
+
+  app.delete<{ Params: { username: string } }>('/api/auth/users/:username', async (request, reply) => {
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return
+    if (!userStore.enabled) {
+      return reply.code(400).send({ error: 'user_auth_disabled' })
+    }
+    if (auth.session && auth.session.role !== 'admin') {
+      return reply.code(403).send({ error: 'forbidden' })
+    }
+    try {
+      const deleted = userStore.deleteUser(request.params.username)
+      if (!deleted) return reply.code(404).send({ error: 'user_not_found' })
+      sessionManager.revokeUser(request.params.username)
+      return { deleted: true }
+    } catch (error) {
+      return reply.code(400).send({
+        error: 'delete_user_failed',
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  })
+
+  // ---- API Key management endpoints (used by Web UI admins for node registration) ----
+
+  app.get('/api/api-keys', async (request, reply) => {
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return
+    if (auth.session && auth.session.role !== 'admin') {
+      return reply.code(403).send({ error: 'forbidden' })
+    }
+    return {
+      keys: apiKeyStore.listKeys(),
+      configKeyCount: config.apiKeyDigests.length,
+      fileEnabled: apiKeyStore.enabled,
+    }
+  })
+
+  app.post('/api/api-keys', async (request, reply) => {
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return
+    if (!apiKeyStore.enabled) {
+      return reply.code(400).send({ error: 'api_keys_file_disabled', message: '未配置 apiKeysFile，无法持久化生成 API Key' })
+    }
+    if (auth.session && auth.session.role !== 'admin') {
+      return reply.code(403).send({ error: 'forbidden' })
+    }
+    const parsed = createApiKeyBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    try {
+      return apiKeyStore.createKey({
+        name: parsed.data.name,
+        displayName: parsed.data.displayName,
+        tags: parsed.data.tags,
+        createdBy: auth.session?.username,
+      })
+    } catch (error) {
+      return reply.code(400).send({
+        error: 'create_api_key_failed',
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  })
+
+  app.delete<{ Params: { id: string } }>('/api/api-keys/:id', async (request, reply) => {
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return
+    if (!apiKeyStore.enabled) {
+      return reply.code(400).send({ error: 'api_keys_file_disabled' })
+    }
+    if (auth.session && auth.session.role !== 'admin') {
+      return reply.code(403).send({ error: 'forbidden' })
+    }
+    const deleted = apiKeyStore.deleteKey(request.params.id)
+    if (!deleted) return reply.code(404).send({ error: 'api_key_not_found' })
+    return { deleted: true }
+  })
+
+  // ---- Node registration (API Key -> Server-issued nodeId & Trusted Connection) ----
+
+  app.post(HUB_NODE_ENDPOINTS.register, async (request, reply) => {
+    const keyPrincipal = authenticateNodeApiKey(request, reply, apiKeyStore, config.apiKeyDigests)
+    if (!keyPrincipal) return
+
+    const parsed = nodeRegisterBodySchema.safeParse(request.body ?? {})
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    return registry.issueTrustedConnection({
+      serverId: keyPrincipal.nodeId,
+      displayName: keyPrincipal.displayName,
+      apiKeyId: keyPrincipal.id,
+      tags: keyPrincipal.tags,
+      remoteAddress: request.ip,
+    })
+  })
+
+  app.get(HUB_NODE_ENDPOINTS.connect, {
+    websocket: true,
+    preValidation: async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization)
+      const trustId = headerString(request.headers[NODE_HEADERS.trustId])?.trim()
+      const serverId = headerString(request.headers[NODE_HEADERS.nodeId])?.trim()
+      const record = registry.authenticateTrustedSocket({
+        connectionToken: token,
+        trustId,
+        serverId,
+      })
+      if (!record) {
+        return reply.code(401).send({ error: 'untrusted_connection', message: '无效或已撤销的授信连接，请使用 API Key 重新注册' })
+      }
+      verifiedTrustedSocketMap.set(request, record)
+    },
+  }, (socket, request) => {
+    const record = verifiedTrustedSocketMap.get(request)
+    if (!record) {
+      socket.close(1008, 'Untrusted connection')
+      return
+    }
+    void registry.acceptTrustedReverseSocket(
+      record.serverId,
+      record.displayName,
+      request.ip,
+      socket as unknown as WebSocketLike,
+    ).catch(() => {
+      // Registry records error and closes socket on initialize failure
+    })
+  })
+
+  app.get(HUB_NODE_ENDPOINTS.register, {
+    websocket: true,
+    preValidation: async (request, reply) => {
+      const keyPrincipal = authenticateNodeApiKey(request, reply, apiKeyStore, config.apiKeyDigests)
+      if (!keyPrincipal) return reply
+      verifiedWsKeyMap.set(request, keyPrincipal)
+    },
+  }, (socket, request) => {
+    const keyPrincipal = verifiedWsKeyMap.get(request)
+    if (!keyPrincipal) {
+      socket.close(1008, 'Unauthorized')
+      return
+    }
+    void registry.acceptReverseSocket(
+      keyPrincipal.nodeId,
+      keyPrincipal.displayName,
+      socket as unknown as WebSocketLike,
+      { apiKeyId: keyPrincipal.id, remoteAddress: request.ip },
+    ).catch(() => {
+      // Registry records error and closes socket on initialize failure
+    })
+  })
+
+  // ---- Unified Web UI endpoints ----
+
+  app.get('/api/nodes', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    return { nodes: registry.listNodes() }
+  })
+
+  app.post('/api/nodes', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    const parsed = addNodeBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    const node = registry.registerForwardNode(parsed.data)
+    return { node }
+  })
+
+  app.post<{ Params: { serverId: string } }>('/api/nodes/:serverId/revoke-trust', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    const revoked = registry.revokeTrust(request.params.serverId)
+    if (!revoked) return reply.code(404).send({ error: 'trusted_node_not_found' })
+    return { revoked: true }
+  })
+
+  app.patch<{ Params: { serverId: string } }>('/api/nodes/:serverId', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    const parsed = renameNodeBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    const node = registry.renameNode(request.params.serverId, parsed.data.displayName)
+    if (!node) return reply.code(404).send({ error: 'node_not_found' })
+    if (apiKeyStore.enabled) {
+      apiKeyStore.renameByNodeId(request.params.serverId, parsed.data.displayName)
+    }
+    return { node }
+  })
+
+  app.delete<{ Params: { serverId: string } }>('/api/nodes/:serverId', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    const removed = registry.removeNode(request.params.serverId)
+    if (!removed) return reply.code(404).send({ error: 'node_not_found' })
+    return { removed: true }
+  })
+
+  app.get('/api/sessions', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    return registry.listAllSessions()
+  })
+
+  app.post<{ Params: { serverId: string } }>('/api/nodes/:serverId/rpc', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    const conn = requireOnlineConnection(registry, request.params.serverId, reply)
+    if (!conn) return
+
+    const parsed = rpcBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+
+    if (parsed.data.method === 'session.prompt') {
+      const sessionId = (parsed.data.payload as { sessionId?: unknown } | null)?.sessionId
+      if (typeof sessionId === 'string' && conn.hasCoordinatorPrompt(sessionId)) {
+        return reply.code(409).send({ error: 'session_busy', message: '该子会话正在执行主 Agent 的任务。' })
+      }
+    }
+
+    const rpcId = parsed.data.rpcId ?? randomUUID()
+    if (conn.isDshNode) {
+      return conn.callDshRpc(parsed.data.method, parsed.data.payload, rpcId)
+    }
+
+    // Standard pure-ACP node fallback for core session operations
+    const result = await translateRpcToStandardAcp(conn, parsed.data.method, parsed.data.payload)
+    return { rpcId, result }
+  })
+
+  app.post<{ Params: { serverId: string } }>('/api/nodes/:serverId/typert', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    const conn = requireOnlineConnection(registry, request.params.serverId, reply)
+    if (!conn) return
+    if (!conn.isDshNode) {
+      return reply.code(400).send({ error: 'dsh_extension_unsupported' })
+    }
+    const parsed = typertBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    return conn.callDshTypert(parsed.data.endpoint, parsed.data.args)
+  })
+
+  app.post<{ Params: { serverId: string } }>('/api/nodes/:serverId/respond', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    const conn = requireOnlineConnection(registry, request.params.serverId, reply)
+    if (!conn) return
+    const parsed = respondBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    return conn.respond(parsed.data as DshRespondExtParams)
+  })
+
+  app.get<{
+    Params: { serverId: string }
+    Querystring: { sessionId?: string; includeDescendants?: string }
+  }>('/api/nodes/:serverId/session.export', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    const conn = requireOnlineConnection(registry, request.params.serverId, reply)
+    if (!conn) return
+    if (!conn.isDshNode) {
+      return reply.code(400).send({ error: 'dsh_extension_unsupported' })
+    }
+    const sessionId = request.query.sessionId
+    if (!sessionId) {
+      return reply.code(400).send({ error: 'sessionId query parameter is required' })
+    }
+    const includeDescendants = request.query.includeDescendants !== 'false'
+    const exported = await conn.exportSessionLog(sessionId, includeDescendants)
+    const buffer = Buffer.from(exported.dataBase64, 'base64')
+    return reply
+      .header('content-type', exported.contentType)
+      .header('content-disposition', `attachment; filename="${exported.filename}"`)
+      .send(buffer)
+  })
+
+  // Standard ACP passthrough for explicit ACP callers or pure-ACP nodes
+  app.post<{ Params: { serverId: string; method: string } }>(
+    '/api/nodes/:serverId/acp',
+    async (request, reply) => {
+      if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+      const conn = requireOnlineConnection(registry, request.params.serverId, reply)
+      if (!conn) return
+      const body = request.body as { method?: string; params?: Record<string, unknown> }
+      if (!body?.method) return reply.code(400).send({ error: 'method is required' })
+      const params = (body.params ?? {}) as Record<string, unknown>
+
+      switch (body.method) {
+        case 'session/list':
+          return conn.listSessions(params as never)
+        case 'session/new':
+          return conn.newSession(params as never)
+        case 'session/load':
+          return conn.loadSession(params as never)
+        case 'session/resume':
+          return conn.resumeSession(params as never)
+        case 'session/close':
+          return conn.closeSession(params as never)
+        case 'session/fork':
+          return conn.forkSession(params as never)
+        case 'session/prompt':
+          if (typeof params['sessionId'] === 'string' && conn.hasCoordinatorPrompt(params['sessionId'])) {
+            return reply.code(409).send({ error: 'session_busy', message: '该子会话正在执行主 Agent 的任务。' })
+          }
+          return conn.prompt(params as never)
+        case 'session/cancel':
+          await conn.cancel(String(params['sessionId'] ?? ''))
+          return { cancelled: true }
+        case 'session/set_mode':
+          return conn.setSessionMode(params as never)
+        case 'session/set_config_option':
+          return conn.setSessionConfigOption(params as never)
+        default:
+          return reply.code(400).send({ error: `Unsupported ACP method: ${body.method}` })
+      }
+    },
+  )
+
+  // Unified real-time WebSocket stream to the Web UI
+  app.get('/api/events', {
+    websocket: true,
+    preValidation: async (request, reply) => {
+      if (!authenticateWebCaller(request, reply, config, userStore, sessionManager, true).ok) return reply
+    },
+  }, (socket) => {
+    const filter: UiSubscriptionFilter = {}
+
+    // Send initial node inventory snapshot immediately on connect
+    for (const node of registry.listNodes()) {
+      const initial: HubDownlinkEvent = {
+        serverId: node.serverId,
+        channel: 'hub',
+        frame: { type: 'hub/node-status', node },
+      }
+      socket.send(JSON.stringify(initial))
+    }
+
+    const unsubscribe = registry.subscribe((event) => {
+      if (socket.readyState !== 1) return
+      if (!matchesUiFilter(event, filter)) return
+      socket.send(JSON.stringify(event))
+    })
+
+    socket.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string
+          serverIds?: string[] | null
+          sessionIds?: string[] | null
+        }
+        if (msg.type === 'subscribe') {
+          filter.serverIds = Array.isArray(msg.serverIds) ? new Set(msg.serverIds) : undefined
+          filter.sessionIds = Array.isArray(msg.sessionIds) ? new Set(msg.sessionIds) : undefined
+        }
+      } catch {
+        // Ignore malformed client control frames
+      }
+    })
+
+    socket.once('close', () => {
+      unsubscribe()
+    })
+  })
+
+  // Optional static Vue 3 Web UI serving
+  const staticRoot = resolveStaticRoot(config.webDistDir)
+  if (staticRoot) {
+    const indexHtml = readFileSync(join(staticRoot, 'index.html'))
+    const mimeMap: Record<string, string> = {
+      '.html': 'text/html; charset=utf-8',
+      '.js': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.png': 'image/png',
+      '.json': 'application/json; charset=utf-8',
+      '.tgz': 'application/gzip',
+      '.md': 'text/markdown; charset=utf-8',
+    }
+    app.get('/*', async (request, reply) => {
+      const urlPath = (request.url.split('?')[0] ?? '/').replace(/^\/+/, '')
+      if (urlPath.startsWith('api/') || urlPath.startsWith('v1/')) {
+        return reply.code(404).send({ error: 'not_found' })
+      }
+      const candidate = resolve(staticRoot, normalize(urlPath))
+      if (urlPath && candidate.startsWith(staticRoot) && existsSync(candidate) && statSync(candidate).isFile()) {
+        const mime = mimeMap[extname(candidate)] ?? 'application/octet-stream'
+        return reply.type(mime).send(readFileSync(candidate))
+      }
+      return reply.type('text/html; charset=utf-8').send(indexHtml)
+    })
+  }
+
+  return { app, registry, userStore, apiKeyStore }
+}
+
+function resolveStaticRoot(explicitDir?: string): string | undefined {
+  if (explicitDir && existsSync(join(explicitDir, 'index.html'))) {
+    return resolve(explicitDir)
+  }
+  const monorepoUiDist = resolve(process.cwd(), 'packages/web-ui/dist')
+  if (existsSync(join(monorepoUiDist, 'index.html'))) {
+    return monorepoUiDist
+  }
+  return undefined
+}
+
+async function translateRpcToStandardAcp(
+  conn: AcpNodeConnection,
+  method: string,
+  payload: unknown,
+): Promise<{ ok: true; value: unknown } | { ok: false; error: { code: string; message: string } }> {
+  const p = (payload ?? {}) as Record<string, unknown>
+  try {
+    switch (method) {
+      case 'session.list': {
+        const res = await conn.listSessions({})
+        return {
+          ok: true,
+          value: {
+            items: res.sessions.map(s => ({
+              sessionId: s.sessionId,
+              updatedAt: s.updatedAt ? Date.parse(s.updatedAt) : Date.now(),
+              running: false,
+              blank: false,
+              cwd: s.cwd,
+              projections: s.title ? { asOfSeq: 0, values: { title: s.title } } : undefined,
+            })),
+          },
+        }
+      }
+      case 'session.create': {
+        const res = await conn.newSession({
+          cwd: typeof p['cwd'] === 'string' ? p['cwd'] : process.cwd(),
+          mcpServers: [],
+        })
+        return { ok: true, value: { sessionId: res.sessionId } }
+      }
+      case 'session.prompt': {
+        const parts = (p['content'] as Array<{ type: string; text?: string }>) ?? []
+        const promptBlocks = parts
+          .filter(part => part.type === 'text' && typeof part.text === 'string')
+          .map(part => ({ type: 'text' as const, text: part.text! }))
+        void conn.prompt({
+          sessionId: String(p['sessionId']),
+          prompt: promptBlocks,
+        })
+        return { ok: true, value: { accepted: true } }
+      }
+      case 'session.cancel': {
+        await conn.cancel(String(p['sessionId']))
+        return { ok: true, value: { accepted: true } }
+      }
+      default:
+        return {
+          ok: false,
+          error: { code: 'bad-request', message: `Pure ACP node does not support dsh method: ${method}` },
+        }
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error: { code: 'internal', message: error instanceof Error ? error.message : String(error) },
+    }
+  }
+}
