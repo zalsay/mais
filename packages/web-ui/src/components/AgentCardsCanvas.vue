@@ -2,7 +2,8 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { NodeStatus } from '@dsh-hub/protocol'
 import { useHubStore } from '../stores/hubStore.js'
-import type { HubSessionView, SessionStatusCategory } from '../types.js'
+import type { SessionStatusCategory } from '../types.js'
+import type { SessionTitleGroup } from '../utils/sessionGroups.js'
 import StatusDot from './StatusDot.vue'
 
 const props = defineProps<{
@@ -19,42 +20,46 @@ const svgWidth = ref(0)
 const svgHeight = ref(0)
 const originY = ref(200)
 const collapsedServers = ref<Set<string>>(new Set())
+const expandedTitleGroups = ref<Set<string>>(new Set())
 
 interface ServerSessionGroup {
   readonly serverId: string
   readonly serverName: string
   readonly nodeStatus: NodeStatus
   readonly trusted: boolean
-  readonly sessions: HubSessionView[]
+  readonly groups: SessionTitleGroup[]
+  readonly sessionCount: number
   readonly runningCount: number
   readonly pendingCount: number
   readonly errorCount: number
 }
 
 const serverGroups = computed<ServerSessionGroup[]>(() => {
-  const byServer = new Map<string, HubSessionView[]>()
-  for (const s of store.filteredSessions) {
-    const list = byServer.get(s.serverId)
-    if (list) list.push(s)
-    else byServer.set(s.serverId, [s])
+  const byServer = new Map<string, SessionTitleGroup[]>()
+  for (const group of store.filteredSessionGroups) {
+    const list = byServer.get(group.serverId)
+    if (list) list.push(group)
+    else byServer.set(group.serverId, [group])
   }
 
   const nodeMap = new Map(store.nodes.map(n => [n.serverId, n]))
-  const groups: ServerSessionGroup[] = []
-  for (const [serverId, sessions] of byServer.entries()) {
+  const result: ServerSessionGroup[] = []
+  for (const [serverId, titleGroups] of byServer.entries()) {
     const node = nodeMap.get(serverId)
-    groups.push({
+    const sessions = titleGroups.flatMap(group => group.sessions)
+    result.push({
       serverId,
-      serverName: node?.displayName || sessions[0]?.serverName || serverId,
+      serverName: node?.displayName || titleGroups[0]?.serverName || serverId,
       nodeStatus: node?.status ?? 'offline',
       trusted: Boolean(node?.trust?.trusted),
-      sessions,
+      groups: titleGroups,
+      sessionCount: sessions.length,
       runningCount: sessions.filter(s => s.statusCategory === 'running').length,
       pendingCount: sessions.filter(s => s.statusCategory === 'pending').length,
       errorCount: sessions.filter(s => s.statusCategory === 'error').length,
     })
   }
-  return groups
+  return result
 })
 
 const allCollapsed = computed(() =>
@@ -78,6 +83,17 @@ function toggleAllGroups(): void {
   } else {
     collapsedServers.value = new Set(serverGroups.value.map(g => g.serverId))
   }
+}
+
+function isTitleGroupExpanded(groupKey: string): boolean {
+  return expandedTitleGroups.value.has(groupKey)
+}
+
+function toggleTitleGroup(groupKey: string): void {
+  const next = new Set(expandedTitleGroups.value)
+  if (next.has(groupKey)) next.delete(groupKey)
+  else next.add(groupKey)
+  expandedTitleGroups.value = next
 }
 
 interface CurveSpec {
@@ -111,6 +127,12 @@ function statusText(status: SessionStatusCategory): string {
   }
 }
 
+const updatedAtFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
+
+function formatUpdatedAt(updatedAt: number): string {
+  return updatedAt > 0 && updatedAt <= 8.64e15 ? updatedAtFormat.format(updatedAt) : '更新时间未知'
+}
+
 function closeSearch(): void {
   searchOpen.value = false
   store.searchQuery = ''
@@ -134,7 +156,10 @@ function toggleFilter(filter: 'all' | SessionStatusCategory): void {
 function drawConnections(): void {
   const container = containerEl.value
   const grid = gridEl.value
-  if (!container || !grid) return
+  if (!container || !grid) {
+    curves.value = []
+    return
+  }
 
   const containerRect = container.getBoundingClientRect()
   const scrollTop = container.scrollTop
@@ -152,10 +177,10 @@ function drawConnections(): void {
   }
 
   const cards = grid.querySelectorAll<HTMLElement>('[data-session-key]')
+  const cardSessions = new Map(store.filteredSessionGroups.map(group => [group.primary.key, group.primary]))
   const nextCurves: CurveSpec[] = []
   cards.forEach((card, idx) => {
-    const key = card.getAttribute('data-session-key')
-    const session = store.filteredSessions.find(s => s.key === key)
+    const session = cardSessions.get(card.dataset.sessionKey ?? '')
     if (!session) return
 
     const rect = card.getBoundingClientRect()
@@ -192,12 +217,10 @@ onUnmounted(() => {
 
 watch(
   () => [
-    store.filteredSessions.length,
-    store.statusFilter,
-    store.serverFilter,
-    store.searchQuery,
+    serverGroups.value,
     searchOpen.value,
     collapsedServers.value,
+    expandedTitleGroups.value,
     props.anchorEl,
   ],
   () => {
@@ -316,7 +339,7 @@ watch(
           >
             expand_more
           </span>
-          <span>{{ allCollapsed ? '全部展开' : '全部收起' }}</span>
+          <span>{{ allCollapsed ? '展开服务器' : '收起服务器' }}</span>
         </button>
       </div>
 
@@ -345,7 +368,7 @@ watch(
             : 'border-studio-border bg-studio-panel/70 text-studio-muted hover:text-studio-ink'"
           @click="toggleFilter('all')"
         >
-          <span>全部 {{ store.statusCounts.all }}</span>
+          <span>全部 {{ store.titleGroupStatusCounts.all }} 组</span>
         </button>
 
         <button
@@ -357,7 +380,7 @@ watch(
           @click="toggleFilter('running')"
         >
           <StatusDot status="running" />
-          <span>{{ store.statusCounts.running }} 运行中</span>
+          <span>{{ store.titleGroupStatusCounts.running }} 组运行中</span>
         </button>
 
         <button
@@ -369,7 +392,7 @@ watch(
           @click="toggleFilter('pending')"
         >
           <StatusDot status="pending" />
-          <span>{{ store.statusCounts.pending }} 待确认</span>
+          <span>{{ store.titleGroupStatusCounts.pending }} 组待确认</span>
         </button>
 
         <button
@@ -381,7 +404,7 @@ watch(
           @click="toggleFilter('error')"
         >
           <StatusDot status="error" />
-          <span>{{ store.statusCounts.error }} 需处理</span>
+          <span>{{ store.titleGroupStatusCounts.error }} 组需处理</span>
         </button>
       </div>
     </div>
@@ -462,68 +485,105 @@ watch(
                 {{ group.errorCount }} 需处理
               </span>
               <span class="font-mono text-studio-muted px-2 py-0.5 rounded-full bg-studio-bg/70 border border-studio-border/60">
-                {{ group.sessions.length }} 个会话
+                {{ group.groups.length }} 组 · {{ group.sessionCount }} 个会话
               </span>
             </div>
           </button>
 
           <div
             v-if="!isCollapsed(group.serverId)"
-            class="grid grid-cols-1 items-stretch gap-3 md:grid-cols-[repeat(auto-fit,minmax(min(100%,15.5rem),1fr))] md:gap-5"
+            class="grid grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fit,minmax(min(100%,15.5rem),1fr))] md:gap-5"
+            :class="group.groups.some(item => isTitleGroupExpanded(item.key)) ? 'items-start' : 'items-stretch'"
           >
             <article
-              v-for="session in group.sessions"
-              :key="session.key"
-              role="button"
-              tabindex="0"
+              v-for="{ key, title, primary: session, sessions } in group.groups"
+              :key="key"
               :data-session-key="session.key"
-              class="group agent-liquid-glass rounded-2xl p-4 md:p-5 min-w-0 flex flex-col justify-between gap-4 cursor-pointer h-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-studio-accent/70"
-              @click="store.openSession(session.serverId, session.sessionId)"
-              @keydown.enter.prevent="store.openSession(session.serverId, session.sessionId)"
-              @keydown.space.prevent="store.openSession(session.serverId, session.sessionId)"
+              class="agent-liquid-glass rounded-2xl p-4 md:p-5 min-w-0 flex flex-col"
             >
-              <div class="flex flex-col gap-3">
-                <div class="flex items-start justify-between gap-2">
-                  <div class="flex items-center gap-3 min-w-0">
-                    <div class="w-9 h-9 rounded-xl bg-studio-accent-soft text-studio-accent border border-studio-accent/20 flex items-center justify-center shrink-0 group-hover:bg-studio-accent group-hover:text-studio-on-accent transition-colors">
-                      <span class="material-symbols-outlined text-[18px]">{{ session.icon }}</span>
+              <div
+                role="button"
+                tabindex="0"
+                class="group flex flex-1 flex-col justify-between gap-4 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-studio-accent/70"
+                @click="store.openSession(session.serverId, session.sessionId)"
+                @keydown.enter.prevent="store.openSession(session.serverId, session.sessionId)"
+                @keydown.space.prevent="store.openSession(session.serverId, session.sessionId)"
+              >
+                <div class="flex flex-col gap-3">
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="flex items-center gap-3 min-w-0">
+                      <div class="w-9 h-9 rounded-xl bg-studio-accent-soft text-studio-accent border border-studio-accent/20 flex items-center justify-center shrink-0 group-hover:bg-studio-accent group-hover:text-studio-on-accent transition-colors">
+                        <span aria-hidden="true" class="material-symbols-outlined text-[18px]">{{ session.icon }}</span>
+                      </div>
+                      <div class="min-w-0">
+                        <h3 class="text-sm font-semibold text-studio-ink truncate">
+                          {{ title }}
+                        </h3>
+                        <p class="text-[11px] text-studio-muted truncate">
+                          {{ session.serverName }} · {{ session.modelLabel }}
+                        </p>
+                      </div>
                     </div>
-                    <div class="min-w-0">
-                      <h3 class="text-sm font-semibold text-studio-ink truncate">
-                        {{ session.title || `Session ${session.sessionId.slice(0, 8)}` }}
-                      </h3>
-                      <p class="text-[11px] text-studio-muted truncate">
-                        {{ session.serverName }} · {{ session.modelLabel }}
-                      </p>
-                    </div>
+                    <span
+                      class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium shrink-0"
+                      :class="badgeClass(session.statusCategory)"
+                    >
+                      <StatusDot :status="session.statusCategory" />
+                      <span>{{ statusText(session.statusCategory) }}</span>
+                    </span>
                   </div>
-                  <span
-                    class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium shrink-0"
-                    :class="badgeClass(session.statusCategory)"
-                  >
-                    <StatusDot :status="session.statusCategory" />
-                    <span>{{ statusText(session.statusCategory) }}</span>
+
+                  <div v-if="session.cwd" :title="session.cwd" class="font-mono text-[11px] text-studio-accent/85 truncate bg-studio-bg/50 px-2 py-1 rounded-md border border-studio-border/50">
+                    {{ session.cwd }}
+                  </div>
+
+                  <p class="text-xs text-studio-muted leading-relaxed line-clamp-3">
+                    {{ session.summaryText }}
+                  </p>
+                </div>
+
+                <div class="flex items-center justify-between gap-2 pt-3 border-t border-studio-border/60">
+                  <span class="font-mono text-[11px] text-studio-muted tabular-nums truncate">
+                    {{ session.stepLabel }}
+                  </span>
+                  <span class="inline-flex items-center gap-1 text-xs font-medium text-studio-accent shrink-0">
+                    <span>{{ sessions.length > 1 ? '进入最新会话' : '进入对话' }}</span>
+                    <span aria-hidden="true" class="material-symbols-outlined text-[14px] transition-transform duration-150 group-hover:translate-x-1">arrow_forward</span>
                   </span>
                 </div>
-
-                <div v-if="session.cwd" class="font-mono text-[11px] text-studio-accent/85 truncate bg-studio-bg/50 px-2 py-1 rounded-md border border-studio-border/50">
-                  {{ session.cwd }}
-                </div>
-
-                <p class="text-xs text-studio-muted leading-relaxed line-clamp-3">
-                  {{ session.summaryText }}
-                </p>
               </div>
 
-              <div class="flex items-center justify-between gap-2 pt-3 border-t border-studio-border/60">
-                <span class="font-mono text-[11px] text-studio-muted tabular-nums truncate">
-                  {{ session.stepLabel }}
-                </span>
-                <span class="inline-flex items-center gap-1 text-xs font-medium text-studio-accent shrink-0">
-                  <span>进入对话</span>
-                  <span class="material-symbols-outlined text-[14px] transition-transform duration-150 group-hover:translate-x-1">arrow_forward</span>
-                </span>
-              </div>
+              <template v-if="sessions.length > 1">
+                <button
+                  type="button"
+                  class="mt-2 flex min-h-11 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-xs text-studio-muted hover:bg-studio-panel hover:text-studio-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-studio-accent/70"
+                  :aria-expanded="isTitleGroupExpanded(key)"
+                  :aria-label="`${isTitleGroupExpanded(key) ? '收起' : '展开'}「${title}」的其他会话`"
+                  @click="toggleTitleGroup(key)"
+                >
+                  <span class="tabular-nums">{{ isTitleGroupExpanded(key) ? '收起' : '查看' }}其余 {{ sessions.length - 1 }} 个会话</span>
+                  <span aria-hidden="true" class="material-symbols-outlined text-base" :class="isTitleGroupExpanded(key) ? 'rotate-180' : ''">expand_more</span>
+                </button>
+                <ul v-if="isTitleGroupExpanded(key)" class="max-h-60 overflow-y-auto rounded-md border border-studio-border/60">
+                  <li v-for="item in sessions.slice(1)" :key="item.key" class="border-b border-studio-border/60 last:border-b-0">
+                    <button
+                      type="button"
+                      class="flex min-h-11 w-full flex-col gap-1 px-2 py-2 text-left hover:bg-studio-panel focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-studio-accent"
+                      :title="item.sessionId"
+                      @click="store.openSession(item.serverId, item.sessionId)"
+                    >
+                      <span class="flex w-full flex-wrap items-center justify-between gap-x-2 text-xs tabular-nums text-studio-ink">
+                        <span>{{ formatUpdatedAt(item.updatedAt) }}</span>
+                        <span class="inline-flex items-center gap-1 text-studio-muted"><StatusDot :status="item.statusCategory" />{{ statusText(item.statusCategory) }}</span>
+                      </span>
+                      <span class="flex w-full min-w-0 items-center gap-2 text-xs text-studio-muted">
+                        <span class="min-w-0 flex-1 truncate">{{ item.summaryText }}</span>
+                        <span class="font-mono shrink-0">{{ item.sessionId.slice(-8) }}</span>
+                      </span>
+                    </button>
+                  </li>
+                </ul>
+              </template>
             </article>
           </div>
         </div>

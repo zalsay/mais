@@ -17,6 +17,7 @@ import type {
   SessionStatusCategory,
   TodoEntry,
 } from '../types.js'
+import { groupSessionsByTitle } from '../utils/sessionGroups.js'
 
 function sessionKey(serverId: string, sessionId: string): string {
   return `${serverId}::${sessionId}`
@@ -223,11 +224,10 @@ export const useHubStore = defineStore('hub', () => {
       .sort((a, b) => b.updatedAt - a.updatedAt)
   })
 
-  const filteredSessions = computed(() => {
+  const searchedSessions = computed(() => {
     const q = searchQuery.value.trim().toLowerCase()
     return sessions.value.filter((s) => {
       if (serverFilter.value !== 'all' && s.serverId !== serverFilter.value) return false
-      if (statusFilter.value !== 'all' && s.statusCategory !== statusFilter.value) return false
       if (!q) return true
       return (
         (s.title ?? '').toLowerCase().includes(q)
@@ -237,6 +237,21 @@ export const useHubStore = defineStore('hub', () => {
       )
     })
   })
+
+  const filteredSessions = computed(() => searchedSessions.value.filter((session) =>
+    statusFilter.value === 'all' || session.statusCategory === statusFilter.value,
+  ))
+
+  // The home canvas is a title-oriented view. The raw `sessions` collection is
+  // intentionally kept intact for switching to and opening every session.
+  const sessionTitleGroups = computed(() => groupSessionsByTitle(searchedSessions.value))
+
+  // Filter individual sessions first so a match isn't hidden behind a newer
+  // member that doesn't match (e.g. an older session with a pending approval).
+  const filteredSessionGroups = computed(() => statusFilter.value === 'all'
+    ? sessionTitleGroups.value
+    : groupSessionsByTitle(filteredSessions.value),
+  )
 
   const activeSession = computed(() =>
     activeSessionKey.value ? sessionsMap.value.get(activeSessionKey.value) ?? null : null,
@@ -259,6 +274,18 @@ export const useHubStore = defineStore('hub', () => {
       pending: base.filter(s => s.statusCategory === 'pending').length,
       error: base.filter(s => s.statusCategory === 'error').length,
       idle: base.filter(s => s.statusCategory === 'idle').length,
+    }
+  })
+
+  const titleGroupStatusCounts = computed(() => {
+    const base = sessionTitleGroups.value
+    const hasStatus = (status: SessionStatusCategory) =>
+      (group: (typeof base)[number]) => group.sessions.some(session => session.statusCategory === status)
+    return {
+      all: base.length,
+      running: base.filter(hasStatus('running')).length,
+      pending: base.filter(hasStatus('pending')).length,
+      error: base.filter(hasStatus('error')).length,
     }
   })
 
@@ -1162,6 +1189,7 @@ export const useHubStore = defineStore('hub', () => {
     nodes,
     sessions,
     filteredSessions,
+    filteredSessionGroups,
     activeSession,
     activeSessionKey,
     coordinatorDispatchedKeys,
@@ -1169,6 +1197,7 @@ export const useHubStore = defineStore('hub', () => {
     serverFilter,
     searchQuery,
     statusCounts,
+    titleGroupStatusCounts,
     onlineNodesCount,
     avatarMood,
     moodSubtitle,
