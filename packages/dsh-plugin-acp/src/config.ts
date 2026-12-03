@@ -33,9 +33,13 @@ export interface AcpNodePluginConfig {
   maxWsMessageBytes?: number
 }
 
-export const Config: Schema<AcpNodePluginConfig> = Schema.object({
-  hubUrl: Schema.string().description('Mais 服务地址（例如 https://pie.meetlife.com.cn/dsh-hub），填写后将主动向 Mais 注册并建立授信连接'),
-  apiKey: Schema.string().role('secret').description('在 Mais 添加节点时签发的 API Key（nodeId 由 Mais 服务端自动下发）'),
+type LiveText = string | { get(): string | undefined }
+type ConnectionField = 'hubUrl' | 'apiKey' | 'hubToken'
+export type AcpNodeRuntimeConfig = Omit<AcpNodePluginConfig, ConnectionField> & Partial<Record<ConnectionField, LiveText>>
+
+export const Config: Schema<AcpNodePluginConfig, AcpNodeRuntimeConfig> = Schema.object({
+  hubUrl: Schema.string().description('Mais 服务地址（例如 https://pie.meetlife.com.cn/dsh-hub），填写后将主动向 Mais 注册并建立授信连接').volatile(),
+  apiKey: Schema.string().role('secret').description('在 Mais 添加节点时签发的 API Key（nodeId 由 Mais 服务端自动下发）').volatile(),
   mountOnWebServer: Schema.boolean().default(false).description('正向模式：是否挂载到 dsh 内置 WebServer（内网反向连接 Mais 时保持关闭）'),
   listenPath: Schema.string().default('/acp').description('正向模式：WebSocket 监听路径'),
   listenHost: Schema.string().description('正向模式（可选）：独立监听地址'),
@@ -50,7 +54,7 @@ export const Config: Schema<AcpNodePluginConfig> = Schema.object({
   })).hidden(),
   nodeId: Schema.string().hidden(),
   displayName: Schema.string().hidden(),
-  hubToken: Schema.string().role('secret').hidden(),
+  hubToken: Schema.string().role('secret').hidden().volatile(),
   reconnectMinMs: Schema.number().default(1000).description('反向隧道最小重连间隔（毫秒）'),
   reconnectMaxMs: Schema.number().default(30000).description('反向隧道最大重连间隔（毫秒）'),
   maxWsMessageBytes: Schema.number().default(32 * 1024 * 1024).description('WebSocket 单消息最大字节数'),
@@ -73,7 +77,7 @@ export interface ResolvedNodeConfig {
 }
 
 /** Normalize raw plugin config and convert any plaintext tokens to SHA-256 digests. */
-export function resolveNodeConfig(raw: AcpNodePluginConfig): ResolvedNodeConfig {
+export function resolveNodeConfig(raw: AcpNodeRuntimeConfig): ResolvedNodeConfig {
   const host = hostname()
   const digests: TokenDigestEntry[] = [
     ...(raw.tokenDigests ?? []),
@@ -82,7 +86,8 @@ export function resolveNodeConfig(raw: AcpNodePluginConfig): ResolvedNodeConfig 
   const path = (raw.listenPath ?? '/acp').startsWith('/')
     ? (raw.listenPath ?? '/acp')
     : `/${raw.listenPath}`
-  const apiKey = raw.apiKey?.trim() || raw.hubToken?.trim() || undefined
+  const text = (field: LiveText | undefined) => (typeof field === 'object' ? field.get() : field)?.trim() || undefined
+  const apiKey = text(raw.apiKey) || text(raw.hubToken)
 
   return {
     nodeId: raw.nodeId?.trim() || host,
@@ -92,7 +97,7 @@ export function resolveNodeConfig(raw: AcpNodePluginConfig): ResolvedNodeConfig 
     listenHost: raw.listenHost,
     listenPort: raw.listenPort,
     tokenDigests: digests,
-    hubUrl: raw.hubUrl?.trim() || undefined,
+    hubUrl: text(raw.hubUrl),
     apiKey,
     hubToken: apiKey,
     reconnectMinMs: Math.max(200, raw.reconnectMinMs ?? 1000),

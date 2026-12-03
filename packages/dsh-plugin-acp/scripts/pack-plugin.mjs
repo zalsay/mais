@@ -14,7 +14,7 @@ const outDir = resolve(pluginRoot, process.argv[2] || '../web-ui/public/plugins'
 if (!existsSync(join(protocolDist, 'index.js'))) {
   throw new Error(`Missing built protocol dist at ${protocolDist}; run pnpm run build first`)
 }
-if (!existsSync(join(pluginDist, 'index.js'))) {
+if (!existsSync(join(pluginDist, 'index.js')) || !existsSync(join(pluginDist, 'client.js'))) {
   throw new Error(`Missing built plugin dist at ${pluginDist}; run pnpm run build first`)
 }
 

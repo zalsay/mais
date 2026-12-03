@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import type { TypertGateway } from '@deepseek-ai/dsh-api-gateway'
-import { RpcId, type ApiProxy, type HostFrame, type MuxFrame } from '@deepseek-ai/dsh-host-apiproxy/api'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session/types'
+import type { ApiProxy, HostFrame, MuxFrame, RpcId } from '@deepseek-ai/dsh-host-apiproxy/api'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
+
+const asSessionId = (id: string): SessionId => id as SessionId
 
 export interface MockDshHarness {
   readonly ctx: Context
@@ -50,12 +52,12 @@ export function createMockDshHarness(initialNodeOptions?: { readonly webServer?:
     queue: Array<{ rpcId: string; payload: T }>,
     waiters: Array<() => void>,
     signal: AbortSignal,
-  ): AsyncIterable<{ rpcId: ReturnType<typeof RpcId>; payload: T }> {
+  ): AsyncIterable<{ rpcId: RpcId; payload: T }> {
     let cursor = 0
     while (!signal.aborted) {
       while (cursor < queue.length) {
         const item = queue[cursor++]!
-        yield { rpcId: RpcId(item.rpcId), payload: item.payload }
+        yield { rpcId: item.rpcId as RpcId, payload: item.payload }
       }
       await new Promise<void>((resolve) => {
         const onAbort = () => resolve()
@@ -70,14 +72,14 @@ export function createMockDshHarness(initialNodeOptions?: { readonly webServer?:
 
   const apiProxy = {
     sessions: {
-      async list(req: { rpcId: ReturnType<typeof RpcId> }) {
+      async list(req: { rpcId: RpcId }) {
         return {
           rpcId: req.rpcId,
           result: {
             ok: true as const,
             value: {
               items: [...sessions.values()].map(s => ({
-                sessionId: SessionId(s.sessionId),
+                sessionId: asSessionId(s.sessionId),
                 updatedAt: s.updatedAt,
                 running: s.running,
                 blank: s.blank,
@@ -89,7 +91,7 @@ export function createMockDshHarness(initialNodeOptions?: { readonly webServer?:
           },
         }
       },
-      async create(req: { rpcId: ReturnType<typeof RpcId>; payload: { cwd?: string; agentPreset?: string; sessionId?: string } }) {
+      async create(req: { rpcId: RpcId; payload: { cwd?: string; agentPreset?: string; sessionId?: string } }) {
         const sid = req.payload.sessionId ?? randomUUID()
         const cwd = req.payload.cwd ?? '/srv/demo'
         const agentPreset = req.payload.agentPreset ?? 'standard'
@@ -104,17 +106,17 @@ export function createMockDshHarness(initialNodeOptions?: { readonly webServer?:
         })
         emitHost({
           type: 'host/session-added',
-          sessionId: SessionId(sid) as never,
+          sessionId: asSessionId(sid) as never,
           blank: true,
           cwd,
           agentPreset,
         })
         return {
           rpcId: req.rpcId,
-          result: { ok: true as const, value: { sessionId: SessionId(sid), agentPreset } },
+          result: { ok: true as const, value: { sessionId: asSessionId(sid), agentPreset } },
         }
       },
-      async history(req: { rpcId: ReturnType<typeof RpcId>; payload: { sessionId: string } }) {
+      async history(req: { rpcId: RpcId; payload: { sessionId: string } }) {
         const s = sessions.get(req.payload.sessionId)
         if (!s) {
           return {
@@ -133,7 +135,7 @@ export function createMockDshHarness(initialNodeOptions?: { readonly webServer?:
           },
         }
       },
-      async models(req: { rpcId: ReturnType<typeof RpcId> }) {
+      async models(req: { rpcId: RpcId }) {
         return {
           rpcId: req.rpcId,
           result: {
@@ -151,13 +153,13 @@ export function createMockDshHarness(initialNodeOptions?: { readonly webServer?:
           },
         }
       },
-      async selectModel(req: { rpcId: ReturnType<typeof RpcId>; payload: { provider: string; model: string } }) {
+      async selectModel(req: { rpcId: RpcId; payload: { provider: string; model: string } }) {
         return {
           rpcId: req.rpcId,
           result: { ok: true as const, value: { selected: { provider: req.payload.provider, model: req.payload.model } } },
         }
       },
-      async fork(req: { rpcId: ReturnType<typeof RpcId>; payload: { sessionId: string } }) {
+      async fork(req: { rpcId: RpcId; payload: { sessionId: string } }) {
         const src = sessions.get(req.payload.sessionId)
         const childId = randomUUID()
         sessions.set(childId, {
@@ -169,9 +171,9 @@ export function createMockDshHarness(initialNodeOptions?: { readonly webServer?:
           updatedAt: Date.now(),
           events: [...(src?.events ?? [])],
         })
-        return { rpcId: req.rpcId, result: { ok: true as const, value: { sessionId: SessionId(childId) } } }
+        return { rpcId: req.rpcId, result: { ok: true as const, value: { sessionId: asSessionId(childId) } } }
       },
-      async prompt(req: { rpcId: ReturnType<typeof RpcId>; payload: { sessionId: string; mode: 'queue' | 'steer'; content: Array<{ type: string; text?: string }> } }) {
+      async prompt(req: { rpcId: RpcId; payload: { sessionId: string; mode: 'queue' | 'steer'; content: Array<{ type: string; text?: string }> } }) {
         const s = sessions.get(req.payload.sessionId)
         if (!s) {
           return {
@@ -186,7 +188,7 @@ export function createMockDshHarness(initialNodeOptions?: { readonly webServer?:
         s.blank = false
         s.running = true
         s.updatedAt = Date.now()
-        const sid = SessionId(s.sessionId) as never
+        const sid = asSessionId(s.sessionId) as never
         queueMicrotask(() => {
           emitMux({
             type: 'session/event',
@@ -226,15 +228,15 @@ export function createMockDshHarness(initialNodeOptions?: { readonly webServer?:
         })
         return { rpcId: req.rpcId, result: { ok: true as const, value: { accepted: true as const } } }
       },
-      async updateQueue(req: { rpcId: ReturnType<typeof RpcId> }) {
+      async updateQueue(req: { rpcId: RpcId }) {
         return { rpcId: req.rpcId, result: { ok: true as const, value: { accepted: true as const } } }
       },
-      async cancel(req: { rpcId: ReturnType<typeof RpcId> }) {
+      async cancel(req: { rpcId: RpcId }) {
         return { rpcId: req.rpcId, result: { ok: true as const, value: { accepted: true as const } } }
       },
     },
     host: {
-      async listDirectory(req: { rpcId: ReturnType<typeof RpcId>; payload: { path?: string } }) {
+      async listDirectory(req: { rpcId: RpcId; payload: { path?: string } }) {
         return {
           rpcId: req.rpcId,
           result: {
@@ -250,14 +252,14 @@ export function createMockDshHarness(initialNodeOptions?: { readonly webServer?:
       },
     },
     agentPresets: {
-      async select(req: { rpcId: ReturnType<typeof RpcId>; payload: { sessionId: string; agentPreset: string } }) {
+      async select(req: { rpcId: RpcId; payload: { sessionId: string; agentPreset: string } }) {
         const s = sessions.get(req.payload.sessionId)
         if (s) s.agentPreset = req.payload.agentPreset
         return { rpcId: req.rpcId, result: { ok: true as const, value: { agentPreset: req.payload.agentPreset } } }
       },
     },
     workspace: {
-      async list(req: { rpcId: ReturnType<typeof RpcId> }) {
+      async list(req: { rpcId: RpcId }) {
         return { rpcId: req.rpcId, result: { ok: true as const, value: { items: [], archivedSessionIds: [] } } }
       },
     },

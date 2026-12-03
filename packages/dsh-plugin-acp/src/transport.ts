@@ -12,6 +12,7 @@ import {
   type WebSocketLike,
 } from '@dsh-hub/protocol'
 import type { ResolvedNodeConfig } from './config.js'
+import { pluginVersion } from './version.js'
 
 export interface TransportLogger {
   info(message: string): void
@@ -207,7 +208,7 @@ export function startReverseTunnelConnector(
 
   const registerWithApiKey = async (): Promise<boolean> => {
     if (!config.apiKey) {
-      logger.error('dsh-plugin-acp: cannot register to Mais without apiKey (configure apiKey or DSH_ACP_API_KEY)')
+      logger.error('dsh-plugin-acp: cannot register to Mais without apiKey')
       return false
     }
 
@@ -222,12 +223,11 @@ export function startReverseTunnelConnector(
           [NODE_HEADERS.apiKey]: config.apiKey,
         },
         body: JSON.stringify({
-          pluginVersion: '0.0.1',
+          pluginVersion,
         }),
       })
       if (!res.ok) {
-        const bodyText = await res.text().catch(() => '')
-        logger.warn(`dsh-plugin-acp registration rejected by Mais (status=${res.status}): ${bodyText || res.statusText}`)
+        logger.warn(`dsh-plugin-acp registration rejected by Mais (status=${res.status})`)
         return false
       }
       const reg = (await res.json()) as NodeRegisterResponse
@@ -269,7 +269,7 @@ export function startReverseTunnelConnector(
       [NODE_HEADERS.nodeId]: config.nodeId,
       [NODE_HEADERS.nodeName]: config.displayName,
       [NODE_HEADERS.trustId]: activeTrust.trustId,
-      [NODE_HEADERS.pluginVersion]: '0.1.0',
+      [NODE_HEADERS.pluginVersion]: pluginVersion,
     }
 
     const ws = new WebSocket(wsUrl, {

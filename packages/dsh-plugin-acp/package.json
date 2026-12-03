@@ -1,6 +1,6 @@
 {
   "name": "@dsh-hub/dsh-plugin-acp",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "External DeepSeek Harness (dsh) plugin exposing full interactive sessions over ACP-over-WebSocket with Mais reverse-tunnel registration",
   "engines": {
     "dsh": ">=0.1.0-0 <0.3.0"
@@ -13,6 +13,7 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./client": "./dist/client.js",
     "./package.json": "./package.json"
   },
   "files": [
@@ -23,16 +24,24 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
     }
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b && node ./scripts/build-client.mjs",
     "typecheck": "tsc --noEmit",
     "pack:standalone": "node ./scripts/pack-plugin.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^1.3.0",
     "@dsh-hub/protocol": "workspace:*",
+    "zod": "^4.6.7",
     "ws": "^8.18.3"
   },
   "peerDependencies": {
@@ -47,6 +56,9 @@
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-api-gateway": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-host-apiproxy": {
       "optional": true
     },
     "@deepseek-ai/dsh-host-webserver": {

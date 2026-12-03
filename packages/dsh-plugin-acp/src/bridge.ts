@@ -31,19 +31,21 @@ import { PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AgentHandle, AgentRegistry } from '@deepseek-ai/dsh-agent'
 import type { TypertGateway } from '@deepseek-ai/dsh-api-gateway'
-import {
+import type {
+  ApiProxy,
+  ClientResponse,
+  HostFrame,
+  MuxFrame,
   RpcId,
-  type ApiProxy,
-  type ClientResponse,
-  type HostFrame,
-  type MuxFrame,
-  type RpcMethodMap,
-  type RpcResult,
+  RpcMethodMap,
+  RpcResult,
 } from '@deepseek-ai/dsh-host-apiproxy/api'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session/types'
+import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session/types'
+import { pluginVersion } from './version.js'
 
 type ApiSessionId = Parameters<ApiProxy['sessions']['history']>[0]['payload']['sessionId']
 const apiSessionId = (id: string): ApiSessionId => id as unknown as ApiSessionId
+const apiRpcId = (id: string): RpcId => id as unknown as RpcId
 import {
   DSH_EXT_METHODS,
   DSH_EXT_NOTIFICATIONS,
@@ -145,7 +147,7 @@ async function dispatchApiProxyMethod(
       error: { code: 'bad-request', message: `Unsupported RPC method: ${method}`, details: { issues: [] } },
     }
   }
-  const request = { rpcId: RpcId(rpcId), payload }
+  const request = { rpcId: apiRpcId(rpcId), payload }
   const response = await (fn as (req: unknown, sig: AbortSignal) => Promise<{ result: RpcResult<unknown> }>).call(
     domain,
     request,
@@ -191,7 +193,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
       void (async () => {
         try {
           const stream = deps.apiProxy.events.mux(
-            { rpcId: RpcId(randomUUID()), payload: {} },
+            { rpcId: apiRpcId(randomUUID()), payload: {} },
             connectionAbort.signal,
           )
           for await (const req of stream) {
@@ -216,7 +218,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
       void (async () => {
         try {
           const stream = deps.apiProxy.events.host(
-            { rpcId: RpcId(randomUUID()), payload: {} },
+            { rpcId: apiRpcId(randomUUID()), payload: {} },
             connectionAbort.signal,
           )
           for await (const req of stream) {
@@ -292,7 +294,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
           const decision = outcome.optionId === 'allow-once' ? 'allowed-once' : 'rejected'
           const response: ClientResponse = {
             type: 'client-response',
-            rpcId: RpcId(rpcId),
+            rpcId: apiRpcId(rpcId),
             result: {
               ok: true,
               value: {
@@ -356,7 +358,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
           agentInfo: {
             name: 'dsh-plugin-acp',
             title: deps.config.displayName,
-            version: '0.1.0',
+            version: pluginVersion,
           },
           agentCapabilities: {
             loadSession: true,
@@ -385,7 +387,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
 
       async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
         const res = await deps.apiProxy.sessions.list({
-          rpcId: RpcId(randomUUID()),
+          rpcId: apiRpcId(randomUUID()),
           payload: { cursor: params.cursor ?? undefined },
         })
         const { items } = unwrapRpc(res)
@@ -419,7 +421,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
       async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
         const dshMeta = (params._meta?.[DSH_META_KEY] as Record<string, unknown> | undefined) ?? {}
         const res = await deps.apiProxy.sessions.create({
-          rpcId: RpcId(randomUUID()),
+          rpcId: apiRpcId(randomUUID()),
           payload: {
             cwd: params.cwd,
             workspaceId: typeof dshMeta['workspaceId'] === 'string' ? dshMeta['workspaceId'] as never : undefined,
@@ -429,7 +431,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
         })
         const created = unwrapRpc(res)
         const modelsRes = await deps.apiProxy.sessions.models({
-          rpcId: RpcId(randomUUID()),
+          rpcId: apiRpcId(randomUUID()),
           payload: { sessionId: created.sessionId },
         })
         const models = modelsRes.result.ok ? modelsRes.result.value : undefined
@@ -464,7 +466,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
       },
 
       async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
-        const sessionId = SessionId(params.sessionId)
+        const sessionId = params.sessionId as SessionId
         const dshMeta = (params._meta?.[DSH_META_KEY] as Record<string, unknown> | undefined) ?? {}
         const maxMessages = typeof dshMeta['maxMessages'] === 'number' ? dshMeta['maxMessages'] : 50
         const beforeSeq = typeof dshMeta['beforeSeq'] === 'number' ? dshMeta['beforeSeq'] : undefined
@@ -477,7 +479,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
         }
 
         const historyRes = await deps.apiProxy.sessions.history({
-          rpcId: RpcId(randomUUID()),
+          rpcId: apiRpcId(randomUUID()),
           payload: { sessionId: apiSessionId(params.sessionId), beforeSeq, maxMessages },
         })
         const history = unwrapRpc(historyRes)
@@ -506,7 +508,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
       },
 
       async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-        const sessionId = SessionId(params.sessionId)
+        const sessionId = params.sessionId as SessionId
         if (!deps.agents.get(sessionId)) {
           const handle = await deps.agents.resume({ resumeSessionId: sessionId })
           ownedHandles.set(params.sessionId, handle)
@@ -516,7 +518,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
 
       async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
         await deps.apiProxy.sessions.cancel({
-          rpcId: RpcId(randomUUID()),
+          rpcId: apiRpcId(randomUUID()),
           payload: { sessionId: apiSessionId(params.sessionId) },
         }).catch(() => undefined)
         settleInflight(params.sessionId, 'cancelled')
@@ -528,7 +530,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
           return {}
         }
 
-        const live = deps.agents.get(SessionId(params.sessionId))
+        const live = deps.agents.get(params.sessionId as SessionId)
         if (live) {
           live.cancel({ kind: 'user' })
           await live.whenIdle().catch(() => undefined)
@@ -540,7 +542,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
         const dshMeta = (params._meta?.[DSH_META_KEY] as Record<string, unknown> | undefined) ?? {}
         const atSeq = typeof dshMeta['atSeq'] === 'number' ? dshMeta['atSeq'] : undefined
         const res = await deps.apiProxy.sessions.fork({
-          rpcId: RpcId(randomUUID()),
+          rpcId: apiRpcId(randomUUID()),
           payload: { sessionId: apiSessionId(params.sessionId), atSeq },
         })
         const forked = unwrapRpc(res)
@@ -562,7 +564,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
 
         const submitPrompt = async (): Promise<{ accepted: true; command?: { kind: 'success'; text?: string } }> => {
           const res = await deps.apiProxy.sessions.prompt({
-            rpcId: RpcId(randomUUID()),
+            rpcId: apiRpcId(randomUUID()),
             payload: { sessionId: apiSessionId(sessionId), mode, content, clientTimeZone },
           })
           return unwrapRpc(res)
@@ -597,7 +599,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
 
       async cancel(params: CancelNotification): Promise<void> {
         await deps.apiProxy.sessions.cancel({
-          rpcId: RpcId(randomUUID()),
+          rpcId: apiRpcId(randomUUID()),
           payload: { sessionId: apiSessionId(params.sessionId) },
         }).catch(() => undefined)
         settleInflight(params.sessionId, 'cancelled')
@@ -608,7 +610,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
           ? '/plan'
           : `/permission ${params.modeId}`
         const res = await deps.apiProxy.sessions.prompt({
-          rpcId: RpcId(randomUUID()),
+          rpcId: apiRpcId(randomUUID()),
           payload: {
             sessionId: apiSessionId(params.sessionId),
             mode: 'queue',
@@ -626,12 +628,12 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
           const provider = params.value.slice(0, idx)
           const model = params.value.slice(idx + 1)
           unwrapRpc(await deps.apiProxy.sessions.selectModel({
-            rpcId: RpcId(randomUUID()),
+            rpcId: apiRpcId(randomUUID()),
             payload: { sessionId: apiSessionId(params.sessionId), provider, model },
           }))
         } else if (params.configId === 'agentPreset' && typeof params.value === 'string') {
           unwrapRpc(await deps.apiProxy.agentPresets.select({
-            rpcId: RpcId(randomUUID()),
+            rpcId: apiRpcId(randomUUID()),
             payload: { sessionId: apiSessionId(params.sessionId), agentPreset: params.value },
           }))
         } else {
@@ -694,7 +696,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
           const req = params as unknown as DshRespondExtParams
           const receipt = await deps.apiProxy.respond({
             type: 'client-response',
-            rpcId: RpcId(req.rpcId),
+            rpcId: apiRpcId(req.rpcId),
             result: { ok: true, value: req.payload },
           })
           return receipt as unknown as Record<string, unknown>
