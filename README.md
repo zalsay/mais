@@ -9,6 +9,7 @@
 | `@dsh-hub/protocol` | [`packages/protocol`](packages/protocol) | ACP + `_dsh/*` 扩展协议类型、Bearer SHA-256 鉴权工具、WebSocket JSON-RPC Stream 适配器 |
 | `@dsh-hub/dsh-plugin-acp` | [`packages/dsh-plugin-acp`](packages/dsh-plugin-acp) | 安装到每台 `dsh` 服务器的外部 npm 插件，支持正向 WS 监听与内网/NAT 反向主动注册 |
 | `@dsh-hub/hub-server` | [`packages/hub-server`](packages/hub-server) | 中心汇聚网关：管理正向/反向节点连接池、聚合跨服务器会话，并为统一 Web UI 提供 HTTP/WS API 与静态托管 |
+| `@dsh-hub/muse-agent-acp` | [`packages/muse-agent-acp`](packages/muse-agent-acp) | Muse 个人智能体（竹子）的 ACP 节点：把其 A2A 任务服务桥接为纯 ACP 节点接入 Hub（正向监听 / 反向注册），会话与 A2A contextId 一一对应 |
 | `@dsh-hub/web-ui` | [`packages/web-ui`](packages/web-ui) | 基于 Vue 3 + Tailwind CSS 的绿色极光液态玻璃多服务器统一 Web 控制台 |
 
 详细协议与 Web UI 接口契约见 [docs/protocol.md](docs/protocol.md)。

@@ -95,6 +95,22 @@ importers:
         specifier: ^8.18.1
         version: 8.18.2
 
+  packages/muse-agent-acp:
+    dependencies:
+      '@agentclientprotocol/sdk':
+        specifier: ^1.3.0
+        version: 1.9.0(zod@4.6.7)
+      '@dsh-hub/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      ws:
+        specifier: ^8.18.3
+        version: 8.23.1
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.2
+
   packages/protocol:
     dependencies:
       '@agentclientprotocol/sdk':
