@@ -28,7 +28,7 @@ import {
   type SetSessionModeResponse,
   type StopReason,
 } from '@agentclientprotocol/sdk'
-import { extractTaskText, type A2aClient, type A2aTask } from './a2a-client.js'
+import type { WakeQueue } from './wake-queue.js'
 import { museNodeVersion } from './version.js'
 
 export interface MuseAgentLogger {
@@ -38,13 +38,11 @@ export interface MuseAgentLogger {
 }
 
 export interface MuseAgentDeps {
-  readonly a2a: Pick<A2aClient, 'sendMessage' | 'getTask' | 'cancelTask' | 'listTasks'>
+  readonly queue: WakeQueue
   readonly nodeId: string
   readonly displayName: string
   readonly logger: MuseAgentLogger
-  /** Poll interval for A2A task state while a prompt is in flight (default 2000). */
-  readonly pollIntervalMs?: number
-  /** Max time a single prompt waits for the A2A task to settle (default 30 min). */
+  /** Max time a single prompt waits for the agent to resolve it (default 30 min). */
   readonly promptTimeoutMs?: number
 }
 
@@ -56,7 +54,6 @@ interface SessionRecord {
 }
 
 interface InflightPrompt {
-  taskId?: string
   cancelRequested: boolean
   readonly resolve: (reason: StopReason) => void
   readonly reject: (error: Error) => void
@@ -72,7 +69,7 @@ function chunkText(text: string): string[] {
   return chunks.length > 0 ? chunks : ['']
 }
 
-/** Flatten ACP prompt content blocks into the plain text the A2A service accepts. */
+/** Flatten ACP prompt content blocks into plain text for the agent. */
 export function promptBlocksToText(blocks: readonly ContentBlock[]): string {
   const parts: string[] = []
   for (const block of blocks) {
@@ -87,9 +84,9 @@ export function promptBlocksToText(blocks: readonly ContentBlock[]): string {
         parts.push('[embedded resource: non-text content omitted]')
       }
     } else if (block.type === 'image') {
-      parts.push('[image omitted: the Muse A2A service accepts text only]')
+      parts.push('[image omitted: the Muse agent accepts text prompts only]')
     } else if (block.type === 'audio') {
-      parts.push('[audio omitted: the Muse A2A service accepts text only]')
+      parts.push('[audio omitted: the Muse agent accepts text prompts only]')
     }
   }
   return parts.join('\n')
@@ -98,15 +95,13 @@ export function promptBlocksToText(blocks: readonly ContentBlock[]): string {
 /**
  * Create the ACP Agent factory for the Muse node.
  *
- * Each ACP session maps 1:1 onto an A2A contextId (sessionId === contextId),
- * so sessions survive Hub reconnects and can be re-attached after a bridge
- * restart as long as the caller still knows the session id. A prompt becomes
- * an A2A task; the bridge polls the task and streams the agent's reply back
- * as `agent_message_chunk` updates. Disconnecting the Hub never cancels the
- * underlying A2A task — the agent keeps working, exactly like dsh nodes.
+ * Prompts land in the local wake queue; the Muse runtime's wake hook picks
+ * them up, the agent does the work and posts the resolution back, and the
+ * reply is streamed to the client as `agent_message_chunk` updates.
+ * Disconnecting the Hub never cancels a queued prompt — the agent keeps
+ * working, exactly like dsh nodes.
  */
 export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnection) => AcpAgent {
-  const pollIntervalMs = deps.pollIntervalMs ?? 2000
   const promptTimeoutMs = deps.promptTimeoutMs ?? 30 * 60 * 1000
   const sessions = new Map<string, SessionRecord>()
   const inflight = new Map<string, InflightPrompt>()
@@ -159,77 +154,48 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
     const runPrompt = async (sessionId: string, text: string): Promise<void> => {
       const entry = inflight.get(sessionId)
       if (!entry) return
-      let task: A2aTask
+      const timeout = setTimeout(() => {
+        deps.queue.cancel(sessionId)
+        rejectInflight(
+          sessionId,
+          RequestError.internalError(undefined, `Muse prompt did not settle within ${promptTimeoutMs}ms`),
+        )
+      }, promptTimeoutMs)
       try {
-        task = await deps.a2a.sendMessage(text, sessionId)
-      } catch (error) {
-        rejectInflight(sessionId, error instanceof Error ? error : new Error(String(error)))
-        return
-      }
-      entry.taskId = task.id
-      if (entry.cancelRequested) {
-        await deps.a2a.cancelTask(task.id).catch(() => undefined)
-        settleInflight(sessionId, 'cancelled')
-        return
-      }
-
-      const deadline = Date.now() + promptTimeoutMs
-      for (;;) {
+        const resolution = await deps.queue.enqueue(sessionId, text)
         if (entry.cancelRequested) {
           settleInflight(sessionId, 'cancelled')
           return
         }
-        if (Date.now() > deadline) {
-          await deps.a2a.cancelTask(task.id).catch(() => undefined)
+        if (resolution.state === 'failed') {
           rejectInflight(
             sessionId,
-            RequestError.internalError(undefined, `Muse A2A task ${task.id} did not settle within ${promptTimeoutMs}ms`),
+            RequestError.internalError(undefined, resolution.text || 'the agent reported a failure'),
           )
           return
         }
-        await new Promise(resolve => setTimeout(resolve, pollIntervalMs))
-        let current: A2aTask
-        try {
-          current = await deps.a2a.getTask(task.id)
-        } catch (error) {
-          deps.logger.warn(`muse-agent-acp poll failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`)
-          continue
-        }
+        if (resolution.text) await emitText(sessionId, resolution.text).catch(() => undefined)
         const record = sessions.get(sessionId)
         if (record) record.updatedAt = Date.now()
-        const state = current.status.state
-        if (state === 'completed' || state === 'input-required') {
-          const reply = extractTaskText(current)
-          if (reply) await emitText(sessionId, reply).catch(() => undefined)
-          settleInflight(sessionId, 'end_turn')
-          return
-        }
-        if (state === 'canceled') {
+        settleInflight(sessionId, 'end_turn')
+      } catch (error) {
+        if (entry.cancelRequested || (error instanceof Error && error.message === 'cancelled')) {
           settleInflight(sessionId, 'cancelled')
           return
         }
-        if (state === 'failed' || state === 'rejected' || state === 'auth-required') {
-          const reply = extractTaskText(current)
-          if (state === 'auth-required') {
-            if (reply) await emitText(sessionId, reply).catch(() => undefined)
-            settleInflight(sessionId, 'refusal')
-            return
-          }
-          rejectInflight(
-            sessionId,
-            RequestError.internalError(undefined, reply || `Muse A2A task ${task.id} ended in state ${state}`),
-          )
-          return
-        }
-        // submitted / working: keep polling
+        rejectInflight(sessionId, error instanceof Error ? error : new Error(String(error)))
+      } finally {
+        clearTimeout(timeout)
       }
     }
 
     queueMicrotask(() => {
       void conn.closed.finally(() => {
         // Transport went away: settle only this connection's prompt promises.
-        // The A2A tasks themselves keep running on the agent side.
+        // Queued prompts are dropped too — without a client there is nobody
+        // to deliver the answer to.
         for (const sessionId of [...ownedInflight]) {
+          deps.queue.cancel(sessionId)
           settleInflight(sessionId, 'cancelled')
         }
       })
@@ -291,30 +257,17 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
       async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
         const record = ensureSession(params.sessionId, params.cwd)
         record.updatedAt = Date.now()
-        // Best-effort transcript replay: find the most recent A2A task in
-        // this context and replay its message history as session updates.
-        // A fresh (or already forgotten) context simply replays nothing.
-        try {
-          const tasks = await deps.a2a.listTasks(50)
-          const task = tasks.find(candidate => candidate.contextId === params.sessionId)
-          if (task) {
-            for (const entry of task.history) {
-              const text = entry.parts
-                .filter(part => part.kind === 'text' && typeof part.text === 'string')
-                .map(part => part.text as string)
-                .join('')
-              if (!text) continue
-              await conn.sessionUpdate({
-                sessionId: params.sessionId,
-                update: {
-                  sessionUpdate: entry.role === 'user' ? 'user_message_chunk' : 'agent_message_chunk',
-                  content: { type: 'text', text },
-                },
-              })
-            }
-          }
-        } catch (error) {
-          deps.logger.warn(`muse-agent-acp history replay failed for ${params.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+        // Replay the wake queue's per-session transcript (user/agent texts).
+        // A fresh (or already forgotten) session simply replays nothing.
+        for (const entry of deps.queue.transcript(params.sessionId)) {
+          if (!entry.text) continue
+          await conn.sessionUpdate({
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: entry.role === 'user' ? 'user_message_chunk' : 'agent_message_chunk',
+              content: { type: 'text', text: entry.text },
+            },
+          })
         }
         return {}
       },
@@ -326,11 +279,10 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
       },
 
       async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
-        const entry = inflight.get(params.sessionId)
-        if (entry?.taskId) {
-          await deps.a2a.cancelTask(entry.taskId).catch(() => undefined)
+        if (inflight.has(params.sessionId)) {
+          deps.queue.cancel(params.sessionId)
+          settleInflight(params.sessionId, 'cancelled')
         }
-        if (entry) settleInflight(params.sessionId, 'cancelled')
         sessions.delete(params.sessionId)
         return {}
       },
@@ -373,9 +325,7 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
         const entry = inflight.get(params.sessionId)
         if (!entry) return
         entry.cancelRequested = true
-        if (entry.taskId) {
-          await deps.a2a.cancelTask(entry.taskId).catch(() => undefined)
-        }
+        deps.queue.cancel(params.sessionId)
         settleInflight(params.sessionId, 'cancelled')
       },
 

@@ -1,22 +1,32 @@
 # @dsh-hub/muse-agent-acp
 
-把 Muse 个人智能体（竹子）接入 Mais 的协议层：一个独立运行的**纯 ACP 节点**，
-将智能体的 A2A 任务服务（JSON-RPC）桥接为 ACP（Agent Client Protocol），
-从而和各台 `dsh` 节点一起出现在 Mais Hub 与 Web UI 里。
+把 Muse 个人智能体（竹子）接入 Mais 的协议层：一个独立运行的**纯 ACP 节点**。
+原来的 A2A 任务服务已退役，Mais 是唯一的任务通道：从 Hub 发来的 prompt
+进入节点本地的唤醒队列，Muse 运行时被唤醒后执行任务并回填结果，
+结果以 ACP `agent_message_chunk` 回流到 Hub 与 Web UI。
 
 ## 工作方式
 
-- ACP `session/new` 生成的 sessionId **直接等于** A2A 的 contextId：
-  Hub 断线重连、节点重启后都能凭 sessionId 重新接回同一上下文。
-- ACP `session/prompt` → A2A `message/send` 创建任务；节点轮询 `tasks/get`，
-  任务完成后把智能体的回复以 `agent_message_chunk` 回流：
-  - `completed` / `input-required` → 回复文本 + `end_turn`（后者表示智能体在等追问，
-    同一 session 的下一条 prompt 会自动续上原任务）；
-  - `canceled` → `cancelled`；`failed` → 以失败信息拒绝 prompt；`auth-required` → `refusal`。
-- ACP `session/cancel` → A2A `tasks/cancel`；`session/load` 会按 A2A 任务的
-  history 回放用户/智能体消息。Hub 断开不会取消正在执行的 A2A 任务。
+- ACP `session/prompt` 的文本进入本地**唤醒队列**（按 sessionId 一条在途）；
+  Muse 运行时的唤醒钩子轮询本机控制口 `GET /pending` 取到任务并唤醒智能体，
+  智能体完成后 `POST /resolve` 回填，回填文本以 `agent_message_chunk` 回流：
+  - `state=completed` → 回复文本 + `end_turn`；
+  - `state=input-required` → 回复文本 + `end_turn`（智能体在等追问，同一 session
+    的下一条 prompt 自然续上）；
+  - `state=failed` → 以失败信息拒绝 prompt。
+- 取走未回填的任务在可见性窗口（默认 10 分钟）后重新变为待办，保证至少一次送达。
+- ACP `session/cancel` 会丢弃该 session 的待办；`session/load` 按节点内保存的
+  会话记录（用户/智能体消息）回放。Hub 断开不会取消正在执行的任务。
 - 节点不声明 `_meta.dsh`，是标准纯 ACP 节点；Hub 按 `acp` 通道把它的
   `session/update` 转发给 Web UI。暂不支持图片/音频 prompt 与 session 模式切换。
+
+## 唤醒控制口（仅本机）
+
+| 接口 | 说明 |
+|---|---|
+| `GET /pending` | 取待办 prompt（取走即进入可见性窗口） |
+| `POST /resolve` | `{ sessionId, text, state? }` 回填结果，`state` ∈ `completed` / `input-required` / `failed` |
+| `GET /healthz` | `{ status, pending }` |
 
 ## 连接模式
 
@@ -33,6 +43,8 @@ node packages/muse-agent-acp/dist/cli.js
 
 节点先 `POST /v1/nodes/register` 换取连接凭证，再连 `/v1/nodes/connect`，
 带心跳与指数退避自动重连；凭证被拒（401/403/1008）时自动重新注册。
+出站连接遵循标准代理环境变量（`HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`）：
+WebSocket 隧道显式使用代理，注册用的 fetch 需要进程带 `NODE_USE_ENV_PROXY=1`。
 
 ### 方式 B：正向监听（Hub 主动拨号）
 
@@ -53,11 +65,9 @@ node packages/muse-agent-acp/dist/cli.js   # 默认监听 ws://127.0.0.1:9481/ac
 | `MUSE_ACP_HOST` / `MUSE_ACP_PORT` / `MUSE_ACP_PATH` | `127.0.0.1` / `9481` / `/acp` | 正向监听（PORT=0 关闭） |
 | `MUSE_ACP_TOKENS` / `MUSE_ACP_TOKEN_DIGESTS` | — | 正向模式入站鉴权（JSON 数组） |
 | `MUSE_HUB_URL` / `MUSE_HUB_API_KEY` | — | 反向注册地址与 API Key |
-| `MUSE_A2A_URL` | `http://127.0.0.1:9877/` | A2A 服务地址 |
-| `MUSE_A2A_TOKEN` | — | A2A Bearer token（优先于配置文件） |
-| `MUSE_A2A_CONFIG` | `~/workspace/a2a/config.json` | 从该文件的 `token` 字段读取 A2A 凭证（启动时读取，不打印） |
-| `MUSE_A2A_POLL_MS` | `2000` | 任务轮询间隔 |
-| `MUSE_PROMPT_TIMEOUT_MS` | `1800000` | 单条 prompt 最长等待（超时自动取消任务） |
+| `MUSE_WAKE_HOST` / `MUSE_WAKE_PORT` | `127.0.0.1` / `9482` | 唤醒控制口（PORT=0 关闭，关了 prompt 无人执行） |
+| `MUSE_WAKE_VISIBILITY_MS` | `600000` | 取走未回填任务的可见性窗口 |
+| `MUSE_PROMPT_TIMEOUT_MS` | `1800000` | 单条 prompt 最长等待（超时丢弃待办并报错） |
 
 ## 开发
 

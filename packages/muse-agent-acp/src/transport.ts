@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { AgentSideConnection, type Agent as AcpAgent } from '@agentclientprotocol/sdk'
+import { HttpsProxyAgent } from 'https-proxy-agent'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
   createWebSocketMessageStream,
@@ -25,6 +26,39 @@ function rejectUpgrade(socket: Duplex, statusCode: number, reason: string): void
     socket.write(`HTTP/1.1 ${statusCode} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
   }
   socket.destroy()
+}
+
+/**
+ * Outbound WebSocket connections to the Hub must honor the standard proxy
+ * environment (HTTPS_PROXY / ALL_PROXY, NO_PROXY exemptions): on hosts whose
+ * egress only works through a proxy, a direct `ws` connection never reaches
+ * the Hub. (Registration uses global fetch, which honors the same variables
+ * when the process runs with NODE_USE_ENV_PROXY=1.)
+ */
+export function proxyAgentFor(targetUrl: string): HttpsProxyAgent<string> | undefined {
+  let host: string
+  try {
+    host = new URL(targetUrl).hostname.toLowerCase()
+  } catch {
+    return undefined
+  }
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return undefined
+  const noProxy = (process.env['NO_PROXY'] || process.env['no_proxy'] || '')
+    .split(',')
+    .map(entry => entry.trim().toLowerCase().replace(/^\./, ''))
+    .filter(Boolean)
+  if (noProxy.some(entry => entry === '*' || host === entry || host.endsWith(`.${entry}`))) {
+    return undefined
+  }
+  const proxyUrl =
+    process.env['HTTPS_PROXY'] || process.env['https_proxy'] ||
+    process.env['ALL_PROXY'] || process.env['all_proxy']
+  if (!proxyUrl) return undefined
+  try {
+    return new HttpsProxyAgent(proxyUrl)
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -240,7 +274,11 @@ export function startReverseTunnelConnector(
       [NODE_HEADERS.pluginVersion]: museNodeVersion,
     }
 
-    const ws = new WebSocket(wsUrl, { headers, maxPayload: config.maxWsMessageBytes })
+    const ws = new WebSocket(wsUrl, {
+      headers,
+      maxPayload: config.maxWsMessageBytes,
+      agent: proxyAgentFor(wsUrl),
+    })
     currentSocket = ws
 
     let alive = true

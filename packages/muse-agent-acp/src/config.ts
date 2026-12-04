@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs'
 import { sha256Hex, type TokenDigestEntry } from '@dsh-hub/protocol'
 
 export interface MuseNodeConfig {
@@ -20,14 +19,12 @@ export interface MuseNodeConfig {
   hubUrl?: string
   /** API Key issued by Mais when adding the node (reverse mode). */
   apiKey?: string
-  /** A2A service base URL (default http://127.0.0.1:9877/). */
-  a2aUrl?: string
-  /** A2A Bearer token; wins over a2aConfigPath. */
-  a2aToken?: string
-  /** Path to the A2A server config.json whose `token` field is used when a2aToken is unset. */
-  a2aConfigPath?: string
-  /** A2A task poll interval while a prompt is in flight (default 2000). */
-  pollIntervalMs?: number
+  /** Wake control endpoint bind host (default 127.0.0.1; localhost only). */
+  wakeHost?: string
+  /** Wake control endpoint bind port (default 9482; 0 disables it — prompts then have no executor). */
+  wakePort?: number
+  /** How long a fetched prompt stays invisible before it is offered again (default 10 min). */
+  wakeVisibilityMs?: number
   /** Max wait per prompt (default 30 min). */
   promptTimeoutMs?: number
   /** Reverse tunnel reconnect backoff bounds (defaults 1000 / 30000). */
@@ -46,23 +43,13 @@ export interface ResolvedMuseNodeConfig {
   readonly tokenDigests: readonly TokenDigestEntry[]
   readonly hubUrl?: string
   readonly apiKey?: string
-  readonly a2aUrl: string
-  readonly a2aToken?: string
-  readonly pollIntervalMs: number
+  readonly wakeHost: string
+  readonly wakePort: number
+  readonly wakeVisibilityMs: number
   readonly promptTimeoutMs: number
   readonly reconnectMinMs: number
   readonly reconnectMaxMs: number
   readonly maxWsMessageBytes: number
-}
-
-/** Read the `token` field from an A2A server config.json; undefined when unreadable. */
-export function loadA2aTokenFromConfigFile(path: string): string | undefined {
-  try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { token?: unknown }
-    return typeof parsed.token === 'string' && parsed.token.length > 0 ? parsed.token : undefined
-  } catch {
-    return undefined
-  }
 }
 
 export function resolveMuseNodeConfig(raw: MuseNodeConfig): ResolvedMuseNodeConfig {
@@ -73,8 +60,6 @@ export function resolveMuseNodeConfig(raw: MuseNodeConfig): ResolvedMuseNodeConf
   const listenPath = (raw.listenPath ?? '/acp').startsWith('/')
     ? (raw.listenPath ?? '/acp')
     : `/${raw.listenPath}`
-  const a2aToken = raw.a2aToken?.trim()
-    || (raw.a2aConfigPath ? loadA2aTokenFromConfigFile(raw.a2aConfigPath) : undefined)
 
   return {
     nodeId: raw.nodeId?.trim() || 'muse-main',
@@ -85,9 +70,9 @@ export function resolveMuseNodeConfig(raw: MuseNodeConfig): ResolvedMuseNodeConf
     tokenDigests: digests,
     hubUrl: raw.hubUrl?.trim() || undefined,
     apiKey: raw.apiKey?.trim() || undefined,
-    a2aUrl: raw.a2aUrl?.trim() || 'http://127.0.0.1:9877/',
-    a2aToken,
-    pollIntervalMs: Math.max(100, raw.pollIntervalMs ?? 2000),
+    wakeHost: raw.wakeHost?.trim() || '127.0.0.1',
+    wakePort: raw.wakePort ?? 9482,
+    wakeVisibilityMs: Math.max(1000, raw.wakeVisibilityMs ?? 10 * 60 * 1000),
     promptTimeoutMs: Math.max(1000, raw.promptTimeoutMs ?? 30 * 60 * 1000),
     reconnectMinMs: Math.max(200, raw.reconnectMinMs ?? 1000),
     reconnectMaxMs: Math.max(1000, raw.reconnectMaxMs ?? 30000),
@@ -122,10 +107,9 @@ export function museNodeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Mus
     tokenDigests: parseJsonArray<TokenDigestEntry>(env['MUSE_ACP_TOKEN_DIGESTS'], 'MUSE_ACP_TOKEN_DIGESTS'),
     hubUrl: env['MUSE_HUB_URL'],
     apiKey: env['MUSE_HUB_API_KEY'],
-    a2aUrl: env['MUSE_A2A_URL'],
-    a2aToken: env['MUSE_A2A_TOKEN'],
-    a2aConfigPath: env['MUSE_A2A_CONFIG'],
-    pollIntervalMs: parseNumber(env['MUSE_A2A_POLL_MS']),
+    wakeHost: env['MUSE_WAKE_HOST'],
+    wakePort: parseNumber(env['MUSE_WAKE_PORT']),
+    wakeVisibilityMs: parseNumber(env['MUSE_WAKE_VISIBILITY_MS']),
     promptTimeoutMs: parseNumber(env['MUSE_PROMPT_TIMEOUT_MS']),
     reconnectMinMs: parseNumber(env['MUSE_RECONNECT_MIN_MS']),
     reconnectMaxMs: parseNumber(env['MUSE_RECONNECT_MAX_MS']),
