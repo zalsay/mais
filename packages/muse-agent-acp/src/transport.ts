@@ -29,25 +29,6 @@ function rejectUpgrade(socket: Duplex, statusCode: number, reason: string): void
 }
 
 /**
- * HTTP header values must be Latin-1: Node rejects anything else with
- * ERR_INVALID_CHAR. Display names may contain CJK (e.g. the Hub-issued
- * "Muse-竹子"), which used to crash the node on every reconnect —
- * registration succeeded, then `new WebSocket` threw synchronously and the
- * process exited. Strip non-Latin-1 characters for the header only; the
- * full display name is unchanged everywhere else.
- */
-export function toSafeHeaderValue(value: string, fallback: string): string {
-  const safe = [...value]
-    .filter(ch => {
-      const code = ch.codePointAt(0) ?? 0
-      return code >= 0x20 && code <= 0xff && code !== 0x7f
-    })
-    .join('')
-    .trim()
-  return safe || fallback
-}
-
-/**
  * Outbound WebSocket connections to the Hub must honor the standard proxy
  * environment (HTTPS_PROXY / ALL_PROXY, NO_PROXY exemptions): on hosts whose
  * egress only works through a proxy, a direct `ws` connection never reaches
@@ -288,7 +269,11 @@ export function startReverseTunnelConnector(
     const headers: Record<string, string> = {
       authorization: `Bearer ${activeTrust.connectionToken}`,
       [NODE_HEADERS.nodeId]: config.nodeId,
-      [NODE_HEADERS.nodeName]: toSafeHeaderValue(config.displayName, config.nodeId),
+      // No nodeName header: the Hub authenticates the tunnel by nodeId +
+      // trustId and already knows the display name from registration.
+      // Sending it anyway once crashed the node — display names may
+      // contain CJK (e.g. "Muse-竹子") and Node rejects non-Latin-1
+      // header values with ERR_INVALID_CHAR.
       [NODE_HEADERS.trustId]: activeTrust.trustId,
       [NODE_HEADERS.pluginVersion]: museNodeVersion,
     }
