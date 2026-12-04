@@ -9,7 +9,8 @@
 
 - ACP `session/prompt` 的文本进入本地**唤醒队列**（按 sessionId 一条在途）；
   Muse 运行时的唤醒钩子轮询本机控制口 `GET /pending` 取到任务并唤醒智能体，
-  智能体完成后 `POST /resolve` 回填，回填文本以 `agent_message_chunk` 回流：
+  智能体通过 `POST /resolve` 发消息，正文以 `agent_message_chunk` 回流：
+  - `state=in-progress` → 发出一条独立消息，保留本轮，可重复发送；
   - `state=completed` → 回复文本 + `end_turn`；
   - `state=input-required` → 回复文本 + `end_turn`（智能体在等追问，同一 session
     的下一条 prompt 自然续上）；
@@ -25,8 +26,18 @@
 | 接口 | 说明 |
 |---|---|
 | `GET /pending` | 取待办 prompt（取走即进入可见性窗口） |
-| `POST /resolve` | `{ sessionId, text, state? }` 回填结果，`state` ∈ `completed` / `input-required` / `failed` |
+| `POST /resolve` | `{ sessionId, taskId?, text, state? }` 发出消息或结束本轮，`state` ∈ `in-progress` / `completed` / `input-required` / `failed` |
 | `GET /healthz` | `{ status, pending }` |
+
+多条回复使用 `/pending` 返回的同一个待办 `id` 作为 `taskId`：
+
+```jsonl
+{"sessionId":"…","taskId":"…","state":"in-progress","text":"收到了。"}
+{"sessionId":"…","taskId":"…","state":"in-progress","text":"初步检查已完成。"}
+{"sessionId":"…","taskId":"…","state":"completed","text":"这是最终结果。"}
+```
+
+`in-progress` 必须携带 `taskId` 和非空正文；同一轮的结束请求也须带这个 ID，迟到的旧请求不会作用到新一轮。旧的单条回复调用仍可只传 `sessionId` 和 `text`，默认结束本轮。多条回复不是多轮并发：单个会话仍只有一轮在途。
 
 ## 连接模式
 

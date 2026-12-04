@@ -17,6 +17,7 @@ import type {
   SessionStatusCategory,
   TodoEntry,
 } from '../types.js'
+import { appendIdentifiedAcpText, applyAcpSessionUpdate } from '../utils/acpNotification.js'
 import { groupSessionsByTitle } from '../utils/sessionGroups.js'
 
 function sessionKey(serverId: string, sessionId: string): string {
@@ -51,8 +52,9 @@ function extractTextFromBlocks(content: unknown): string {
     .join('')
 }
 
-function foldRawEventsToTimeline(
+export function foldRawEventsToTimeline(
   entries: Array<{ event: { seq: number; time: number; type: string; data: Record<string, unknown> } }>,
+  running = true,
 ): { messages: ChatTimelineNode[]; todos: TodoEntry[] } {
   const messages: ChatTimelineNode[] = []
   let todos: TodoEntry[] = []
@@ -75,8 +77,15 @@ function foldRawEventsToTimeline(
     return activeAssistant
   }
 
+  const finishReplayedAcpReply = () => {
+    if (activeAssistant?.isStreaming && activeAssistant.id.startsWith('acp-msg-')) {
+      messages[messages.length - 1] = { ...activeAssistant, isStreaming: false }
+    }
+  }
+
   for (const { event } of entries) {
     if (event.type === 'user/message') {
+      finishReplayedAcpReply()
       activeAssistant = undefined
       const text = extractTextFromBlocks(event.data['content'])
       const source = event.data['source'] as { kind?: string } | undefined
@@ -90,12 +99,18 @@ function foldRawEventsToTimeline(
         })
       }
     } else if (event.type === 'assistant/chunk') {
-      const target = ensureAssistant(event.seq, event.time)
       const chunk = event.data['chunk'] as { type?: string; text?: string } | undefined
       if (chunk?.type === 'text-delta' && chunk.text) {
-        activeAssistant = { ...target, text: target.text + chunk.text }
-        messages[messages.length - 1] = activeAssistant
+        const messageId = event.data['messageId']
+        if (typeof messageId === 'string' && messageId) {
+          activeAssistant = appendIdentifiedAcpText(messages, messageId, chunk.text, event.time, event.seq)
+        } else {
+          const target = ensureAssistant(event.seq, event.time)
+          activeAssistant = { ...target, text: target.text + chunk.text }
+          messages[messages.length - 1] = activeAssistant
+        }
       } else if (chunk?.type === 'reasoning-delta' && chunk.text) {
+        const target = ensureAssistant(event.seq, event.time)
         activeAssistant = { ...target, reasoning: (target.reasoning ?? '') + chunk.text }
         messages[messages.length - 1] = activeAssistant
       }
@@ -174,6 +189,7 @@ function foldRawEventsToTimeline(
     }
   }
 
+  if (!running) finishReplayedAcpReply()
   return { messages, todos }
 }
 
@@ -647,6 +663,23 @@ export const useHubStore = defineStore('hub', () => {
           summaryText: lastMsg?.text ? lastMsg.text.slice(0, 120) : cur.summaryText,
         })
       }
+      return
+    }
+
+    if (event.channel === 'acp') {
+      const sid = event.notification.sessionId
+      if (!sid) return
+      const k = sessionKey(event.serverId, sid)
+      const node = nodes.value.find(n => n.serverId === event.serverId)
+      const cur = sessionsMap.value.get(k) ?? upsertSessionFromSummary({
+        serverId: event.serverId,
+        serverName: node?.displayName ?? event.serverId,
+        sessionId: sid,
+        updatedAt: Date.now(),
+        running: false,
+        blank: false,
+      })
+      sessionsMap.value.set(k, applyAcpSessionUpdate(cur, event.notification))
     }
   }
 
@@ -804,9 +837,9 @@ export const useHubStore = defineStore('hub', () => {
           client.callRpc<SessionModelsSnapshot>(serverId, 'session.models', { sessionId }).catch(() => undefined),
           client.callRpc<{ presets: AgentPresetItem[] }>(serverId, 'agentPreset.list', {}).catch(() => undefined),
         ])
-        const folded = foldRawEventsToTimeline(history.events)
         const earliestSeq = history.events[0]?.event.seq
         const latest = sessionsMap.value.get(k) ?? cur
+        const folded = foldRawEventsToTimeline(history.events, latest.running)
         sessionsMap.value.set(k, {
           ...latest,
           messages: folded.messages,
@@ -847,7 +880,7 @@ export const useHubStore = defineStore('hub', () => {
         beforeSeq: cur.earliestSeq,
         maxMessages: 50,
       })
-      const folded = foldRawEventsToTimeline(history.events)
+      const folded = foldRawEventsToTimeline(history.events, false)
       const latest = sessionsMap.value.get(cur.key) ?? cur
       sessionsMap.value.set(cur.key, {
         ...latest,

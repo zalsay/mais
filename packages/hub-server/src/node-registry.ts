@@ -643,14 +643,16 @@ export class NodeRegistry {
           const res = await entry.connection.listSessions({})
           for (const s of res.sessions) {
             const dshMeta = (s._meta?.[DSH_META_KEY] as Record<string, unknown> | undefined) ?? {}
+            const running = Boolean(dshMeta['running']) || entry.connection.isPureAcpSessionRunning(s.sessionId)
+            const title = s.title ?? entry.connection.getPureAcpSessionTitle(s.sessionId)
             items.push({
               serverId: entry.serverId,
               serverName,
               sessionId: s.sessionId,
               updatedAt: s.updatedAt ? Date.parse(s.updatedAt) : Date.now(),
-              running: Boolean(dshMeta['running']),
+              running,
               blank: Boolean(dshMeta['blank']),
-              title: s.title ?? undefined,
+              title,
               cwd: s.cwd,
             })
           }

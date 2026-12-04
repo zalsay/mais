@@ -42,6 +42,11 @@ import {
   type HubDownlinkEvent,
   type WebSocketLike,
 } from '@dsh-hub/protocol'
+import {
+  buildAcpPromptBlocks,
+  formatAcpErrorMessage,
+  PureAcpSessionStore,
+} from './pure-acp-session.js'
 
 export interface NodeConnectionEvents {
   onDownlink(event: HubDownlinkEvent): void
@@ -67,6 +72,8 @@ export class AcpNodeConnection {
   private readonly clientConn: ClientSideConnection
   private readonly promptTextListeners = new Map<string, (text: string) => void>()
   private readonly pendingPermissions = new Map<string, PendingPermission>()
+  private readonly beforePureAcpChunk = new Map<string, () => void>()
+  private readonly pureAcp = new PureAcpSessionStore()
   private readonly events: NodeConnectionEvents
 
   agentInfo: Implementation | null | undefined
@@ -118,13 +125,17 @@ export class AcpNodeConnection {
         if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
           this.promptTextListeners.get(notification.sessionId)?.(update.content.text)
         }
-        // For pure ACP nodes (no _dsh/mux.frame), forward standard ACP updates directly.
+        // For pure ACP nodes (no _dsh/mux.frame), track session events and forward standard ACP updates.
         if (!this.isDshNode) {
-          this.events.onDownlink({
-            serverId: this.serverId,
-            channel: 'acp',
-            notification,
-          })
+          this.beforePureAcpChunk.get(notification.sessionId)?.()
+          const suppressed = this.pureAcp.recordNotification(notification)
+          if (!suppressed) {
+            this.events.onDownlink({
+              serverId: this.serverId,
+              channel: 'acp',
+              notification,
+            })
+          }
         }
       },
 
@@ -208,6 +219,225 @@ export class AcpNodeConnection {
       this.dshCapabilities = dshMeta
       await this.clientConn.extMethod(DSH_EXT_METHODS.eventsSubscribe, { subscribe: true })
     }
+  }
+
+  isPureAcpSessionRunning(sessionId: string): boolean {
+    return this.beforePureAcpChunk.has(sessionId) || this.pureAcp.isRunning(sessionId) || this.hasCoordinatorPrompt(sessionId)
+  }
+
+  getPureAcpSessionTitle(sessionId: string): string | undefined {
+    return this.pureAcp.getTitle(sessionId)
+  }
+
+  /**
+   * Dispatch a Hub RPC request, natively on DSH nodes or translated to standard
+   * ACP + synthesized Hub session lifecycle events on pure ACP nodes.
+   */
+  async callRpc(method: string, payload: unknown, rpcId: string = randomUUID()): Promise<DshRpcExtResult> {
+    if (this.isDshNode) {
+      return this.callDshRpc(method, payload, rpcId)
+    }
+    const result = await this.translateRpcToStandardAcp(method, payload, rpcId)
+    return { rpcId, result }
+  }
+
+  private emitPureAcpMuxEvent(rpcId: string, sessionId: string, event: { readonly seq: number; readonly time: number; readonly type: string; readonly data: Record<string, unknown> }): void {
+    this.events.onDownlink({
+      serverId: this.serverId,
+      channel: 'mux',
+      rpcId,
+      frame: { type: 'session/event', sessionId, event },
+    })
+  }
+
+  private emitPureAcpSessionStatus(rpcId: string, sessionId: string, running: boolean): void {
+    this.events.onDownlink({
+      serverId: this.serverId,
+      channel: 'host',
+      rpcId,
+      frame: { type: 'host/session-status', sessionId, running },
+    })
+  }
+
+  private async translateRpcToStandardAcp(
+    method: string,
+    payload: unknown,
+    rpcId: string,
+  ): Promise<DshRpcExtResult['result']> {
+    const p = (payload ?? {}) as Record<string, unknown>
+    try {
+      switch (method) {
+        case 'host.listDirectory': {
+          const requested = typeof p['path'] === 'string' && p['path'].trim() ? p['path'].trim() : '/'
+          return {
+            ok: true,
+            value: { path: requested, ancestors: [], home: requested, entries: [] },
+          }
+        }
+        case 'agentPreset.list':
+          return { ok: true, value: { presets: [] } }
+        case 'session.list': {
+          const res = await this.listSessions({})
+          return {
+            ok: true,
+            value: {
+              items: res.sessions.map(s => {
+                const updatedAt = s.updatedAt ? Date.parse(s.updatedAt) : Date.now()
+                this.pureAcp.recordSessionMeta(s.sessionId, { cwd: s.cwd, title: s.title, updatedAt })
+                const title = s.title ?? this.pureAcp.getTitle(s.sessionId)
+                return {
+                  sessionId: s.sessionId,
+                  updatedAt,
+                  running: this.isPureAcpSessionRunning(s.sessionId),
+                  blank: false,
+                  cwd: s.cwd,
+                  projections: title ? { asOfSeq: 0, values: { title } } : undefined,
+                }
+              }),
+            },
+          }
+        }
+        case 'session.create': {
+          const cwd = typeof p['cwd'] === 'string' && p['cwd'].trim() ? p['cwd'] : process.cwd()
+          const res = await this.newSession({ cwd, mcpServers: [] })
+          this.pureAcp.recordSessionMeta(res.sessionId, { cwd, updatedAt: Date.now() })
+          this.events.onDownlink({
+            serverId: this.serverId,
+            channel: 'host',
+            rpcId,
+            frame: { type: 'host/session-added', sessionId: res.sessionId, blank: false, cwd },
+          })
+          return { ok: true, value: { sessionId: res.sessionId } }
+        }
+        case 'session.history': {
+          const sessionId = typeof p['sessionId'] === 'string' ? p['sessionId'] : ''
+          if (!sessionId) {
+            return { ok: false, error: { code: 'bad-request', message: 'sessionId is required' } }
+          }
+          if (!this.pureAcp.hasEvents(sessionId) && !this.isPureAcpSessionRunning(sessionId) && this.agentCapabilities?.loadSession) {
+            this.pureAcp.beginCapture(sessionId)
+            try {
+              await this.loadSession({ sessionId, cwd: this.pureAcp.getCwd(sessionId) ?? '', mcpServers: [] })
+            } catch {
+              // Some ACP agents reject loadSession for unknown sessions; return available local history.
+            } finally {
+              this.pureAcp.endCapture(sessionId)
+            }
+          }
+          const beforeSeq = typeof p['beforeSeq'] === 'number' ? p['beforeSeq'] : undefined
+          const maxMessages = typeof p['maxMessages'] === 'number' ? p['maxMessages'] : 50
+          return { ok: true, value: this.pureAcp.getHistory(sessionId, { beforeSeq, maxMessages }) }
+        }
+        case 'session.prompt':
+          return await this.runPureAcpPrompt(p, rpcId)
+        case 'session.cancel': {
+          const sessionId = typeof p['sessionId'] === 'string' ? p['sessionId'] : ''
+          if (!sessionId) {
+            return { ok: false, error: { code: 'bad-request', message: 'sessionId is required' } }
+          }
+          await this.cancel(sessionId)
+          return { ok: true, value: { accepted: true } }
+        }
+        default:
+          return {
+            ok: false,
+            error: { code: 'bad-request', message: `Pure ACP node does not support dsh method: ${method}` },
+          }
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        error: { code: 'internal', message: formatAcpErrorMessage(error) },
+      }
+    }
+  }
+
+  private async runPureAcpPrompt(
+    payload: Record<string, unknown>,
+    rpcId: string,
+  ): Promise<DshRpcExtResult['result']> {
+    const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'].trim() : ''
+    if (!sessionId) {
+      return { ok: false, error: { code: 'bad-request', message: 'sessionId is required' } }
+    }
+    const rawContent = Array.isArray(payload['content'])
+      ? (payload['content'] as Array<Record<string, unknown>>)
+      : []
+    const promptBlocks = buildAcpPromptBlocks(rawContent)
+    if (promptBlocks.length === 0) {
+      return { ok: false, error: { code: 'bad-request', message: 'Prompt content is empty' } }
+    }
+    if (this.isPureAcpSessionRunning(sessionId)) {
+      return { ok: false, error: { code: 'conflict', message: '该会话上一条消息仍在等待响应，请等待完成后再发送或先停止。' } }
+    }
+
+    let turnStartedEmitted = false
+    let rpcReturned = false
+    const ensureTurnStarted = (): void => {
+      if (turnStartedEmitted) return
+      turnStartedEmitted = true
+      const { turnStart, userMessage } = this.pureAcp.beginTurn(sessionId, rawContent)
+      this.emitPureAcpSessionStatus(rpcId, sessionId, true)
+      this.emitPureAcpMuxEvent(rpcId, sessionId, turnStart.event)
+      this.emitPureAcpMuxEvent(rpcId, sessionId, userMessage.event)
+    }
+
+    this.beforePureAcpChunk.set(sessionId, ensureTurnStarted)
+    const promptPromise = this.prompt({ sessionId, prompt: promptBlocks })
+
+    const settledPromise = promptPromise.then(
+      ({ stopReason }) => {
+        if (this.beforePureAcpChunk.get(sessionId) === ensureTurnStarted) {
+          this.beforePureAcpChunk.delete(sessionId)
+        }
+        ensureTurnStarted()
+        const kind = stopReason === 'cancelled'
+          ? 'cancelled'
+          : stopReason === 'max_tokens'
+            ? 'max-tokens'
+            : 'completed'
+        const turnEnd = this.pureAcp.endTurn(sessionId, { kind })
+        this.emitPureAcpMuxEvent(rpcId, sessionId, turnEnd.event)
+        this.emitPureAcpSessionStatus(rpcId, sessionId, false)
+        return { ok: true as const }
+      },
+      (error: unknown) => {
+        if (this.beforePureAcpChunk.get(sessionId) === ensureTurnStarted) {
+          this.beforePureAcpChunk.delete(sessionId)
+        }
+        const message = formatAcpErrorMessage(error)
+        if (turnStartedEmitted || rpcReturned) {
+          ensureTurnStarted()
+          const turnEnd = this.pureAcp.endTurn(sessionId, { kind: 'error', error: { message } })
+          this.emitPureAcpMuxEvent(rpcId, sessionId, turnEnd.event)
+          if (rpcReturned) {
+            this.events.onDownlink({
+              serverId: this.serverId,
+              channel: 'host',
+              rpcId,
+              frame: { type: 'host/agent-error', sessionId, message },
+            })
+          }
+          this.emitPureAcpSessionStatus(rpcId, sessionId, false)
+        }
+        return { ok: false as const, message }
+      },
+    )
+
+    const raceResult = await Promise.race([
+      settledPromise.then(outcome => ({ finished: true as const, outcome })),
+      new Promise<{ finished: false }>(resolve => setTimeout(() => resolve({ finished: false }), 80)),
+    ])
+
+    rpcReturned = true
+    if (raceResult.finished && !raceResult.outcome.ok) {
+      return {
+        ok: false,
+        error: { code: 'bad-request', message: raceResult.outcome.message },
+      }
+    }
+    ensureTurnStarted()
+    return { ok: true, value: { accepted: true } }
   }
 
   // ---- DSH Extension Calls ----

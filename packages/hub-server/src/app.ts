@@ -642,13 +642,7 @@ export async function buildHubApp(
     }
 
     const rpcId = parsed.data.rpcId ?? randomUUID()
-    if (conn.isDshNode) {
-      return conn.callDshRpc(parsed.data.method, parsed.data.payload, rpcId)
-    }
-
-    // Standard pure-ACP node fallback for core session operations
-    const result = await translateRpcToStandardAcp(conn, parsed.data.method, parsed.data.payload)
-    return { rpcId, result }
+    return conn.callRpc(parsed.data.method, parsed.data.payload, rpcId)
   })
 
   app.post<{ Params: { serverId: string } }>('/api/nodes/:serverId/typert', async (request, reply) => {
@@ -827,64 +821,4 @@ function resolveStaticRoot(explicitDir?: string): string | undefined {
     return monorepoUiDist
   }
   return undefined
-}
-
-async function translateRpcToStandardAcp(
-  conn: AcpNodeConnection,
-  method: string,
-  payload: unknown,
-): Promise<{ ok: true; value: unknown } | { ok: false; error: { code: string; message: string } }> {
-  const p = (payload ?? {}) as Record<string, unknown>
-  try {
-    switch (method) {
-      case 'session.list': {
-        const res = await conn.listSessions({})
-        return {
-          ok: true,
-          value: {
-            items: res.sessions.map(s => ({
-              sessionId: s.sessionId,
-              updatedAt: s.updatedAt ? Date.parse(s.updatedAt) : Date.now(),
-              running: false,
-              blank: false,
-              cwd: s.cwd,
-              projections: s.title ? { asOfSeq: 0, values: { title: s.title } } : undefined,
-            })),
-          },
-        }
-      }
-      case 'session.create': {
-        const res = await conn.newSession({
-          cwd: typeof p['cwd'] === 'string' ? p['cwd'] : process.cwd(),
-          mcpServers: [],
-        })
-        return { ok: true, value: { sessionId: res.sessionId } }
-      }
-      case 'session.prompt': {
-        const parts = (p['content'] as Array<{ type: string; text?: string }>) ?? []
-        const promptBlocks = parts
-          .filter(part => part.type === 'text' && typeof part.text === 'string')
-          .map(part => ({ type: 'text' as const, text: part.text! }))
-        void conn.prompt({
-          sessionId: String(p['sessionId']),
-          prompt: promptBlocks,
-        })
-        return { ok: true, value: { accepted: true } }
-      }
-      case 'session.cancel': {
-        await conn.cancel(String(p['sessionId']))
-        return { ok: true, value: { accepted: true } }
-      }
-      default:
-        return {
-          ok: false,
-          error: { code: 'bad-request', message: `Pure ACP node does not support dsh method: ${method}` },
-        }
-    }
-  } catch (error) {
-    return {
-      ok: false,
-      error: { code: 'internal', message: error instanceof Error ? error.message : String(error) },
-    }
-  }
 }
