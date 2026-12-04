@@ -11,6 +11,8 @@ const selectedServerId = ref('')
 const cwd = ref('/srv')
 const selectedPreset = ref('standard')
 const presets = ref<AgentPresetItem[]>([])
+const dirSupported = ref(true)
+const presetsSupported = ref(true)
 const listing = ref<DirectoryListing | null>(null)
 const loadingDir = ref(false)
 const creating = ref(false)
@@ -27,7 +29,11 @@ async function loadDirectory(path?: string): Promise<void> {
     listing.value = res
     cwd.value = res.path
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : String(err)
+    // Pure ACP nodes have no host.listDirectory (Hub answers
+    // "Pure ACP node does not support dsh method"). That is not an error
+    // for session creation: keep the cwd textbox, hide the browser.
+    dirSupported.value = false
+    listing.value = null
   } finally {
     loadingDir.value = false
   }
@@ -35,13 +41,15 @@ async function loadDirectory(path?: string): Promise<void> {
 
 async function onServerChange(): Promise<void> {
   if (!selectedServerId.value) return
+  dirSupported.value = true
+  presetsSupported.value = true
   await Promise.all([
     loadDirectory(),
     store.fetchServerPresets(selectedServerId.value).then((list) => {
       presets.value = list
       const def = list.find(p => p.isDefault) ?? list[0]
       if (def) selectedPreset.value = def.id
-    }).catch(() => { presets.value = [] }),
+    }).catch(() => { presets.value = []; presetsSupported.value = false }),
   ])
 }
 
@@ -63,7 +71,7 @@ async function submit(): Promise<void> {
     await store.createNewSession({
       serverId: selectedServerId.value,
       cwd: cwd.value.trim(),
-      agentPreset: selectedPreset.value || undefined,
+      agentPreset: presetsSupported.value ? selectedPreset.value || undefined : undefined,
     })
     emit('close')
   } catch (err) {
@@ -98,14 +106,13 @@ async function submit(): Promise<void> {
           </select>
         </label>
 
-        <label class="flex flex-col gap-1 text-xs text-studio-muted">
+        <label v-if="presetsSupported" class="flex flex-col gap-1 text-xs text-studio-muted">
           <span>预设角色</span>
           <select
             v-model="selectedPreset"
             class="rounded-lg border border-studio-border aurora-surface px-3 py-2 text-sm text-studio-ink focus:border-studio-accent focus:outline-none"
           >
             <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name || p.id }}</option>
-            <option v-if="presets.length === 0" value="standard">standard</option>
           </select>
         </label>
       </div>
@@ -120,6 +127,7 @@ async function submit(): Promise<void> {
             class="min-w-0 flex-1 rounded-lg border border-studio-border aurora-surface px-3 py-2 font-mono text-xs text-studio-ink focus:border-studio-accent focus:outline-none"
           />
           <button
+            v-if="dirSupported"
             type="button"
             class="px-3 py-2 rounded-lg border border-studio-border bg-studio-panel text-xs text-studio-ink hover:border-studio-accent/50"
             @click="loadDirectory(cwd)"
@@ -128,7 +136,7 @@ async function submit(): Promise<void> {
           </button>
         </div>
 
-        <div v-if="listing" class="rounded-xl border border-studio-border bg-studio-bg/70 p-2.5 max-h-44 overflow-y-auto flex flex-col gap-1">
+        <div v-if="dirSupported && listing" class="rounded-xl border border-studio-border bg-studio-bg/70 p-2.5 max-h-44 overflow-y-auto flex flex-col gap-1">
           <div class="flex flex-wrap items-center gap-1 text-[11px] font-mono text-studio-muted pb-1 border-b border-studio-border/60">
             <button
               v-for="anc in listing.ancestors"
