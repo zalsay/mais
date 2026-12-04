@@ -1,0 +1,13 @@
+{
+  "webhookConnectors": [
+    {
+      "id": "telegram-main",
+      "provider": "telegram",
+      "secretEnv": "MAIS_TELEGRAM_WEBHOOK_SECRET",
+      "botTokenEnv": "MAIS_TELEGRAM_BOT_TOKEN",
+      "user": "alice",
+      "userCreatedAt": "2026-12-03T00:00:00.000Z",
+      "senderAllowlist": ["123456789"]
+    }
+  ]
+}

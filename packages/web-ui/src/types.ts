@@ -6,9 +6,17 @@ export interface ToolCallEntry {
   readonly callId: string
   readonly name: string
   readonly argumentsRaw: string
-  readonly status: 'running' | 'completed' | 'failed'
+  readonly status: 'running' | 'completed' | 'failed' | 'unconfirmed'
   readonly output?: string
   readonly isError?: boolean
+}
+
+export interface ChatAttachmentItem {
+  readonly kind: 'image' | 'file'
+  readonly name: string
+  readonly mimeType?: string
+  readonly size?: number
+  readonly previewUrl?: string
 }
 
 export interface ChatTimelineNode {
@@ -17,6 +25,7 @@ export interface ChatTimelineNode {
   readonly role: 'user' | 'assistant' | 'system-notice'
   readonly time: number
   readonly text: string
+  readonly attachments?: ChatAttachmentItem[]
   readonly reasoning?: string
   readonly toolCalls?: ToolCallEntry[]
   readonly isStreaming?: boolean
@@ -135,6 +144,7 @@ export interface CoordinatorMessage {
   readonly text: string
   readonly badge?: string
   readonly mentions?: readonly string[]
+  readonly sessionTarget?: { readonly serverId: string; readonly sessionId: string }
   readonly time: number
 }
 

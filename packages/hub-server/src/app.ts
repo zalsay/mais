@@ -9,6 +9,7 @@ import {
   extractApiKey,
   extractBearerToken,
   HUB_NODE_ENDPOINTS,
+  MAIS_TASK_STATUSES,
   NODE_HEADERS,
   verifyTokenAgainstDigests,
   type CoordinatorEvent,
@@ -18,9 +19,13 @@ import {
   type WebSocketLike,
 } from '@dsh-hub/protocol'
 import { ApiKeyStore, type VerifiedApiKeyPrincipal } from './api-key-store.js'
+import { registerBotSessionRoutes } from './bot-session-access.js'
 import type { HubServerConfig } from './config.js'
-import { CoordinatorError } from './coordinator.js'
+import { CoordinatorContextError, CoordinatorError } from './coordinator.js'
+import { MAIS_MEMORY_KEY } from './coordinator-journal.js'
 import { createCoordinator } from './coordinator-runtime.js'
+import { MaisScheduler } from './mais-scheduler.js'
+import { configureMaisWebhooks } from './mais-webhook.js'
 import type { AcpNodeConnection } from './node-connection.js'
 import { NodeRegistry } from './node-registry.js'
 import type { PersistedTrustedNodeRecord } from './node-store.js'
@@ -69,9 +74,14 @@ const addNodeBodySchema = z.object({
   tags: z.array(z.string()).optional(),
 })
 
-const renameNodeBodySchema = z.object({
-  displayName: z.string().trim().min(1).max(100),
-})
+const updateNodeBodySchema = z.object({
+  displayName: z.string().trim().min(1).max(100).optional(),
+  botShape: z.string().trim().max(32).nullable().optional(),
+  botColor: z.string().trim().max(32).nullable().optional(),
+}).refine(
+  data => data.displayName !== undefined || data.botShape !== undefined || data.botColor !== undefined,
+  { message: 'At least one node property must be provided' },
+)
 
 const rpcBodySchema = z.object({
   method: z.string().min(1),
@@ -224,7 +234,8 @@ export async function buildHubApp(
   readonly userStore: UserStore
   readonly apiKeyStore: ApiKeyStore
 }> {
-  const coordinator = config.coordinator ? createCoordinator(config.coordinator, registry) : undefined
+  const coordination = config.coordinator ? await createCoordinator(config.coordinator, registry) : undefined
+  const coordinator = coordination?.coordinator
   const userStore = new UserStore(config.usersFile)
   const apiKeyStore = new ApiKeyStore(config.apiKeysFile)
   const sessionManager = new AuthSessionManager()
@@ -240,26 +251,184 @@ export async function buildHubApp(
   })
 
   app.addHook('onClose', async () => {
+    coordination?.journal?.close()
     await registry.closeAll()
   })
 
-  app.addHook('preClose', async () => { coordinator?.close() })
+  const scheduler = coordinator?.allows('schedules') && coordination?.journal ? new MaisScheduler(coordination.journal, coordinator, ownerKey => {
+    const [username, createdAt] = JSON.parse(ownerKey) as [string, string]
+    return userStore.getUser(username)?.createdAt === createdAt
+  }, error => app.log.error(error, 'Mais scheduler tick failed')) : undefined
+  const webhooks = await configureMaisWebhooks(app, config, userStore, coordinator, coordination?.journal)
+  app.addHook('onListen', async () => { scheduler?.start() })
+  app.addHook('preClose', async () => {
+    webhooks?.stop()
+    scheduler?.stop()
+    await coordinator?.close()
+    await scheduler?.wait()
+    await webhooks?.wait()
+  })
 
-  app.post('/api/coordinator/turn', { bodyLimit: 100_000 }, async (request, reply) => {
+  const coordinatorRequestId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)
+  function personalOwner(request: FastifyRequest, reply: FastifyReply, needsCoordinator = false): string | undefined {
+    void reply.header('cache-control', 'no-store')
     const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
     if (!auth.ok) return
-    if (!coordinator) return reply.code(503).send({ error: 'coordinator_unconfigured', message: '主 Agent 未配置。' })
+    if (needsCoordinator && !coordinator) {
+      void reply.code(503).send({ error: 'coordinator_unconfigured', message: '主 Agent 未配置。' })
+      return
+    }
     const owner = auth.session && userStore.getUser(auth.session.username)
-    if (!owner) return reply.code(403).send({ error: 'user_session_required', message: '请使用个人账户登录主 Agent。' })
-    const input = z.object({ text: z.string().trim().min(1).max(16000) }).safeParse(request.body)
-    if (!input.success) return reply.code(400).send({ error: 'invalid_request', message: '请输入 1–16000 字符的消息。' })
+    if (!owner) {
+      void reply.code(403).send({ error: 'user_session_required', message: needsCoordinator ? '请使用个人账户登录主 Agent。' : '请使用个人账户登录 Mais Bot。' })
+      return
+    }
+    return JSON.stringify([owner.username, owner.createdAt])
+  }
+
+  function coordinatorOwner(request: FastifyRequest, reply: FastifyReply): string | undefined {
+    return personalOwner(request, reply, true)
+  }
+
+  const botModelId = z.string().trim().min(1).max(128)
+  const botModelUpdate = z.discriminatedUnion('action', [
+    z.strictObject({ action: z.literal('preferences'), defaultModel: botModelId.nullable(),
+      models: z.array(z.strictObject({ id: botModelId, name: z.string().trim().min(1).max(120).optional(), selectable: z.boolean() })).max(64) }),
+    z.strictObject({ action: z.literal('select'), model: botModelId.nullable() }),
+  ])
+  app.get('/api/mais-bot/native-settings', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner || !coordinator) return
+    const coordinatorConfig = config.coordinator
+    const native = coordinatorConfig?.transport === 'dsh-native' ? coordinatorConfig.dshNative : undefined
+    const token = native?.tokenEnv ? process.env[native.tokenEnv] : undefined
+    if (!token) return reply.code(503).send({ error: 'native_settings_unavailable', message: 'Mais Bot 专用 DSH 原生配置暂不可用。' })
+    const proto = String(request.headers['x-forwarded-proto'] ?? request.protocol).split(',', 1)[0]?.trim() || 'https'
+    const host = String(request.headers['x-forwarded-host'] ?? request.headers.host ?? '').split(',', 1)[0]?.trim() ?? ''
+    if (!host || !['http', 'https'].includes(proto) || !/^[A-Za-z0-9.\-\[\]:]+$/.test(host)) return reply.code(503).send({ error: 'native_settings_unavailable', message: 'Mais Bot 原生配置地址暂不可用。' })
+    const target = new URL('/mais-dsh/', `${proto}://${host}`)
+    target.searchParams.set('token', token)
+    void reply.header('cache-control', 'no-store')
+    return reply.redirect(target.toString(), 302)
+  })
+
+  app.get('/api/mais-bot/models', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner || !coordinator) return
+    try {
+      const { models, canSelect, sessionExists } = await coordinator.modelConfig(owner)
+      return { models, canSelect, sessionExists }
+    } catch (error) {
+      if (error instanceof CoordinatorError) return reply.code(error.status).send({ error: 'model_config_unavailable', message: error.message })
+      throw error
+    }
+  })
+  app.get('/api/mais-bot/model-config', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner || !coordinator) return
+    try { return await coordinator.modelConfig(owner) }
+    catch (error) {
+      if (error instanceof CoordinatorError) return reply.code(error.status).send({ error: 'model_config_unavailable', message: error.message })
+      throw error
+    }
+  })
+  app.put('/api/mais-bot/model-config', { bodyLimit: 32_000 }, async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner || !coordinator) return
+    if (!request.headers['content-type']?.startsWith('application/json')) return reply.code(415).send({ error: 'json_required' })
+    const update = botModelUpdate.safeParse(request.body)
+    if (!update.success) return reply.code(400).send({ error: 'invalid_model_config', message: 'Mais Bot 模型配置格式无效。' })
+    try { return await coordinator.updateModelConfig(owner, update.data) }
+    catch (error) {
+      if (error instanceof CoordinatorError) return reply.code(error.status).send({ error: 'model_config_unavailable', message: error.message })
+      if (error instanceof CoordinatorContextError) return reply.code(409).send({ error: 'model_switch_unconfirmed', message: error.message })
+      throw error
+    }
+  })
+
+  app.get('/api/coordinator/tasks', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner || !coordinator) return
+    const query = z.object({ status: z.enum(MAIS_TASK_STATUSES).optional() }).safeParse(request.query)
+    if (!query.success) return reply.code(400).send({ error: 'invalid_task_status' })
+    return { tasks: coordinator.listTasks(owner, query.data.status) }
+  })
+
+  app.get('/api/coordinator/schedules', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner) return
+    return { schedules: coordination?.journal?.listSchedules(owner) ?? [] }
+  })
+
+  app.post<{ Params: { scheduleId: string; action: string } }>('/api/coordinator/schedules/:scheduleId/:action', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner) return
+    const id = z.uuid().safeParse(request.params.scheduleId)
+    const action = z.enum(['activate', 'cancel']).safeParse(request.params.action)
+    if (!id.success || !action.success) return reply.code(400).send({ error: 'invalid_schedule_action' })
+    if (action.data === 'activate' && !coordinator?.allows('schedules')) return reply.code(403).send({ error: 'schedule_disabled', message: '当前 Mais Bot 策略未启用定时计划。' })
+    if (!request.headers['content-type']?.startsWith('application/json')) return reply.code(415).send({ error: 'json_required' })
+    const journal = coordination?.journal
+    const schedule = action.data === 'activate' ? journal?.activateSchedule(owner, id.data) : journal?.cancelSchedule(owner, id.data)
+    if (!schedule) return reply.code(409).send({ error: 'schedule_unavailable', message: '计划不存在、已结束或执行时间已过。' })
+    return { schedule }
+  })
+
+  app.get('/api/coordinator/memory', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner) return
+    const query = z.object({ key: z.string().regex(MAIS_MEMORY_KEY).optional() }).safeParse(request.query)
+    if (!query.success) return reply.code(400).send({ error: 'invalid_memory_key' })
+    return { entries: coordination?.journal?.recallMemory(owner, query.data.key) ?? [] }
+  })
+
+  app.delete<{ Params: { key: string } }>('/api/coordinator/memory/:key', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner) return
+    const key = z.string().regex(MAIS_MEMORY_KEY).safeParse(request.params.key)
+    if (!key.success) return reply.code(400).send({ error: 'invalid_memory_key' })
+    return { deleted: coordination?.journal?.forgetMemory(owner, key.data) ?? false }
+  })
+
+  app.get('/api/coordinator/usage', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner || !coordinator) return
+    return coordinator.usage(owner)
+  })
+
+  app.get('/api/coordinator/state', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner || !coordinator) return
+    const query = z.object({ requestId: coordinatorRequestId.optional() }).safeParse(request.query)
+    if (!query.success) return reply.code(400).send({ error: 'invalid_request_id' })
+    return coordinator.status(owner, query.data.requestId)
+  })
+
+  app.post<{ Params: { requestId: string } }>('/api/coordinator/turn/:requestId/cancel', async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner || !coordinator) return
+    const id = coordinatorRequestId.safeParse(request.params.requestId)
+    if (!id.success) return reply.code(400).send({ error: 'invalid_request_id' })
+    if (!coordinator.cancel(owner, id.data)) return reply.code(409).send({ error: 'turn_not_active' })
+    return reply.code(202).send({ requestId: id.data, cancellationRequested: true })
+  })
+
+  app.post('/api/coordinator/turn', { bodyLimit: 100_000 }, async (request, reply) => {
+    const owner = coordinatorOwner(request, reply)
+    if (!owner || !coordinator) return
+    const input = z.object({ text: z.string().trim().min(1).max(16000), requestId: coordinatorRequestId.optional() }).safeParse(request.body)
+    if (!input.success) return reply.code(400).send({ error: 'invalid_request', message: '请输入 1–16000 字符的消息和有效的请求 ID。' })
+    const requestId = input.data.requestId ?? randomUUID()
 
     const output = new PassThrough()
     const abort = new AbortController()
+    const wantsSse = String(request.headers.accept ?? '').includes('text/event-stream')
     let bytes = 0
     const emit = (event: CoordinatorEvent) => {
       if (output.destroyed) return
-      const line = JSON.stringify(event) + '\n'
+      const line = wantsSse
+        ? `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
+        : JSON.stringify(event) + '\n'
       bytes += Buffer.byteLength(line)
       if (bytes > 256_000 || output.writableLength > 64_000) {
         abort.abort()
@@ -270,7 +439,7 @@ export async function buildHubApp(
     }
     let running: Promise<void>
     try {
-      running = coordinator.start(JSON.stringify([owner.username, owner.createdAt]), input.data.text, emit, abort.signal)
+      running = coordinator.start(owner, input.data.text, emit, abort.signal, requestId)
     } catch (error) {
       if (error instanceof CoordinatorError) return reply.code(error.status).send({ error: 'coordinator_unavailable', message: error.message })
       throw error
@@ -282,8 +451,8 @@ export async function buildHubApp(
       () => emit({ type: 'done' }),
       error => emit({ type: 'error', message: error instanceof Error && error.message.startsWith('主 Agent') ? error.message : '主 Agent 未能完成本轮，已保留未丢失的会话。' }),
     ).finally(() => output.end())
-    return reply.header('cache-control', 'no-store').header('x-accel-buffering', 'no')
-      .type('application/x-ndjson; charset=utf-8').send(output)
+    return reply.header('x-coordinator-request-id', requestId).header('x-accel-buffering', 'no')
+      .type(wantsSse ? 'text/event-stream; charset=utf-8' : 'application/x-ndjson; charset=utf-8').send(output)
   })
 
   app.get('/healthz', async () => ({ status: 'ok' }))
@@ -576,6 +745,8 @@ export async function buildHubApp(
 
   // ---- Unified Web UI endpoints ----
 
+  await registerBotSessionRoutes(app, config, registry, personalOwner)
+
   app.get('/api/nodes', async (request, reply) => {
     if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
     return { nodes: registry.listNodes() }
@@ -600,13 +771,13 @@ export async function buildHubApp(
 
   app.patch<{ Params: { serverId: string } }>('/api/nodes/:serverId', async (request, reply) => {
     if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
-    const parsed = renameNodeBodySchema.safeParse(request.body)
+    const parsed = updateNodeBodySchema.safeParse(request.body)
     if (!parsed.success) {
       return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
     }
-    const node = registry.renameNode(request.params.serverId, parsed.data.displayName)
+    const node = registry.updateNode(request.params.serverId, parsed.data)
     if (!node) return reply.code(404).send({ error: 'node_not_found' })
-    if (apiKeyStore.enabled) {
+    if (parsed.data.displayName !== undefined && apiKeyStore.enabled) {
       apiKeyStore.renameByNodeId(request.params.serverId, parsed.data.displayName)
     }
     return { node }

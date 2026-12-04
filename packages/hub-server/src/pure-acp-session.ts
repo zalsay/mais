@@ -181,6 +181,12 @@ export class PureAcpSessionStore {
     return this.sessions.get(sessionId)?.title
   }
 
+  setTitle(sessionId: string, title: string): void {
+    const state = this.ensure(sessionId)
+    state.title = title
+    state.updatedAt = Date.now()
+  }
+
   hasEvents(sessionId: string): boolean {
     return (this.sessions.get(sessionId)?.events.length ?? 0) > 0
   }

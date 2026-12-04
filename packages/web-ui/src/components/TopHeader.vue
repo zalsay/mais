@@ -1,15 +1,21 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 import PersonalAgentAvatar from './PersonalAgentAvatar.vue'
 
-defineProps<{ coordinatorOpen: boolean }>()
+defineProps<{ coordinatorOpen: boolean; coordinatorExpanded: boolean; leftPanelOpen: boolean; viewMode: 'workspace' | 'bot' }>()
 const emit = defineEmits<{
-  openCoordinator: [trigger: HTMLElement]
-  openNewSession: []
+  'update:viewMode': [mode: 'workspace' | 'bot']
+  toggleLeftPanel: [trigger: HTMLElement]
+  toggleCoordinatorExpanded: []
   openAccount: []
 }>()
 
 const store = useHubStore()
+const expandButton = ref<HTMLButtonElement | null>(null)
+defineExpose({
+  focusExpandButton: () => expandButton.value?.focus(),
+})
 </script>
 
 <template>
@@ -24,42 +30,88 @@ const store = useHubStore()
           {{ store.moodSubtitle }}
         </div>
       </div>
+
+      <nav
+        aria-label="页面视图切换"
+        class="ml-1 md:ml-3 inline-flex items-center rounded-xl border border-studio-border bg-studio-bg/65 p-0.5 shrink-0"
+      >
+        <button
+          type="button"
+          :aria-pressed="viewMode === 'bot'"
+          class="mobile-tap inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer"
+          :class="viewMode === 'bot'
+            ? 'bg-studio-accent text-studio-on-accent shadow-sm'
+            : 'text-studio-muted hover:text-studio-ink'"
+          @click="emit('update:viewMode', 'bot')"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">smart_toy</span>
+          <span>Bot 对话</span>
+          <span
+            v-if="store.maisBotSessions.length > 0"
+            class="rounded-full px-1.5 py-0.2 font-mono text-[10px] leading-tight"
+            :class="viewMode === 'bot' ? 'bg-black/20 text-studio-on-accent' : 'bg-studio-accent-soft text-studio-accent'"
+          >
+            {{ store.maisBotSessions.length }}
+          </span>
+        </button>
+        <button
+          type="button"
+          :aria-pressed="viewMode === 'workspace'"
+          class="mobile-tap inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer"
+          :class="viewMode === 'workspace'
+            ? 'bg-studio-accent text-studio-on-accent shadow-sm'
+            : 'text-studio-muted hover:text-studio-ink'"
+          @click="emit('update:viewMode', 'workspace')"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">grid_view</span>
+          <span>工作台</span>
+        </button>
+      </nav>
     </div>
 
     <div class="flex shrink-0 items-center gap-1.5 md:gap-2">
       <button
         type="button"
-        class="studio-header-btn mobile-tap relative z-20 px-0 border border-studio-border aurora-surface text-studio-accent md:hidden"
-        aria-label="打开协调面板"
+        class="studio-header-btn mobile-tap relative z-20 px-0 border transition-colors cursor-pointer"
+        :class="leftPanelOpen
+          ? 'border-studio-accent/55 bg-studio-accent-soft text-studio-accent'
+          : 'border-studio-border aurora-surface text-studio-muted hover:text-studio-ink hover:border-studio-accent/45'"
+        id="mais-bot-trigger"
+        :aria-label="leftPanelOpen ? '收起左侧对话区' : '展开左侧对话区'"
+        :title="leftPanelOpen ? '收起左侧对话区' : '展开左侧对话区'"
         aria-controls="coordinator-panel"
+        :aria-pressed="leftPanelOpen"
         :aria-expanded="coordinatorOpen"
-        @click="emit('openCoordinator', $event.currentTarget as HTMLElement)"
+        @click="emit('toggleLeftPanel', $event.currentTarget as HTMLElement)"
       >
-        <svg aria-hidden="true" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.8-3.2A7.5 7.5 0 1 1 20 11.5Z" />
-          <path d="M9 11.5h7" />
-        </svg>
+        <span aria-hidden="true" class="material-symbols-outlined">chat</span>
+      </button>
+
+      <button
+        v-if="viewMode === 'workspace'"
+        ref="expandButton"
+        type="button"
+        class="studio-header-btn mobile-tap relative z-20 px-0 border transition-colors cursor-pointer"
+        :class="coordinatorExpanded
+          ? 'border-studio-accent/55 bg-studio-accent-soft text-studio-accent'
+          : 'border-studio-border aurora-surface text-studio-muted hover:text-studio-ink hover:border-studio-accent/45'"
+        :aria-label="coordinatorExpanded ? '收起 Mais Bot 全页' : '全页展开 Mais Bot'"
+        :title="coordinatorExpanded ? '收起全页' : '全页展开'"
+        :aria-expanded="coordinatorExpanded"
+        @click="emit('toggleCoordinatorExpanded')"
+      >
+        <span aria-hidden="true" class="material-symbols-outlined">
+          {{ coordinatorExpanded ? 'fullscreen_exit' : 'fullscreen' }}
+        </span>
       </button>
 
       <button
         type="button"
-        class="studio-header-btn mobile-tap min-w-0 border border-studio-border aurora-surface font-medium text-studio-ink hover:border-studio-accent/50 transition-colors"
+        class="studio-header-btn mobile-tap min-w-0 border border-studio-border aurora-surface font-medium text-studio-ink hover:border-studio-accent/50 transition-colors cursor-pointer"
         @click="emit('openAccount')"
       >
-        <span aria-hidden="true" class="material-symbols-outlined text-base text-studio-accent">person</span>
+        <span aria-hidden="true" class="material-symbols-outlined text-studio-accent">person</span>
         <span class="max-w-32 truncate">{{ store.currentUser?.displayName || '个人中心' }}</span>
-      </button>
-
-      <button
-        type="button"
-        class="studio-header-btn mobile-tap relative z-20 bg-studio-accent text-studio-on-accent font-semibold hover:opacity-90 transition-opacity"
-        aria-label="新建会话"
-        @click="emit('openNewSession')"
-      >
-        <svg aria-hidden="true" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-          <path d="M12 5v14M5 12h14" />
-        </svg>
-        <span class="hidden min-[360px]:inline">新建会话</span>
       </button>
     </div>
   </header>

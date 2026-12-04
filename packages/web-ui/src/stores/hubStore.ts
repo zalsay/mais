@@ -1,10 +1,18 @@
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
-import type { ApiKeyInfo, HubDownlinkEvent, HubNodeInfo, HubSessionSummary } from '@dsh-hub/protocol'
-import { HubClient, resolveEffectiveBaseUrl } from '../api/hubClient.js'
+import type { ApiKeyInfo, CoordinatorStatus, HubDownlinkEvent, MaisSchedule, HubNodeInfo, HubSessionSummary, MaisTask, MaisBotModelConfig, MaisBotModelUpdate } from '@dsh-hub/protocol'
+import {
+  HubApiError,
+  HubClient,
+  resolveEffectiveBaseUrl,
+  type MaisBotJoinedSession,
+  type MaisBotSessionAccess,
+  type MaisBotSessionTarget,
+} from '../api/hubClient.js'
 import type {
   AgentPresetItem,
   BackgroundJobItem,
+  ChatAttachmentItem,
   ChatTimelineNode,
   CoordinatorMessage,
   DirectoryListing,
@@ -52,6 +60,77 @@ function extractTextFromBlocks(content: unknown): string {
     .join('')
 }
 
+function extractAttachmentsFromBlocks(content: unknown): ChatAttachmentItem[] {
+  if (!Array.isArray(content)) return []
+  const items: ChatAttachmentItem[] = []
+  for (const raw of content) {
+    if (!raw || typeof raw !== 'object') continue
+    const block = raw as {
+      type?: string
+      mediaType?: string
+      data?: string
+      name?: string
+      size?: number
+      attachment?: {
+        name?: string
+        mediaType?: string
+        bytes?: number
+      }
+    }
+    if (block.type === 'image') {
+      const mimeType = block.mediaType ?? block.attachment?.mediaType
+      const name = block.name ?? block.attachment?.name ?? '图片'
+      const previewUrl = typeof block.data === 'string' && mimeType
+        ? `data:${mimeType};base64,${block.data}`
+        : undefined
+      items.push({ kind: 'image', name, mimeType, size: block.attachment?.bytes, previewUrl })
+    } else if (block.type === 'file') {
+      items.push({
+        kind: 'file',
+        name: block.name ?? block.attachment?.name ?? '文件',
+        size: block.size ?? block.attachment?.bytes,
+      })
+    }
+  }
+  return items
+}
+
+function applyToolResult(messages: ChatTimelineNode[], data: Record<string, unknown>): ChatTimelineNode | undefined {
+  const result = data['message'] as {
+    source?: { kind?: string; callId?: string }
+    content?: Array<{ type?: string; toolCallId?: string; callId?: string; content?: unknown; isError?: boolean }>
+  } | undefined
+  if (!Array.isArray(result?.content)) return
+  const block = result.content.find(item => item?.type === 'tool-result' || Boolean(item?.toolCallId ?? item?.callId))
+  const callId = (result.source?.kind === 'tool' ? result.source.callId : undefined) ?? block?.toolCallId ?? block?.callId
+  if (!callId || !block) return
+  const isError = Boolean(data['error'] || block.isError)
+  const content = block.content
+  const output = typeof content === 'string' ? content : Array.isArray(content)
+    && content.every(item => item?.type === 'text' && typeof item.text === 'string')
+    ? content.map(item => item.text).join('\n')
+    : JSON.stringify(content ?? '', null, 2)
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!
+    const calls = message.toolCalls
+    const index = calls?.findIndex(call => call.callId === callId) ?? -1
+    if (!calls || index < 0) continue
+    const toolCalls = [...calls]
+    toolCalls[index] = { ...toolCalls[index]!, status: isError ? 'failed' : 'completed', output, isError }
+    messages[i] = { ...message, toolCalls }
+    return message
+  }
+}
+
+function finishAssistantTurn(message: ChatTimelineNode): ChatTimelineNode {
+  return {
+    ...message, isStreaming: false,
+    ...(message.toolCalls?.some(call => call.status === 'running') ? {
+      toolCalls: message.toolCalls.map(call => call.status === 'running' ? { ...call, status: 'unconfirmed' } : call),
+    } : {}),
+  }
+}
+
 export function foldRawEventsToTimeline(
   entries: Array<{ event: { seq: number; time: number; type: string; data: Record<string, unknown> } }>,
   running = true,
@@ -79,23 +158,26 @@ export function foldRawEventsToTimeline(
 
   const finishReplayedAcpReply = () => {
     if (activeAssistant?.isStreaming && activeAssistant.id.startsWith('acp-msg-')) {
-      messages[messages.length - 1] = { ...activeAssistant, isStreaming: false }
+      messages[messages.length - 1] = finishAssistantTurn(activeAssistant)
     }
   }
 
   for (const { event } of entries) {
     if (event.type === 'user/message') {
+      // Replayed ACP transcripts can start a new message without a stored turn/end.
       finishReplayedAcpReply()
       activeAssistant = undefined
       const text = extractTextFromBlocks(event.data['content'])
+      const attachments = extractAttachmentsFromBlocks(event.data['content'])
       const source = event.data['source'] as { kind?: string } | undefined
-      if (source?.kind === 'user' && text) {
+      if (source?.kind === 'user' && (text || attachments.length > 0)) {
         messages.push({
           id: `usr-${event.seq}`,
           seq: event.seq,
           role: 'user',
           time: event.time,
           text,
+          ...(attachments.length > 0 ? { attachments } : {}),
         })
       }
     } else if (event.type === 'assistant/chunk') {
@@ -144,25 +226,14 @@ export function foldRawEventsToTimeline(
       activeAssistant = { ...target, toolCalls }
       messages[messages.length - 1] = activeAssistant
     } else if (event.type === 'tool/result') {
-      const target = ensureAssistant(event.seq, event.time)
-      const msg = event.data['message'] as { content?: Array<{ callId?: string; content?: unknown; isError?: boolean }> } | undefined
-      const block = msg?.content?.[0]
-      const callId = block?.callId
-      const isError = Boolean(event.data['error'] || block?.isError)
-      const output = typeof block?.content === 'string' ? block.content : JSON.stringify(block?.content ?? '', null, 2)
-      const toolCalls = (target.toolCalls ?? []).map(tc =>
-        tc.callId === callId
-          ? { ...tc, status: isError ? ('failed' as const) : ('completed' as const), output, isError }
-          : tc,
-      )
-      activeAssistant = { ...target, toolCalls }
-      messages[messages.length - 1] = activeAssistant
+      const updated = applyToolResult(messages, event.data)
+      if (updated && updated === activeAssistant) activeAssistant = messages[messages.length - 1]
     } else if (event.type === 'todo/write') {
       const list = event.data['todos'] as TodoEntry[] | undefined
       if (Array.isArray(list)) todos = list
     } else if (event.type === 'turn/end') {
       if (activeAssistant) {
-        activeAssistant = { ...activeAssistant, isStreaming: false }
+        activeAssistant = finishAssistantTurn(activeAssistant)
         messages[messages.length - 1] = activeAssistant
         activeAssistant = undefined
       }
@@ -222,7 +293,38 @@ export const useHubStore = defineStore('hub', () => {
   const sessionsMap = ref<Map<string, HubSessionView>>(new Map())
   const coordinatorMessages = ref<CoordinatorMessage[]>([])
   const coordinatorBusy = ref(false)
+  const coordinatorTasks = ref<MaisTask[]>([])
+  const coordinatorSchedules = ref<MaisSchedule[]>([])
+  const coordinatorSchedulesLoading = ref(false)
+  const coordinatorSchedulesError = ref<string>()
+  const coordinatorSchedulePending = ref<string>()
+  const coordinatorTasksLoading = ref(false)
+  const coordinatorTasksError = ref<string>()
+  const coordinatorState = ref<CoordinatorStatus>()
+  const coordinatorRunsLoading = ref(false)
+  const coordinatorRunsError = ref<string>()
+  const coordinatorCancelNotice = ref<string>()
+  const coordinatorLocalId = ref<string>()
+  const coordinatorActiveId = computed(() => coordinatorLocalId.value ?? coordinatorState.value?.activeRequestId ?? null)
+  const maisBotSessions = ref<MaisBotJoinedSession[]>([])
+  const maisBotSessionsLoading = ref(false)
+  const maisBotAccessAvailable = ref<boolean | null>(null)
+  const maisBotSessionsError = ref<string>()
+  const maisBotSendBusy = ref(false)
+  const maisBotModelConfig = ref<MaisBotModelConfig | undefined>()
+  const maisBotModelError = ref<string>()
+  const maisBotModelSaving = ref(false)
+  const maisBotModelLoading = ref(false)
+  let maisBotModelRequest: AbortController | undefined
+  let maisBotModelSaveRequest: AbortController | undefined
   let coordinatorRequest: AbortController | undefined
+  let tasksRequest: AbortController | undefined
+  let schedulesRequest: AbortController | undefined
+  let scheduleUpdateRequest: AbortController | undefined
+  let runsRequest: AbortController | undefined
+  let cancelRequest: AbortController | undefined
+  let maisBotSessionsRequest: AbortController | undefined
+  let maisBotSendRequest: AbortController | undefined
   let coordinatorMessageSeq = 0
 
   const activeSessionKey = ref<string | null>(null)
@@ -278,6 +380,7 @@ export const useHubStore = defineStore('hub', () => {
     stopEvents?.()
     dismissOfflineNotice()
     cancelHomeRedirect()
+    resetCoordinatorView()
   })
 
   const statusCounts = computed(() => {
@@ -330,6 +433,8 @@ export const useHubStore = defineStore('hub', () => {
   function upsertSessionFromSummary(s: HubSessionSummary): HubSessionView {
     const k = sessionKey(s.serverId, s.sessionId)
     const existing = sessionsMap.value.get(k)
+    const node = nodes.value.find(n => n.serverId === s.serverId)
+    const isPureAcp = node !== undefined && node.dshCapabilities === undefined
     const statusCategory = deriveStatusCategory({
       running: s.running,
       pendingApproval: existing?.pendingApproval,
@@ -341,10 +446,10 @@ export const useHubStore = defineStore('hub', () => {
       ...s,
       key: k,
       icon: existing?.icon ?? deriveIcon(s.cwd, s.origin),
-      category: s.agentPreset ? `Preset · ${s.agentPreset}` : (s.origin === 'subagent' ? '子代理' : 'DSH 会话'),
+      category: s.agentPreset ? `Preset · ${s.agentPreset}` : (s.origin === 'subagent' ? '子代理' : isPureAcp ? 'ACP 会话' : 'DSH 会话'),
       modelLabel: existing?.models?.current
         ? `${existing.models.current.model}`
-        : (existing?.modelLabel ?? 'dsh-agent'),
+        : (existing?.modelLabel ?? (isPureAcp ? (node?.agentInfo?.name || 'acp-agent') : 'dsh-agent')),
       summaryText: existing?.summaryText || (s.cwd ? `工作目录：${s.cwd}` : `Session ${s.sessionId.slice(0, 8)}`),
       stepLabel: s.running ? '运行中…' : (existing?.stepLabel ?? '就绪'),
       statusCategory,
@@ -436,10 +541,63 @@ export const useHubStore = defineStore('hub', () => {
     }
   }
 
+  const NODE_APPEARANCE_STORAGE_KEY = 'dsh_hub_node_appearance'
+  interface LocalNodeAppearance {
+    botShape?: string
+    botColor?: string
+  }
+
+  function loadLocalNodeAppearances(): Record<string, LocalNodeAppearance> {
+    try {
+      const raw = localStorage.getItem(NODE_APPEARANCE_STORAGE_KEY)
+      if (!raw) return {}
+      const parsed = JSON.parse(raw) as unknown
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, LocalNodeAppearance>) : {}
+    } catch {
+      return {}
+    }
+  }
+
+  const localNodeAppearances = ref<Record<string, LocalNodeAppearance>>(loadLocalNodeAppearances())
+
+  function persistLocalNodeAppearances(): void {
+    try {
+      localStorage.setItem(NODE_APPEARANCE_STORAGE_KEY, JSON.stringify(localNodeAppearances.value))
+    } catch {
+      // Ignore storage quota / private mode failures
+    }
+  }
+
+  function withNodeAppearance(node: HubNodeInfo): HubNodeInfo {
+    const local = localNodeAppearances.value[node.serverId]
+    if (!local) return node
+    const botShape = node.botShape ?? local.botShape
+    const botColor = node.botColor ?? local.botColor
+    if (botShape === node.botShape && botColor === node.botColor) return node
+    return {
+      ...node,
+      ...(botShape ? { botShape } : {}),
+      ...(botColor ? { botColor } : {}),
+    }
+  }
+
+  function applyNodeList(list: HubNodeInfo[]): void {
+    nodes.value = list.map(withNodeAppearance)
+  }
+
+  function nodeAppearance(serverId: string): { readonly botShape?: string; readonly botColor?: string } {
+    const node = nodes.value.find(n => n.serverId === serverId)
+    const local = localNodeAppearances.value[serverId]
+    return {
+      botShape: node?.botShape ?? local?.botShape,
+      botColor: node?.botColor ?? local?.botColor,
+    }
+  }
+
   function applyDownlinkEvent(event: HubDownlinkEvent): void {
     if (event.channel === 'hub') {
       if (event.frame.type === 'hub/node-status') {
-        const incoming = event.frame.node
+        const incoming = withNodeAppearance(event.frame.node)
         const idx = nodes.value.findIndex(n => n.serverId === incoming.serverId)
         const previous = nodes.value[idx]
         if (incoming.status === 'online' && (previous?.status !== 'online' || previous.connectedAt !== incoming.connectedAt)) {
@@ -605,7 +763,14 @@ export const useHubStore = defineStore('hub', () => {
         const alreadyHaveSeq = !isChunk && Boolean(ev.seq) && cur.messages.some(m => m.seq === ev.seq)
         const nextMessages = [...cur.messages]
         let nextTodos = cur.todos
-        if (!alreadyHaveSeq) {
+        if (ev.type === 'tool/result') {
+          applyToolResult(nextMessages, ev.data)
+        } else if (ev.type === 'turn/end') {
+          const index = nextMessages.findLastIndex(message => message.role !== 'system-notice')
+          const tail = nextMessages[index]
+          if (tail?.role === 'assistant') nextMessages[index] = finishAssistantTurn(tail)
+        }
+        if (!alreadyHaveSeq && ev.type !== 'tool/result') {
           const folded = foldRawEventsToTimeline([{ event: ev }])
           if (folded.todos.length > 0) nextTodos = folded.todos
           for (const item of folded.messages) {
@@ -628,12 +793,6 @@ export const useHubStore = defineStore('hub', () => {
             } else {
               nextMessages.push(item)
             }
-          }
-        }
-        if (ev.type === 'turn/end' && nextMessages.length > 0) {
-          const tail = nextMessages[nextMessages.length - 1]
-          if (tail?.role === 'assistant' && tail.isStreaming) {
-            nextMessages[nextMessages.length - 1] = { ...tail, isStreaming: false }
           }
         }
         const lastMsg = nextMessages[nextMessages.length - 1]
@@ -732,19 +891,24 @@ export const useHubStore = defineStore('hub', () => {
         return
       }
 
+      if (currentUser.value?.username !== authStatus.user?.username || currentUser.value?.createdAt !== authStatus.user?.createdAt) {
+        resetCoordinatorView()
+      }
       currentUser.value = authStatus.user
       authRequiresLogin.value = false
+      if (authStatus.user) void refreshMaisBotSessions()
       const [nodeList, sessionRes] = await Promise.all([
         client.fetchNodes(),
         client.fetchSessions(),
       ])
       if (homeRedirectNotice.value) return
-      nodes.value = nodeList
+      applyNodeList(nodeList)
       sessionsMap.value.clear()
       for (const s of sessionRes.items) {
         upsertSessionFromSummary(s)
       }
       hubConnected.value = true
+      if (currentUser.value) void refreshMaisBotModelConfig()
       stopEvents = client.connectEvents(applyDownlinkEvent, (connected) => {
         hubConnected.value = connected
       }, handleUnexpectedDisconnect)
@@ -760,6 +924,7 @@ export const useHubStore = defineStore('hub', () => {
   async function setupInitialAdmin(payload: { username: string; password: string; displayName?: string }): Promise<void> {
     client.updateConfig({ baseUrl: hubBaseUrl.value, token: webToken.value })
     const res = await client.setupAdmin(payload)
+    resetCoordinatorView()
     webToken.value = res.token
     localStorage.setItem('dsh_hub_token', res.token)
     currentUser.value = res.user
@@ -771,6 +936,7 @@ export const useHubStore = defineStore('hub', () => {
   async function loginWithPassword(username: string, password: string): Promise<void> {
     client.updateConfig({ baseUrl: hubBaseUrl.value, token: '' })
     const res = await client.login({ username, password })
+    resetCoordinatorView()
     webToken.value = res.token
     localStorage.setItem('dsh_hub_token', res.token)
     currentUser.value = res.user
@@ -805,12 +971,57 @@ export const useHubStore = defineStore('hub', () => {
     await client.changePassword({ currentPassword, newPassword })
   }
 
+  async function refreshMaisBotModelConfig(): Promise<void> {
+    if (maisBotModelSaveRequest) return
+    maisBotModelRequest?.abort()
+    const request = maisBotModelRequest = new AbortController()
+    maisBotModelLoading.value = true
+    maisBotModelError.value = undefined
+    try {
+      const config = await client.fetchMaisBotModelConfig(request.signal)
+      if (!request.signal.aborted) maisBotModelConfig.value = config
+    } catch (error) {
+      if (!request.signal.aborted) {
+        maisBotModelConfig.value = undefined
+        maisBotModelError.value = error instanceof Error ? error.message : String(error)
+      }
+    } finally {
+      if (maisBotModelRequest === request) {
+        maisBotModelRequest = undefined
+        maisBotModelLoading.value = false
+      }
+    }
+  }
+
+  async function updateMaisBotModelConfig(update: MaisBotModelUpdate): Promise<void> {
+    if (maisBotModelSaveRequest) throw new Error('Mais Bot 模型设置正在保存。')
+    maisBotModelRequest?.abort()
+    const request = maisBotModelSaveRequest = new AbortController()
+    maisBotModelSaving.value = true
+    maisBotModelError.value = undefined
+    let recheck = false
+    try {
+      const config = await client.updateMaisBotModelConfig(update, request.signal)
+      request.signal.throwIfAborted()
+      maisBotModelConfig.value = config
+    } catch (error) {
+      recheck = update.action === 'select' && !request.signal.aborted
+      throw error
+    } finally {
+      if (maisBotModelSaveRequest === request) {
+        maisBotModelSaveRequest = undefined
+        maisBotModelSaving.value = false
+        if (recheck) await refreshMaisBotModelConfig()
+      }
+    }
+  }
+
   async function refreshAll(): Promise<void> {
     const [nodeList, sessionRes] = await Promise.all([
       client.fetchNodes(),
       client.fetchSessions(),
     ])
-    nodes.value = nodeList
+    applyNodeList(nodeList)
     for (const s of sessionRes.items) {
       upsertSessionFromSummary(s)
     }
@@ -904,16 +1115,44 @@ export const useHubStore = defineStore('hub', () => {
     activeSessionKey.value = null
   }
 
-  async function sendPrompt(text: string, mode: 'queue' | 'steer' = 'queue'): Promise<void> {
+  async function sendPrompt(
+    text: string,
+    mode: 'queue' | 'steer' = 'queue',
+    attachments: ReadonlyArray<{
+      readonly kind: 'image' | 'file'
+      readonly name: string
+      readonly mimeType: string
+      readonly size: number
+      readonly dataBase64: string
+    }> = [],
+  ): Promise<void> {
     const cur = activeSession.value
     const trimmed = text.trim()
-    if (!cur || !trimmed) return
+    if (!cur || (!trimmed && attachments.length === 0)) return
+
+    const content: Array<Record<string, unknown>> = []
+    for (const att of attachments) {
+      if (att.kind === 'image') {
+        content.push({ type: 'image', mediaType: att.mimeType, data: att.dataBase64 })
+      } else {
+        content.push({
+          type: 'file',
+          name: att.name,
+          mimeType: att.mimeType,
+          size: att.size,
+          dataBase64: att.dataBase64,
+        })
+      }
+    }
+    if (trimmed) {
+      content.push({ type: 'text', text: trimmed })
+    }
 
     try {
       await client.callRpc(cur.serverId, 'session.prompt', {
         sessionId: cur.sessionId,
         mode,
-        content: [{ type: 'text', text: trimmed }],
+        content,
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       })
     } catch (error) {
@@ -1075,16 +1314,68 @@ export const useHubStore = defineStore('hub', () => {
     token: string
     tags?: string[]
   }): Promise<void> {
-    const node = await client.addForwardNode(payload)
+    const node = withNodeAppearance(await client.addForwardNode(payload))
     const idx = nodes.value.findIndex(n => n.serverId === node.serverId)
     if (idx >= 0) nodes.value[idx] = node
     else nodes.value.push(node)
   }
 
+  async function updateServerAppearance(
+    serverId: string,
+    patch: { readonly botShape?: string | null; readonly botColor?: string | null },
+  ): Promise<void> {
+    const nextLocal = { ...localNodeAppearances.value }
+    const currentLocal = { ...(nextLocal[serverId] ?? {}) }
+    const currentNode = nodes.value.find(n => n.serverId === serverId)
+
+    const resolvedShape = patch.botShape === undefined
+      ? (currentNode?.botShape ?? currentLocal.botShape)
+      : (patch.botShape?.trim() || undefined)
+    const resolvedColor = patch.botColor === undefined
+      ? (currentNode?.botColor ?? currentLocal.botColor)
+      : (patch.botColor?.trim() || undefined)
+
+    if (resolvedShape || resolvedColor) {
+      nextLocal[serverId] = {
+        ...(resolvedShape ? { botShape: resolvedShape } : {}),
+        ...(resolvedColor ? { botColor: resolvedColor } : {}),
+      }
+    } else {
+      delete nextLocal[serverId]
+    }
+    localNodeAppearances.value = nextLocal
+    persistLocalNodeAppearances()
+
+    // Apply immediately so the UI feels instant across all cards & headers
+    const idx = nodes.value.findIndex(n => n.serverId === serverId)
+    if (idx >= 0) {
+      const base = { ...nodes.value[idx]! }
+      if (resolvedShape) base.botShape = resolvedShape
+      else delete (base as { botShape?: string }).botShape
+      if (resolvedColor) base.botColor = resolvedColor
+      else delete (base as { botColor?: string }).botColor
+      nodes.value[idx] = base
+    }
+
+    try {
+      const updated = await client.updateNode(serverId, patch)
+      const latestIdx = nodes.value.findIndex(n => n.serverId === serverId)
+      const merged = withNodeAppearance(updated)
+      if (latestIdx >= 0) nodes.value[latestIdx] = merged
+      else nodes.value.push(merged)
+    } catch (error) {
+      // Allow graceful local-only persistence if connecting to a Hub version without appearance fields
+      if (error instanceof HubApiError && error.status === 400 && error.code === 'invalid_request') {
+        return
+      }
+      throw error
+    }
+  }
+
   async function renameServer(serverId: string, displayName: string): Promise<void> {
     const trimmed = displayName.trim()
     if (!trimmed) return
-    const updated = await client.renameNode(serverId, trimmed)
+    const updated = withNodeAppearance(await client.renameNode(serverId, trimmed))
     const idx = nodes.value.findIndex(n => n.serverId === serverId)
     if (idx >= 0) nodes.value[idx] = updated
     else nodes.value.push(updated)
@@ -1097,6 +1388,12 @@ export const useHubStore = defineStore('hub', () => {
   async function removeServer(serverId: string): Promise<void> {
     await client.removeNode(serverId)
     offlineNotifiedNodeIds.delete(serverId)
+    if (localNodeAppearances.value[serverId]) {
+      const nextLocal = { ...localNodeAppearances.value }
+      delete nextLocal[serverId]
+      localNodeAppearances.value = nextLocal
+      persistLocalNodeAppearances()
+    }
     nodes.value = nodes.value.filter(n => n.serverId !== serverId)
     for (const [k, v] of sessionsMap.value.entries()) {
       if (v.serverId === serverId) {
@@ -1146,18 +1443,153 @@ export const useHubStore = defineStore('hub', () => {
   }
 
   function resetCoordinatorView(): void {
+    maisBotModelRequest?.abort()
+    maisBotModelSaveRequest?.abort()
+    maisBotModelRequest = maisBotModelSaveRequest = undefined
+    maisBotModelSaving.value = maisBotModelLoading.value = false
+    maisBotModelConfig.value = undefined
+    maisBotModelError.value = undefined
     coordinatorRequest?.abort()
-    coordinatorRequest = undefined
+    tasksRequest?.abort()
+    schedulesRequest?.abort()
+    scheduleUpdateRequest?.abort()
+    runsRequest?.abort()
+    cancelRequest?.abort()
+    maisBotSessionsRequest?.abort()
+    maisBotSendRequest?.abort()
+    coordinatorRequest = tasksRequest = schedulesRequest = scheduleUpdateRequest = runsRequest = cancelRequest = maisBotSessionsRequest = maisBotSendRequest = undefined
+    coordinatorLocalId.value = undefined
     coordinatorBusy.value = false
+    maisBotSessions.value = []
+    maisBotSessionsLoading.value = false
+    maisBotAccessAvailable.value = null
+    maisBotSessionsError.value = undefined
+    maisBotSendBusy.value = false
+    coordinatorTasks.value = []
+    coordinatorSchedules.value = []
+    coordinatorSchedulesLoading.value = false
+    coordinatorSchedulesError.value = undefined
+    coordinatorSchedulePending.value = undefined
+    coordinatorTasksLoading.value = false
+    coordinatorTasksError.value = undefined
+    coordinatorState.value = undefined
+    coordinatorRunsLoading.value = false
+    coordinatorRunsError.value = undefined
+    coordinatorCancelNotice.value = undefined
     coordinatorMessages.value = []
     coordinatorDispatchedKeys.value.clear()
+  }
+
+  async function refreshCoordinatorTasks(): Promise<void> {
+    tasksRequest?.abort()
+    const request = tasksRequest = new AbortController()
+    coordinatorTasksLoading.value = true
+    coordinatorTasksError.value = undefined
+    try {
+      const tasks = await client.fetchCoordinatorTasks(request.signal)
+      if (!request.signal.aborted) coordinatorTasks.value = tasks
+    } catch (error) {
+      if (!request.signal.aborted) coordinatorTasksError.value = error instanceof Error ? error.message : String(error)
+    } finally {
+      if (tasksRequest === request) {
+        tasksRequest = undefined
+        coordinatorTasksLoading.value = false
+      }
+    }
+  }
+
+  async function refreshCoordinatorSchedules(): Promise<void> {
+    schedulesRequest?.abort()
+    const request = schedulesRequest = new AbortController()
+    coordinatorSchedulesLoading.value = true
+    coordinatorSchedulesError.value = undefined
+    try {
+      const schedules = await client.fetchCoordinatorSchedules(request.signal)
+      if (!request.signal.aborted) coordinatorSchedules.value = schedules
+    } catch (error) {
+      if (!request.signal.aborted) coordinatorSchedulesError.value = error instanceof Error ? error.message : String(error)
+    } finally {
+      if (schedulesRequest === request) {
+        schedulesRequest = undefined
+        coordinatorSchedulesLoading.value = false
+      }
+    }
+  }
+
+  async function updateCoordinatorSchedule(scheduleId: string, action: 'activate' | 'cancel'): Promise<void> {
+    if (scheduleUpdateRequest) return
+    schedulesRequest?.abort()
+    const request = scheduleUpdateRequest = new AbortController()
+    coordinatorSchedulePending.value = scheduleId
+    coordinatorSchedulesError.value = undefined
+    try {
+      const updated = await client.updateCoordinatorSchedule(scheduleId, action, request.signal)
+      if (!request.signal.aborted) {
+        coordinatorSchedules.value = coordinatorSchedules.value.map(item => item.scheduleId === updated.scheduleId ? updated : item)
+      }
+    } catch (error) {
+      if (!request.signal.aborted) coordinatorSchedulesError.value = error instanceof Error ? error.message : String(error)
+    } finally {
+      if (scheduleUpdateRequest === request) {
+        scheduleUpdateRequest = undefined
+        coordinatorSchedulePending.value = undefined
+      }
+    }
+  }
+
+  async function refreshCoordinatorRuns(): Promise<void> {
+    runsRequest?.abort()
+    const request = runsRequest = new AbortController()
+    coordinatorRunsLoading.value = true
+    coordinatorRunsError.value = undefined
+    try {
+      const state = await client.fetchCoordinatorState(request.signal)
+      if (request.signal.aborted) return
+      if (!coordinatorLocalId.value && state.activeRequestId !== coordinatorState.value?.activeRequestId) {
+        coordinatorCancelNotice.value = undefined
+      }
+      coordinatorState.value = state
+    } catch (error) {
+      if (!request.signal.aborted) coordinatorRunsError.value = error instanceof Error ? error.message : String(error)
+    } finally {
+      if (runsRequest === request) {
+        runsRequest = undefined
+        coordinatorRunsLoading.value = false
+      }
+    }
+  }
+
+  async function cancelCoordinatorTurn(): Promise<void> {
+    const requestId = coordinatorActiveId.value
+    if (!requestId || cancelRequest) return
+    const request = cancelRequest = new AbortController()
+    try {
+      await client.cancelCoordinatorTurn(requestId, request.signal)
+      if (!request.signal.aborted && coordinatorActiveId.value === requestId) {
+        coordinatorCancelNotice.value = '已请求取消，不代表远程执行已停止。'
+      }
+    } catch (error) {
+      if (!request.signal.aborted && coordinatorActiveId.value === requestId) {
+        coordinatorCancelNotice.value = error instanceof Error ? error.message : String(error)
+      }
+    } finally {
+      if (cancelRequest === request) cancelRequest = undefined
+    }
+  }
+
+  function newCoordinatorRequestId(): string {
+    return globalThis.crypto.randomUUID?.() ?? Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, '0')).join('')
   }
 
   async function sendCoordinatorDispatch(text: string): Promise<void> {
     const trimmed = text.trim()
     if (!trimmed || coordinatorBusy.value) return
     const controller = new AbortController()
+    const requestId = newCoordinatorRequestId()
     coordinatorRequest = controller
+    coordinatorLocalId.value = requestId
+    coordinatorCancelNotice.value = undefined
     coordinatorBusy.value = true
     const id = ++coordinatorMessageSeq
     coordinatorMessages.value.push({ id: `coord-u-${id}`, role: 'user', text: trimmed, time: Date.now() })
@@ -1187,11 +1619,13 @@ export const useHubStore = defineStore('hub', () => {
             markCoordinatorDispatched(key)
           } else {
             const latest = sessionsMap.value.get(key)
-            if (latest) sessionsMap.value.set(key, { ...latest, running: false, stepLabel: '空闲', statusCategory: deriveStatusCategory({ ...latest, running: false }) })
+            if (latest && (!frame.outcome || ['completed', 'cancelled', 'failed'].includes(frame.outcome))) {
+              sessionsMap.value.set(key, { ...latest, running: false, stepLabel: '空闲', statusCategory: deriveStatusCategory({ ...latest, running: false }) })
+            }
             clearCoordinatorDispatched(key)
           }
         }
-      }, controller.signal)
+      }, controller.signal, requestId)
     } catch (error) {
       if (!controller.signal.aborted) {
         const msg = error instanceof Error ? error.message : String(error)
@@ -1200,8 +1634,156 @@ export const useHubStore = defineStore('hub', () => {
     } finally {
       if (coordinatorRequest === controller) {
         coordinatorRequest = undefined
+        coordinatorLocalId.value = undefined
+        if (coordinatorState.value?.activeRequestId === requestId) {
+          coordinatorState.value = { ...coordinatorState.value, activeRequestId: null }
+        }
         coordinatorBusy.value = false
         coordinatorDispatchedKeys.value.clear()
+        if (currentUser.value || maisBotModelConfig.value) void refreshMaisBotModelConfig()
+      }
+    }
+  }
+
+  async function refreshMaisBotSessions(): Promise<void> {
+    maisBotSessionsRequest?.abort()
+    const request = maisBotSessionsRequest = new AbortController()
+    maisBotSessionsLoading.value = true
+    maisBotSessionsError.value = undefined
+    try {
+      const res = await client.fetchMaisBotSessions(request.signal)
+      if (request.signal.aborted) return
+      maisBotSessions.value = res.sessions
+      maisBotAccessAvailable.value = true
+    } catch (error) {
+      if (request.signal.aborted) return
+      if (error instanceof HubApiError && [403, 404, 503].includes(error.status)) {
+        maisBotSessions.value = []
+        maisBotAccessAvailable.value = false
+        maisBotSessionsError.value = error.message
+      } else {
+        maisBotSessionsError.value = error instanceof Error ? error.message : String(error)
+      }
+    } finally {
+      if (maisBotSessionsRequest === request) {
+        maisBotSessionsRequest = undefined
+        maisBotSessionsLoading.value = false
+      }
+    }
+  }
+
+  async function setMaisBotSessionMembership(
+    target: MaisBotSessionTarget,
+    joined: boolean,
+    signal: AbortSignal,
+  ): Promise<MaisBotSessionAccess> {
+    const token = webToken.value
+    const res = await client.setMaisBotSessionMembership(target, joined, signal)
+    if (signal.aborted || webToken.value !== token) return res
+    if (res.session || !joined) {
+      const remaining = maisBotSessions.value.filter(item => item.serverId !== target.serverId || item.sessionId !== target.sessionId)
+      maisBotSessions.value = res.session ? [...remaining, res.session] : remaining
+    }
+    void refreshMaisBotSessions()
+    return res
+  }
+
+  async function sendMaisBotSessionMessage(
+    target: {
+      readonly serverId: string
+      readonly sessionId?: string
+      readonly label: string
+      readonly shareId?: string
+    },
+    text: string,
+    displayLabel?: string,
+  ): Promise<void> {
+    const trimmed = text.trim()
+    if (!trimmed || maisBotSendBusy.value) return
+    const controller = new AbortController()
+    const requestId = newCoordinatorRequestId()
+    maisBotSendRequest = controller
+    maisBotSendBusy.value = true
+    const mentionName = displayLabel || target.label
+    const id = ++coordinatorMessageSeq
+    coordinatorMessages.value.push({
+      id: `coord-u-${id}`,
+      role: 'user',
+      text: trimmed,
+      mentions: [`@${mentionName}`],
+      time: Date.now(),
+    })
+    try {
+      let accepted = false
+      let resolvedSessionId = target.sessionId
+      if (target.shareId) {
+        const result = await client.sendMaisBotSessionMessage(target.shareId, trimmed, controller.signal, requestId)
+        accepted = result.accepted
+      } else {
+        if (!resolvedSessionId) {
+          const created = await client.callRpc<{ sessionId: string; agentPreset?: string }>(
+            target.serverId,
+            'session.create',
+            { cwd: '/' },
+          )
+          resolvedSessionId = created.sessionId
+          const node = nodes.value.find(n => n.serverId === target.serverId)
+          upsertSessionFromSummary({
+            serverId: target.serverId,
+            serverName: node?.displayName ?? target.serverId,
+            sessionId: resolvedSessionId,
+            updatedAt: Date.now(),
+            running: false,
+            blank: false,
+            cwd: '/',
+            agentPreset: created.agentPreset,
+          })
+        }
+        const rpcRes = await client.callRpc<{ accepted?: boolean } | undefined>(target.serverId, 'session.prompt', {
+          sessionId: resolvedSessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text: trimmed }],
+          clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        })
+        accepted = rpcRes?.accepted !== false
+      }
+      if (controller.signal.aborted) return
+      if (accepted) {
+        coordinatorMessages.value.push({
+          id: `coord-a-${id}`,
+          role: 'assistant',
+          badge: `已发送 · @${mentionName}`,
+          text: '消息已入队到该 Agent 会话。',
+          ...(resolvedSessionId ? { sessionTarget: { serverId: target.serverId, sessionId: resolvedSessionId } } : {}),
+          time: Date.now(),
+        })
+        void refreshAll().catch(() => undefined)
+      } else {
+        coordinatorMessages.value.push({
+          id: `coord-e-${id}`,
+          role: 'assistant',
+          badge: '未确认',
+          text: `未确认 @${mentionName} 是否成功入队，请核对原会话后再决定是否重试。`,
+          ...(resolvedSessionId ? { sessionTarget: { serverId: target.serverId, sessionId: resolvedSessionId } } : {}),
+          time: Date.now(),
+        })
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const msg = error instanceof Error ? error.message : String(error)
+        coordinatorMessages.value.push({
+          id: `coord-e-${id}`,
+          role: 'assistant',
+          badge: '发送失败',
+          text: msg,
+          ...(target.sessionId ? { sessionTarget: { serverId: target.serverId, sessionId: target.sessionId } } : {}),
+          time: Date.now(),
+        })
+      }
+    } finally {
+      if (maisBotSendRequest === controller) {
+        maisBotSendRequest = undefined
+        maisBotSendBusy.value = false
       }
     }
   }
@@ -1239,6 +1821,18 @@ export const useHubStore = defineStore('hub', () => {
     homeRedirectNotice,
     coordinatorMessages,
     coordinatorBusy,
+    coordinatorTasks,
+    coordinatorTasksLoading,
+    coordinatorSchedules,
+    coordinatorSchedulesLoading,
+    coordinatorSchedulesError,
+    coordinatorSchedulePending,
+    coordinatorTasksError,
+    coordinatorActiveId,
+    coordinatorState,
+    coordinatorRunsLoading,
+    coordinatorRunsError,
+    coordinatorCancelNotice,
     connectHub,
     setupInitialAdmin,
     loginWithPassword,
@@ -1267,12 +1861,33 @@ export const useHubStore = defineStore('hub', () => {
     fetchServerPresets,
     exportActiveSession,
     addForwardServer,
+    nodeAppearance,
+    updateServerAppearance,
     renameServer,
     removeServer,
     fetchApiKeys,
     createApiKey,
     deleteApiKey,
     revokeNodeTrust,
+    setMaisBotSessionMembership,
+    maisBotSessions,
+    maisBotSessionsLoading,
+    maisBotAccessAvailable,
+    maisBotSessionsError,
+    maisBotSendBusy,
+    refreshMaisBotSessions,
+    sendMaisBotSessionMessage,
     sendCoordinatorDispatch,
+    maisBotModelConfig,
+    maisBotModelError,
+    maisBotModelSaving,
+    maisBotModelLoading,
+    refreshMaisBotModelConfig,
+    updateMaisBotModelConfig,
+    refreshCoordinatorTasks,
+    refreshCoordinatorSchedules,
+    updateCoordinatorSchedule,
+    refreshCoordinatorRuns,
+    cancelCoordinatorTurn,
   }
 })

@@ -120,6 +120,8 @@ export interface HubNodeInfo {
   readonly status: NodeStatus
   readonly url?: string
   readonly tags?: readonly string[]
+  readonly botShape?: string
+  readonly botColor?: string
   readonly rttMs?: number
   readonly lastSeenAt?: number
   readonly connectedAt?: number
@@ -172,8 +174,98 @@ export type HubDownlinkEvent =
     }
 
 /** Private coordinator turn stream: sent only on the initiating HTTP request. */
+export type CoordinatorExecutionStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'timed_out' | 'unconfirmed' | 'context_unavailable'
 export type CoordinatorEvent =
   | { readonly type: 'text'; readonly text: string }
-  | { readonly type: 'worker'; readonly serverId: string; readonly sessionId: string; readonly status: 'running' | 'finished' }
+  | { readonly type: 'worker'; readonly serverId: string; readonly sessionId: string; readonly status: 'running' | 'finished'; readonly outcome?: CoordinatorExecutionStatus }
   | { readonly type: 'error'; readonly message: string }
   | { readonly type: 'done' }
+
+export const MAIS_TASK_STATUSES = ['todo', 'in_progress', 'blocked', 'done', 'cancelled'] as const
+export type MaisTaskStatus = typeof MAIS_TASK_STATUSES[number]
+export type CoordinatorRunKind = 'delegate' | 'handoff'
+export interface MaisTaskRun {
+  readonly runId: string
+  readonly kind: CoordinatorRunKind
+  readonly serverId: string
+  readonly sessionId: string | null
+  readonly status: CoordinatorExecutionStatus
+}
+export interface MaisTask {
+  readonly taskId: string
+  readonly title: string
+  readonly details: string
+  readonly status: MaisTaskStatus
+  readonly updatedAt: number
+  readonly runs: readonly MaisTaskRun[]
+}
+
+export interface CoordinatorTurnState {
+  readonly requestId: string
+  readonly status: CoordinatorExecutionStatus
+  readonly updatedAt: number
+  readonly children: readonly (MaisTaskRun & { readonly thread: string; readonly updatedAt: number })[]
+}
+
+export interface MaisBotModel {
+  /** Exact ACP option value, not a provider endpoint. */
+  readonly id: string
+  readonly name: string
+  readonly provider?: string
+}
+
+export interface MaisBotModelPreference {
+  readonly id: string
+  readonly name?: string
+  readonly selectable: boolean
+}
+
+export interface MaisBotModelConfig {
+  readonly nativeSettingsUrl: string | null
+  readonly models: readonly (MaisBotModel & { readonly displayName?: string; readonly available: boolean; readonly selectable: boolean })[]
+  readonly defaultModel: string | null
+  readonly selectedModel: string | null
+  readonly serverDefaultModel: string | null
+  readonly currentModel: string | null
+  readonly sessionExists: boolean
+  /** The persisted main session is currently attached to this Hub process. */
+  readonly sessionConnected: boolean
+  readonly canSelect: boolean
+  readonly canSave: boolean
+  readonly busy: boolean
+}
+
+export type MaisBotModelUpdate =
+  | { readonly action: 'preferences'; readonly models: readonly MaisBotModelPreference[]; readonly defaultModel: string | null }
+  | { readonly action: 'select'; readonly model: string | null }
+
+export interface CoordinatorStatus {
+  readonly main?: { readonly sessionId: string; readonly connected: boolean }
+  readonly turns: readonly CoordinatorTurnState[]
+  readonly activeRequestId: string | null
+}
+
+export interface MaisMemoryEntry {
+  readonly key: string
+  readonly value: string
+  readonly updatedAt: number
+}
+
+export type MaisScheduleStatus = 'active' | 'paused' | 'cancelled' | 'finished'
+export type MaisScheduleOutcome = CoordinatorExecutionStatus | 'skipped_busy' | 'owner_unavailable'
+export interface MaisSchedule {
+  readonly scheduleId: string
+  readonly prompt: string
+  readonly intervalMs: number | null
+  readonly nextRunAt: number
+  readonly status: MaisScheduleStatus
+  readonly lastRequestId: string | null
+  readonly lastStatus: MaisScheduleOutcome | null
+  readonly lastResult: string | null
+  readonly updatedAt: number
+}
+
+export interface CoordinatorUsage {
+  readonly turns: Partial<Record<CoordinatorExecutionStatus, number>>
+  readonly remoteRuns: Partial<Record<CoordinatorExecutionStatus, number>>
+}

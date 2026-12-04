@@ -2,9 +2,10 @@
 import { computed, ref, watch } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 import type { AgentPresetItem, DirectoryListing } from '../types.js'
+import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
 
-const props = defineProps<{ open: boolean }>()
-const emit = defineEmits<{ close: [] }>()
+const props = defineProps<{ open: boolean; initialServerId?: string }>()
+const emit = defineEmits<{ close: []; created: [] }>()
 
 const store = useHubStore()
 const selectedServerId = ref('')
@@ -20,18 +21,41 @@ const errorMsg = ref('')
 
 const onlineNodes = computed(() => store.nodes.filter(n => n.status === 'online'))
 
+const selectedNode = computed(() =>
+  onlineNodes.value.find(n => n.serverId === selectedServerId.value),
+)
+
+const serverOptions = computed<StudioSelectOption[]>(() =>
+  onlineNodes.value.map(n => ({ value: n.serverId, label: n.displayName })),
+)
+
+const presetOptions = computed<StudioSelectOption[]>(() =>
+  presets.value.length > 0
+    ? presets.value.map(p => ({ value: p.id, label: p.name || p.id }))
+    : [{ value: 'standard', label: 'standard' }],
+)
+
+function onServerSelect(nextServerId: string): void {
+  selectedServerId.value = nextServerId
+  void onServerChange()
+}
+
 async function loadDirectory(path?: string): Promise<void> {
   if (!selectedServerId.value) return
+  if (selectedNode.value && !selectedNode.value.dshCapabilities) {
+    dirSupported.value = false
+    listing.value = null
+    if (!path) cwd.value = '/'
+    return
+  }
   loadingDir.value = true
   errorMsg.value = ''
   try {
     const res = await store.listRemoteDirectory(selectedServerId.value, path)
     listing.value = res
     cwd.value = res.path
-  } catch (err) {
-    // Pure ACP nodes have no host.listDirectory (Hub answers
-    // "Pure ACP node does not support dsh method"). That is not an error
-    // for session creation: keep the cwd textbox, hide the browser.
+  } catch {
+    // Pure ACP nodes have no host.listDirectory: keep cwd textbox, hide browser.
     dirSupported.value = false
     listing.value = null
   } finally {
@@ -41,12 +65,13 @@ async function loadDirectory(path?: string): Promise<void> {
 
 async function onServerChange(): Promise<void> {
   if (!selectedServerId.value) return
-  dirSupported.value = true
-  presetsSupported.value = true
+  dirSupported.value = Boolean(selectedNode.value?.dshCapabilities ?? true)
+  presetsSupported.value = Boolean(selectedNode.value?.dshCapabilities ?? true)
   await Promise.all([
     loadDirectory(),
     store.fetchServerPresets(selectedServerId.value).then((list) => {
       presets.value = list
+      presetsSupported.value = list.length > 0
       const def = list.find(p => p.isDefault) ?? list[0]
       if (def) selectedPreset.value = def.id
     }).catch(() => { presets.value = []; presetsSupported.value = false }),
@@ -57,7 +82,10 @@ watch(() => props.open, (isOpen) => {
   if (!isOpen) return
   errorMsg.value = ''
   const firstOnline = onlineNodes.value[0]?.serverId ?? ''
-  selectedServerId.value = store.serverFilter !== 'all' ? store.serverFilter : firstOnline
+  const preferred = props.initialServerId && onlineNodes.value.some(n => n.serverId === props.initialServerId)
+    ? props.initialServerId
+    : undefined
+  selectedServerId.value = preferred ?? (store.serverFilter !== 'all' ? store.serverFilter : firstOnline)
   if (selectedServerId.value) {
     void onServerChange()
   }
@@ -73,6 +101,7 @@ async function submit(): Promise<void> {
       cwd: cwd.value.trim(),
       agentPreset: presetsSupported.value ? selectedPreset.value || undefined : undefined,
     })
+    emit('created')
     emit('close')
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err)
@@ -95,25 +124,22 @@ async function submit(): Promise<void> {
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         <label class="flex flex-col gap-1 text-xs text-studio-muted">
           <span>目标服务器</span>
-          <select
-            v-model="selectedServerId"
-            class="rounded-lg border border-studio-border aurora-surface px-3 py-2 text-sm text-studio-ink focus:border-studio-accent focus:outline-none"
-            @change="onServerChange"
-          >
-            <option v-for="n in onlineNodes" :key="n.serverId" :value="n.serverId">
-              {{ n.displayName }}
-            </option>
-          </select>
+          <StudioSelect
+            :model-value="selectedServerId"
+            :options="serverOptions"
+            aria-label="目标服务器"
+            placeholder="选择服务器"
+            @update:model-value="onServerSelect"
+          />
         </label>
 
         <label v-if="presetsSupported" class="flex flex-col gap-1 text-xs text-studio-muted">
           <span>预设角色</span>
-          <select
+          <StudioSelect
             v-model="selectedPreset"
-            class="rounded-lg border border-studio-border aurora-surface px-3 py-2 text-sm text-studio-ink focus:border-studio-accent focus:outline-none"
-          >
-            <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name || p.id }}</option>
-          </select>
+            :options="presetOptions"
+            aria-label="预设角色"
+          />
         </label>
       </div>
 
@@ -157,7 +183,7 @@ async function submit(): Promise<void> {
             class="w-full text-left px-2 py-1.5 rounded-lg hover:bg-studio-panel flex items-center gap-2 text-xs text-studio-ink"
             @click="loadDirectory(entry.path)"
           >
-            <span class="material-symbols-outlined text-[15px] text-studio-accent">folder</span>
+            <span class="material-symbols-outlined text-studio-accent">folder</span>
             <span class="font-mono truncate">{{ entry.name }}</span>
           </button>
         </div>

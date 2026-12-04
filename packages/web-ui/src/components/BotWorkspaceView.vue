@@ -1,0 +1,2795 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useHubStore } from '../stores/hubStore.js'
+import type { HubSessionView, SessionStatusCategory, ToolCallEntry } from '../types.js'
+import { botStatusDotStyle, effectiveBotColor, nodeAvatarBoxStyle } from '../utils/botCatalog.js'
+import { buildJoinedBotsList, formatCoordinatorThinkingLabel, type JoinedBotItem } from '../utils/botWorkspace.js'
+import { renderSafeMarkdown } from '../utils/markdown.js'
+import BotIcon from './BotIcon.vue'
+import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
+import PersonalAgentAvatar from './PersonalAgentAvatar.vue'
+import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
+import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
+
+const props = withDefaults(defineProps<{
+  desktopRosterOpen?: boolean
+  mobileRosterOpen?: boolean
+}>(), {
+  desktopRosterOpen: true,
+  mobileRosterOpen: false,
+})
+
+const emit = defineEmits<{
+  'update:mobileRosterOpen': [open: boolean]
+  openWorkspace: []
+  openRawSession: [serverId: string, sessionId: string]
+}>()
+
+const store = useHubStore()
+
+const selectedBotKey = ref<'main' | string>('main')
+const localRosterOpenMobile = ref(false)
+const rosterOpenMobile = computed({
+  get: () => props.mobileRosterOpen || localRosterOpenMobile.value,
+  set: (val: boolean) => {
+    localRosterOpenMobile.value = val
+    emit('update:mobileRosterOpen', val)
+  },
+})
+const detailsOpen = ref(false)
+const searchOpen = ref(false)
+const searchQuery = ref('')
+const draftText = ref('')
+const isMultiline = ref(false)
+const composerEl = ref<HTMLTextAreaElement | null>(null)
+const scrollContainerEl = ref<HTMLElement | null>(null)
+const plusMenuOpen = ref(false)
+const fileInputEl = ref<HTMLInputElement | null>(null)
+const imageInputEl = ref<HTMLInputElement | null>(null)
+
+interface PendingAttachment {
+  readonly id: string
+  readonly kind: 'image' | 'file'
+  readonly name: string
+  readonly mimeType: string
+  readonly size: number
+  readonly dataBase64: string
+  readonly previewUrl?: string
+}
+
+const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const MAX_SINGLE_BYTES = 15 * 1024 * 1024
+const attachments = ref<PendingAttachment[]>([])
+const attachmentError = ref('')
+const removeBusy = ref(false)
+const removeError = ref('')
+const modelError = ref('')
+let accessAbort: AbortController | undefined
+
+const expandedReasoning = ref<Record<string, boolean>>({})
+const expandedTools = ref<Record<string, boolean>>({})
+const questionAnswers = ref<Record<string, { selected: string[]; custom: string }>>({})
+
+const joinedBots = computed<JoinedBotItem[]>(() =>
+  buildJoinedBotsList(
+    store.maisBotSessions,
+    store.sessions,
+    store.nodes,
+    store.nodeAppearance,
+    searchQuery.value,
+  ),
+)
+
+const allJoinedBotsCount = computed(() => store.maisBotSessions.length)
+
+const isJoinedBotsLoading = computed(() =>
+  allJoinedBotsCount.value === 0
+  && !store.maisBotSessionsError
+  && !store.connectionError
+  && (store.maisBotSessionsLoading || !store.hubConnected || store.maisBotAccessAvailable === null),
+)
+
+const activeJoinedBot = computed<JoinedBotItem | undefined>(() =>
+  selectedBotKey.value === 'main'
+    ? undefined
+    : buildJoinedBotsList(store.maisBotSessions, store.sessions, store.nodes, store.nodeAppearance)
+        .find(bot => bot.key === selectedBotKey.value),
+)
+
+const activeJoinedSession = computed<HubSessionView | undefined>(() => {
+  const bot = activeJoinedBot.value
+  if (!bot) return undefined
+  if (store.activeSession?.key === bot.key) return store.activeSession
+  return store.sessions.find(s => s.key === bot.key)
+})
+
+const currentBotName = computed(() =>
+  selectedBotKey.value === 'main'
+    ? 'Mais Bot'
+    : (activeJoinedBot.value?.displayName ?? 'Bot'),
+)
+
+const isCurrentRunning = computed(() => {
+  if (selectedBotKey.value === 'main') {
+    return store.coordinatorBusy || Boolean(store.coordinatorActiveId)
+  }
+  return Boolean(activeJoinedSession.value?.running)
+})
+
+const canSendToCurrent = computed(() => {
+  if (selectedBotKey.value === 'main') return !store.maisBotModelSaving
+  const bot = activeJoinedBot.value
+  return Boolean(bot && bot.online && bot.canSend)
+})
+
+const mainBotMood = computed(() =>
+  store.coordinatorBusy || Boolean(store.coordinatorActiveId) ? 'running' : store.avatarMood,
+)
+
+const mainThinkingActive = computed(() =>
+  store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
+)
+
+const mainThinkingLabel = computed(() =>
+  formatCoordinatorThinkingLabel(store.sessions, store.coordinatorDispatchedKeys, store.coordinatorCancelNotice),
+)
+
+const openingTimeLabel = computed(() => {
+  const firstTs = selectedBotKey.value === 'main'
+    ? store.coordinatorMessages[0]?.time
+    : activeJoinedSession.value?.messages[0]?.time
+  if (!firstTs) return ''
+  const d = new Date(firstTs)
+  const today = new Date()
+  const sameDay = d.toDateString() === today.toDateString()
+  const hm = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  return sameDay ? `今天 ${hm}` : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`
+})
+
+const mainModelSelector = computed(() => maisBotModelSelector(store.maisBotModelConfig))
+
+const mainModelDisabled = computed(() =>
+  store.maisBotModelSaving || store.maisBotModelLoading || isCurrentRunning.value || mainModelSelector.value.disabled,
+)
+
+const mainModelStatus = computed(() =>
+  maisBotModelStatusText(store.maisBotModelConfig, mainModelSelector.value, {
+    saving: store.maisBotModelSaving,
+    loading: store.maisBotModelLoading,
+  }),
+)
+
+const mainModelButtonTitle = computed(() => maisBotModelButtonTitle(mainModelSelector.value, mainModelStatus.value))
+
+const maisBotSelectedModelProvider = computed(() => {
+  const config = store.maisBotModelConfig
+  const id = mainModelSelector.value.selected || config?.defaultModel || config?.serverDefaultModel
+  return config?.models.find(m => m.id === id)?.provider
+})
+
+const joinedBotModelOptions = computed<StudioSelectOption[]>(() => {
+  const models = activeJoinedSession.value?.models
+  if (!models) return []
+  const opts: StudioSelectOption[] = []
+  for (const group of models.groups) {
+    for (const model of group.models) {
+      opts.push({
+        value: `${group.id}::${model.id}`,
+        label: `${group.name} / ${model.name}`,
+      })
+    }
+  }
+  return opts
+})
+
+const joinedBotCurrentModelValue = computed(() => {
+  const current = activeJoinedSession.value?.models?.current
+  return current ? `${current.provider}::${current.model}` : ''
+})
+
+function statusText(status: SessionStatusCategory): string {
+  switch (status) {
+    case 'running': return '思考中'
+    case 'pending': return '待确认'
+    case 'error': return '需处理'
+    default: return '空闲'
+  }
+}
+
+const toolStatusLabels: Record<ToolCallEntry['status'], string> = {
+  running: '执行中', completed: '已完成', failed: '失败', unconfirmed: '结果未确认',
+}
+
+function toolStatus(call: ToolCallEntry): ToolCallEntry['status'] {
+  return call.status === 'running' && !activeJoinedSession.value?.running ? 'unconfirmed' : call.status
+}
+
+function isThoughtActive(message: {
+  readonly isStreaming?: boolean
+  readonly text?: string
+  readonly toolCalls?: ReadonlyArray<ToolCallEntry>
+}): boolean {
+  if (message.toolCalls?.some(tc => toolStatus(tc) === 'running')) return true
+  return Boolean(message.isStreaming && !message.text)
+}
+
+async function selectBot(key: 'main' | string): Promise<void> {
+  selectedBotKey.value = key
+  rosterOpenMobile.value = false
+  removeError.value = ''
+  modelError.value = ''
+  clearAttachments()
+  if (key !== 'main') {
+    const bot = buildJoinedBotsList(store.maisBotSessions, store.sessions, store.nodes, store.nodeAppearance)
+      .find(item => item.key === key)
+    if (bot) {
+      await store.openSession(bot.serverId, bot.sessionId)
+    }
+  }
+  await nextTick()
+  scrollToBottom()
+  composerEl.value?.focus()
+}
+
+function scrollToBottom(): void {
+  if (scrollContainerEl.value) {
+    scrollContainerEl.value.scrollTop = scrollContainerEl.value.scrollHeight
+  }
+}
+
+watch(
+  () => [
+    selectedBotKey.value,
+    store.coordinatorMessages.length,
+    store.coordinatorMessages.at(-1)?.text,
+    mainThinkingActive.value,
+    mainThinkingLabel.value,
+    activeJoinedSession.value?.messages.length,
+    activeJoinedSession.value?.messages.at(-1)?.text,
+  ],
+  () => {
+    void nextTick(scrollToBottom)
+  },
+)
+
+watch(activeJoinedBot, (bot) => {
+  if (selectedBotKey.value !== 'main' && !bot && !store.maisBotSessionsLoading) {
+    selectedBotKey.value = 'main'
+  }
+})
+
+watch(
+  () => activeJoinedSession.value?.pendingQuestion?.rpcId,
+  () => {
+    const next: Record<string, { selected: string[]; custom: string }> = {}
+    for (const q of activeJoinedSession.value?.pendingQuestion?.questions ?? []) {
+      next[q.id] = { selected: [], custom: '' }
+    }
+    questionAnswers.value = next
+  },
+  { immediate: true },
+)
+
+function resizeTextarea(): void {
+  const el = composerEl.value
+  if (!el) return
+  el.style.height = 'auto'
+  const h = Math.min(el.scrollHeight, 168)
+  el.style.height = `${h}px`
+  isMultiline.value = h > 36 || draftText.value.includes('\n')
+}
+
+watch(draftText, () => {
+  void nextTick(resizeTextarea)
+})
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : ''
+      const comma = result.indexOf(',')
+      resolve(comma >= 0 ? result.slice(comma + 1) : result)
+    }
+    reader.onerror = () => reject(reader.error ?? new Error('读取文件失败'))
+    reader.readAsDataURL(file)
+  })
+}
+
+async function handlePickedFiles(files: FileList | null): Promise<void> {
+  if (!files || files.length === 0) return
+  attachmentError.value = ''
+  for (const file of Array.from(files)) {
+    if (file.size > MAX_SINGLE_BYTES) {
+      attachmentError.value = `文件 "${file.name}" 超过 15 MB 限制`
+      continue
+    }
+    try {
+      const dataBase64 = await readFileAsBase64(file)
+      const isImage = IMAGE_MIME_TYPES.has(file.type)
+      const previewUrl = isImage ? URL.createObjectURL(file) : undefined
+      attachments.value.push({
+        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        kind: isImage ? 'image' : 'file',
+        name: file.name || (isImage ? 'image.png' : 'file'),
+        mimeType: file.type || 'application/octet-stream',
+        size: file.size,
+        dataBase64,
+        previewUrl,
+      })
+    } catch {
+      attachmentError.value = `读取文件 "${file.name}" 失败`
+    }
+  }
+}
+
+function removeAttachment(id: string): void {
+  const target = attachments.value.find(a => a.id === id)
+  if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+  attachments.value = attachments.value.filter(a => a.id !== id)
+}
+
+function clearAttachments(): PendingAttachment[] {
+  const items = [...attachments.value]
+  for (const item of attachments.value) {
+    if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+  }
+  attachments.value = []
+  attachmentError.value = ''
+  return items
+}
+
+async function submitMessage(): Promise<void> {
+  const text = draftText.value.trim()
+  const hasAtt = attachments.value.length > 0
+
+  if (isCurrentRunning.value && !text && !hasAtt) {
+    if (selectedBotKey.value === 'main') await store.cancelCoordinatorTurn()
+    else await store.cancelActiveSession()
+    return
+  }
+
+  if (!text && !hasAtt) return
+  if (!canSendToCurrent.value) return
+
+  if (selectedBotKey.value === 'main') {
+    draftText.value = ''
+    void store.sendCoordinatorDispatch(text)
+    return
+  }
+
+  const bot = activeJoinedBot.value
+  if (!bot) return
+  if (store.activeSession?.key !== bot.key) {
+    await store.openSession(bot.serverId, bot.sessionId)
+  }
+  const outgoingAttachments = clearAttachments().map(att => ({
+    kind: att.kind,
+    name: att.name,
+    mimeType: att.mimeType,
+    size: att.size,
+    dataBase64: att.dataBase64,
+  }))
+  draftText.value = ''
+  try {
+    await store.sendPrompt(text, 'queue', outgoingAttachments)
+  } catch {
+    // Error notice is appended onto session timeline by hubStore
+  }
+}
+
+function handleComposerKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault()
+    void submitMessage()
+  }
+}
+
+function toggleSearch(): void {
+  searchOpen.value = !searchOpen.value
+  if (!searchOpen.value) searchQuery.value = ''
+}
+
+async function removeJoinedBot(bot: JoinedBotItem): Promise<void> {
+  if (removeBusy.value || bot.source !== 'web') return
+  accessAbort?.abort()
+  const ctrl = accessAbort = new AbortController()
+  removeBusy.value = true
+  removeError.value = ''
+  try {
+    await store.setMaisBotSessionMembership(
+      { serverId: bot.serverId, sessionId: bot.sessionId },
+      false,
+      ctrl.signal,
+    )
+    if (selectedBotKey.value === bot.key) {
+      selectedBotKey.value = 'main'
+    }
+  } catch (err) {
+    if (!ctrl.signal.aborted) {
+      removeError.value = err instanceof Error ? err.message : '无法从 Mais Bot 移除会话'
+    }
+  } finally {
+    if (accessAbort === ctrl) {
+      accessAbort = undefined
+      removeBusy.value = false
+    }
+  }
+}
+
+async function changeMainModel(nextValue: string): Promise<void> {
+  modelError.value = ''
+  try {
+    await store.updateMaisBotModelConfig({ action: 'select', model: nextValue || null })
+  } catch (err) {
+    modelError.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function changeJoinedBotModel(nextValue: string): Promise<void> {
+  const [provider, model] = nextValue.split('::')
+  if (!provider || !model) return
+  modelError.value = ''
+  try {
+    await store.selectModel(provider, model)
+  } catch (err) {
+    modelError.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+function toggleQuestionOption(questionId: string, label: string, multiSelect?: boolean): void {
+  const cur = questionAnswers.value[questionId] ?? { selected: [], custom: '' }
+  if (multiSelect) {
+    cur.selected = cur.selected.includes(label)
+      ? cur.selected.filter(x => x !== label)
+      : [...cur.selected, label]
+  } else {
+    cur.selected = cur.selected.includes(label) ? [] : [label]
+  }
+  questionAnswers.value[questionId] = { ...cur }
+}
+
+async function submitQuestionAnswers(): Promise<void> {
+  const payload: Record<string, { selected?: string[]; custom?: string }> = {}
+  for (const [id, ans] of Object.entries(questionAnswers.value)) {
+    const entry: { selected?: string[]; custom?: string } = {}
+    if (ans.selected.length > 0) entry.selected = ans.selected
+    if (ans.custom.trim()) entry.custom = ans.custom.trim()
+    payload[id] = entry
+  }
+  await store.respondQuestion(payload)
+}
+
+function handleOutsidePointerDown(event: PointerEvent): void {
+  if (!plusMenuOpen.value) return
+  if (event.target instanceof Element && !event.target.closest('[data-bot-plus-menu]')) {
+    plusMenuOpen.value = false
+  }
+}
+
+const mainQuickStarts = [
+  '帮我总结最近各任务的进展',
+  '把当前待办拆成可执行的步骤',
+  '查看有哪些 Bot 已加入团队',
+]
+
+watch(() => store.hubConnected, (connected) => {
+  if (connected) void store.refreshMaisBotSessions()
+}, { immediate: true })
+
+watch([detailsOpen, selectedBotKey], ([open, key]) => {
+  if (open && key === 'main' && store.currentUser) void store.refreshMaisBotModelConfig()
+})
+
+onMounted(() => {
+  document.addEventListener('pointerdown', handleOutsidePointerDown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', handleOutsidePointerDown)
+  accessAbort?.abort()
+  clearAttachments()
+})
+</script>
+
+<template>
+  <section aria-label="纯 Bot 对话工作区" class="dsb-replica">
+    <!-- Mobile scrim -->
+    <div
+      v-if="rosterOpenMobile"
+      class="dsb-scrim md:hidden"
+      aria-hidden="true"
+      @click="rosterOpenMobile = false"
+    />
+
+    <!-- DS Bot Left Sidebar (280px, .dsb-side + .bt-side) -->
+    <aside
+      aria-label="已加入的会话 列表"
+      class="dsb-side bt-side"
+      :class="{ 'is-open': rosterOpenMobile, 'is-desktop-hidden': !desktopRosterOpen }"
+    >
+      <!-- .bt-side-top -->
+      <div class="bt-side-top">
+        <button
+          type="button"
+          class="bt-round"
+          aria-label="搜索 Bot"
+          title="搜索"
+          @click="toggleSearch"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">search</span>
+        </button>
+        <button
+          type="button"
+          class="bt-round"
+          aria-label="刷新已加入的会话"
+          title="刷新"
+          :disabled="store.maisBotSessionsLoading"
+          @click="store.refreshMaisBotSessions()"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm" :class="{ 'animate-spin': store.maisBotSessionsLoading }">refresh</span>
+        </button>
+        <button
+          type="button"
+          class="bt-round"
+          aria-label="去工作台加入更多 Bot"
+          title="去工作台通过卡片菜单加入 Bot"
+          @click="emit('openWorkspace')"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">add</span>
+        </button>
+      </div>
+
+      <div v-if="searchOpen" class="dsb-side-search">
+        <input
+          v-model="searchQuery"
+          type="search"
+          aria-label="过滤已加入的会话"
+          placeholder="搜索 Bot…"
+          class="dsb-search-input"
+        />
+      </div>
+
+      <!-- DS Bot .bt-list -->
+      <div class="bt-list">
+        <!-- Main Bot Spotlight Tile (.bt-tile-wrap > .bt-tile) -->
+        <div class="bt-tile-wrap">
+          <button
+            type="button"
+            class="bt-tile"
+            :aria-current="selectedBotKey === 'main' ? 'page' : undefined"
+            @click="selectBot('main')"
+          >
+            <span class="bt-tile-ava">
+              <PersonalAgentAvatar :mood="mainBotMood" :size="58" :interactive="false" />
+            </span>
+            <span class="bt-tile-title">
+              <span class="bt-tile-star" aria-hidden="true">★</span>
+              <span class="bt-tile-name">Mais Bot</span>
+            </span>
+            <span class="bt-chip">总管</span>
+          </button>
+        </div>
+
+        <!-- Joined Bots (.bt-row) strictly from store.maisBotSessions -->
+        <div
+          v-if="isJoinedBotsLoading"
+          class="dsb-side-empty dsb-side-loading"
+          role="status"
+          aria-live="polite"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm animate-spin">progress_activity</span>
+          <span>正在加载已加入的 Bot…</span>
+        </div>
+
+        <div
+          v-else-if="allJoinedBotsCount === 0"
+          class="dsb-side-empty-box"
+        >
+          <p>
+            {{
+              store.maisBotAccessAvailable === false
+                ? (store.maisBotSessionsError || '当前账号暂无法管理已加入的会话。')
+                : '暂未加入任何会话。\n在工作台会话卡片右上角「…」→「加入到 Mais Bot」加入后，才会出现在这里。'
+            }}
+          </p>
+          <button
+            v-if="store.maisBotAccessAvailable !== false"
+            type="button"
+            class="bt-soft bt-soft-sm"
+            @click="emit('openWorkspace')"
+          >
+            去工作台加入
+          </button>
+        </div>
+
+        <div v-else-if="joinedBots.length === 0" class="dsb-side-empty">
+          没有匹配的 Bot
+        </div>
+
+        <template v-else>
+          <button
+            v-for="bot in joinedBots"
+            :key="bot.key"
+            type="button"
+            class="bt-row"
+            :aria-current="selectedBotKey === bot.key ? 'page' : undefined"
+            @click="selectBot(bot.key)"
+          >
+            <span
+              class="bt-ava"
+              :style="nodeAvatarBoxStyle(effectiveBotColor(bot.botColor, bot.online))"
+            >
+              <BotIcon
+                :size="22"
+                :status="bot.online ? bot.statusCategory : 'idle'"
+                :shape="bot.botShape"
+                :color="effectiveBotColor(bot.botColor, bot.online)"
+              />
+              <span
+                v-if="!bot.online || bot.statusCategory !== 'idle'"
+                class="bt-ava-dot"
+                :class="`is-${!bot.online ? 'offline' : bot.statusCategory}`"
+                :style="bot.online && bot.statusCategory === 'running' ? botStatusDotStyle(bot.botColor) : undefined"
+              />
+            </span>
+            <span class="bt-row-body">
+              <span class="bt-row-name">
+                <span class="bt-row-title">{{ bot.displayName }}</span>
+                <span v-if="!bot.canSend" class="bt-tag">只读</span>
+                <span v-else-if="!bot.online" class="bt-tag">离线</span>
+              </span>
+            </span>
+          </button>
+        </template>
+      </div>
+
+      <!-- DS Bot .dsb-side-foot -->
+      <div class="dsb-side-foot">
+        <button type="button" class="dsb-foot-pill" @click="emit('openWorkspace')">
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">tune</span>
+          <span>通过卡片加入 Bot</span>
+          <span class="dsb-foot-count">{{ allJoinedBotsCount }}</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Center DS Bot Conversation Canvas (.dsb-main) -->
+    <div class="dsb-main">
+      <!-- Floating Header Pill (.dsb-head > .bt-head > .bt-pill) -->
+      <div class="dsb-head">
+        <div class="bt-head">
+          <button
+            v-if="selectedBotKey !== 'main'"
+            type="button"
+            class="dsb-mobile-menu"
+            aria-label="返回主 Bot"
+            title="返回主 Bot"
+            @click="selectBot('main')"
+          >
+            <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">arrow_back</span>
+          </button>
+
+          <button
+            type="button"
+            class="bt-pill"
+            :aria-expanded="detailsOpen"
+            @click="detailsOpen = !detailsOpen"
+          >
+            <span class="bt-pill-ava">
+              <PersonalAgentAvatar
+                v-if="selectedBotKey === 'main'"
+                :mood="mainBotMood"
+                :size="22"
+                :interactive="false"
+              />
+              <span
+                v-else
+                class="bt-pill-bot"
+                :style="nodeAvatarBoxStyle(effectiveBotColor(activeJoinedBot?.botColor, activeJoinedBot?.online ?? true))"
+              >
+                <BotIcon
+                  :size="15"
+                  :status="activeJoinedBot?.online === false ? 'idle' : (activeJoinedSession?.statusCategory ?? activeJoinedBot?.statusCategory)"
+                  :shape="activeJoinedBot?.botShape"
+                  :color="effectiveBotColor(activeJoinedBot?.botColor, activeJoinedBot?.online ?? true)"
+                />
+              </span>
+            </span>
+            <span class="bt-pill-name">{{ currentBotName }}</span>
+            <span class="bt-pill-go" aria-hidden="true">
+              <svg width="14" height="14" viewBox="-12 -12 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M-7 0H7M2 -5L7 0L2 5" />
+              </svg>
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Transcript Stream (.dsb-chat > .dsb-scroll > .dsb-column > .dsb-flow) -->
+      <div class="dsb-chat">
+        <div ref="scrollContainerEl" class="dsb-scroll">
+          <div class="dsb-column">
+            <div class="dsb-flow">
+              <div v-if="openingTimeLabel" class="bt-time-sep">{{ openingTimeLabel }}</div>
+
+              <!-- MAIN BOT -->
+              <template v-if="selectedBotKey === 'main'">
+                <div v-if="store.coordinatorMessages.length === 0" class="dsb-welcome">
+                  <div class="bt-bubble dsb-welcome-bubble">
+                    <div class="bt-md">
+                      <p>你好！我是 <strong>Mais Bot</strong>，你的团队总管。有需要派活、统筹或直接对话的事，找我就行。</p>
+                      <p>也可以在左侧点选通过「加入到 Mais Bot」纳入的成员，展开纯粹一对一对话。</p>
+                    </div>
+                  </div>
+                  <div class="dsb-quick-row">
+                    <button
+                      v-for="item in mainQuickStarts"
+                      :key="item"
+                      type="button"
+                      class="bt-soft bt-soft-sm"
+                      @click="draftText = item; composerEl?.focus()"
+                    >
+                      {{ item }}
+                    </button>
+                  </div>
+                </div>
+
+                <template v-for="m in store.coordinatorMessages" :key="m.id">
+                  <div v-if="m.role === 'user'" class="bt-urow">
+                    <div class="bt-ubody">
+                      <span v-if="m.mentions?.length" class="dsb-mention-tags">
+                        <span v-for="mention in m.mentions" :key="mention" class="dsb-mention-tag">{{ mention }}</span>
+                      </span>
+                      <span>{{ m.text }}</span>
+                    </div>
+                  </div>
+
+                  <div v-else-if="m.text || m.badge" class="bt-astack">
+                    <div v-if="m.badge" class="bt-claim">{{ m.badge }}</div>
+                    <div v-if="m.text" class="bt-msg">
+                      <div class="bt-msg-line">
+                        <div class="bt-bubble">
+                          <div class="bt-md" v-html="renderSafeMarkdown(m.text)" />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </template>
+
+                <div v-if="mainThinkingActive" class="dsb-thinking-row">
+                  <MaisBotThinkingPill :label="mainThinkingLabel" />
+                </div>
+              </template>
+
+              <!-- JOINED BOT -->
+              <template v-else-if="activeJoinedBot">
+                <div
+                  v-if="activeJoinedSession?.historyLoading && !activeJoinedSession?.historyLoaded"
+                  class="dsb-status-center"
+                >
+                  <div class="bt-bubble">正在读取 {{ activeJoinedBot.displayName }} 的对话记录…</div>
+                </div>
+
+                <div
+                  v-else-if="activeJoinedSession?.historyError && !activeJoinedSession?.historyLoaded"
+                  class="dsb-slot-error"
+                >
+                  <span class="dsb-card-error-text">读取对话失败：{{ activeJoinedSession.historyError }}</span>
+                  <button
+                    type="button"
+                    class="bt-soft bt-soft-sm"
+                    @click="store.openSession(activeJoinedBot.serverId, activeJoinedBot.sessionId)"
+                  >
+                    重试
+                  </button>
+                </div>
+
+                <template v-else>
+                  <div v-if="activeJoinedSession?.hasMoreHistory" class="bt-time-sep">
+                    <button
+                      type="button"
+                      class="bt-soft bt-soft-sm"
+                      :disabled="activeJoinedSession.historyLoading"
+                      @click="store.loadOlderHistory()"
+                    >
+                      {{ activeJoinedSession.historyLoading ? '正在加载…' : '更早消息' }}
+                    </button>
+                  </div>
+
+                  <div
+                    v-if="!activeJoinedSession || activeJoinedSession.messages.length === 0"
+                    class="dsb-welcome"
+                  >
+                    <span class="dsb-welcome-bot" :style="nodeAvatarBoxStyle(effectiveBotColor(activeJoinedBot.botColor, activeJoinedBot.online))">
+                      <BotIcon
+                        :size="34"
+                        :status="activeJoinedBot.online ? (activeJoinedSession?.statusCategory ?? activeJoinedBot.statusCategory) : 'idle'"
+                        :shape="activeJoinedBot.botShape"
+                        :color="effectiveBotColor(activeJoinedBot.botColor, activeJoinedBot.online)"
+                      />
+                    </span>
+                    <div class="bt-bubble dsb-welcome-bubble">
+                      <div class="bt-md">
+                        <p>已连接到 <strong>{{ activeJoinedBot.displayName }}</strong>（{{ activeJoinedBot.serverName }}）。在下方发送消息即可开始对话。</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <template v-for="m in (activeJoinedSession?.messages ?? [])" :key="m.id">
+                    <div v-if="m.role === 'user'" class="bt-urow">
+                      <div class="bt-ubody">
+                        <div v-if="m.attachments?.length" class="dsb-uatt-row">
+                          <template v-for="(att, idx) in m.attachments" :key="`${m.id}-att-${idx}`">
+                            <img v-if="att.kind === 'image' && att.previewUrl" :src="att.previewUrl" :alt="att.name" class="dsb-uimg" />
+                            <span v-else class="dsb-ufile-pill">{{ att.name }}</span>
+                          </template>
+                        </div>
+                        <span v-if="m.text">{{ m.text }}</span>
+                      </div>
+                    </div>
+
+                    <div v-else-if="m.role === 'system-notice'" class="dsb-compaction">
+                      <div class="dsb-compaction-bar">
+                        <span class="dsb-compaction-pill" data-static>{{ m.text }}</span>
+                      </div>
+                    </div>
+
+                    <div v-else class="bt-astack">
+                      <!-- Unified quiet DS-Bot style Thought + Tools fold -->
+                      <div v-if="m.reasoning || (m.toolCalls && m.toolCalls.length > 0)" class="dsb-thought-block">
+                        <button
+                          type="button"
+                          class="dsb-thought-toggle"
+                          :aria-expanded="Boolean(expandedReasoning[m.id])"
+                          @click="expandedReasoning[m.id] = !expandedReasoning[m.id]"
+                        >
+                          <span
+                            class="dsb-thought-label"
+                            :class="{ 'is-shimmer': isThoughtActive(m) }"
+                          >
+                            <span>思考过程</span>
+                            <span v-if="m.toolCalls?.length" class="dsb-thought-meta">
+                              · {{ m.toolCalls.length }} 个操作
+                            </span>
+                          </span>
+                          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">
+                            {{ expandedReasoning[m.id] ? 'expand_less' : 'expand_more' }}
+                          </span>
+                        </button>
+
+                        <div v-if="expandedReasoning[m.id]" class="dsb-thought-body">
+                          <div v-if="m.reasoning" class="dsb-thought-text">{{ m.reasoning }}</div>
+                          <div v-if="m.toolCalls?.length" class="dsb-tool-stack">
+                            <div
+                              v-for="tc in m.toolCalls"
+                              :key="tc.callId"
+                              class="dsb-tool"
+                              :data-phase="toolStatus(tc) === 'running' ? 'start' : undefined"
+                              :data-error="toolStatus(tc) === 'failed' ? 'true' : undefined"
+                              :data-open="expandedTools[tc.callId] ? 'true' : undefined"
+                            >
+                              <button
+                                type="button"
+                                class="dsb-tool-head"
+                                @click="expandedTools[tc.callId] = !expandedTools[tc.callId]"
+                              >
+                                <span class="dsb-tool-dot" />
+                                <span class="dsb-tool-name">{{ tc.name }}</span>
+                                <span class="dsb-tool-state">{{ toolStatusLabels[toolStatus(tc)] }}</span>
+                                <span class="dsb-tool-chev" aria-hidden="true">›</span>
+                              </button>
+                              <div v-if="expandedTools[tc.callId]" class="dsb-tool-body">
+                                <pre class="dsb-tool-pre">{{ tc.argumentsRaw }}</pre>
+                                <pre v-if="tc.output" class="dsb-tool-pre">{{ tc.output }}</pre>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div v-if="m.text" class="bt-msg">
+                        <div class="bt-msg-line">
+                          <div class="bt-bubble">
+                            <div class="bt-md" v-html="renderSafeMarkdown(m.text)" />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </template>
+
+                  <!-- Inline DS-Bot Approval Card -->
+                  <div v-if="activeJoinedSession?.pendingApproval" class="bt-q">
+                    <div class="bt-q-head">
+                      <div class="bt-q-text">
+                        <h4 class="bt-q-title">需要授权 · {{ activeJoinedSession.pendingApproval.toolName }}</h4>
+                        <p v-if="activeJoinedSession.pendingApproval.reason" class="bt-q-detail">
+                          {{ activeJoinedSession.pendingApproval.reason }}
+                        </p>
+                      </div>
+                    </div>
+                    <div class="bt-q-foot">
+                      <button type="button" class="bt-q-btn" @click="store.respondApproval('rejected')">拒绝</button>
+                      <button type="button" class="bt-q-submit" @click="store.respondApproval('allowed-once')">允许一次</button>
+                    </div>
+                  </div>
+
+                  <!-- Inline DS-Bot Question Card -->
+                  <div v-if="activeJoinedSession?.pendingQuestion" class="bt-q">
+                    <div class="bt-q-head">
+                      <div class="bt-q-text">
+                        <h4 class="bt-q-title">{{ activeJoinedBot.displayName }} 想向你确认</h4>
+                      </div>
+                    </div>
+                    <div v-for="q in activeJoinedSession.pendingQuestion.questions" :key="q.id" class="bt-q-list">
+                      <div class="dsb-q-prompt">{{ q.question }}</div>
+                      <button
+                        v-for="(opt, oidx) in (q.options ?? [])"
+                        :key="opt.label"
+                        type="button"
+                        class="bt-q-opt"
+                        :aria-pressed="questionAnswers[q.id]?.selected.includes(opt.label)"
+                        @click="toggleQuestionOption(q.id, opt.label, q.multiSelect)"
+                      >
+                        <span class="bt-key">{{ oidx + 1 }}</span>
+                        <span class="bt-q-body">
+                          <span class="bt-q-label">{{ opt.label }}</span>
+                          <span v-if="opt.description" class="bt-q-desc">{{ opt.description }}</span>
+                        </span>
+                      </button>
+                      <div v-if="questionAnswers[q.id]" class="bt-q-field" style="margin-top: 4px;">
+                        <input
+                          v-model="questionAnswers[q.id]!.custom"
+                          type="text"
+                          placeholder="补充回答…"
+                          class="bt-q-input"
+                        />
+                      </div>
+                    </div>
+                    <div class="bt-q-foot">
+                      <button type="button" class="bt-q-submit" @click="submitQuestionAnswers">提交</button>
+                    </div>
+                  </div>
+                </template>
+              </template>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom DS-Bot Capsule Composer (.dsb-composer-root) -->
+        <div class="dsb-composer-root">
+          <div class="dsb-composer-wrap">
+            <div v-if="activeJoinedBot && !activeJoinedBot.online" class="dsb-slot-error" style="margin-bottom: 8px;">
+              <span class="dsb-card-error-text">{{ activeJoinedBot.displayName }} 所在节点（{{ activeJoinedBot.serverName }}）当前离线</span>
+            </div>
+
+            <div v-else-if="activeJoinedBot && !activeJoinedBot.canSend" class="dsb-slot-error" style="margin-bottom: 8px;">
+              <span class="dsb-card-error-text">当前会话无法发送消息</span>
+            </div>
+
+            <p v-if="removeError || attachmentError || (selectedBotKey === 'main' && (modelError || store.maisBotModelError))" class="dsb-composer-error">
+              {{ removeError || attachmentError || modelError || store.maisBotModelError }}
+            </p>
+
+            <div class="dsb-composer dsb-composer-shell" :data-multiline="isMultiline || attachments.length > 0 ? 'true' : undefined">
+              <div v-if="attachments.length > 0" class="dsb-attach-rail">
+                <div v-for="att in attachments" :key="att.id" class="dsb-attach-chip">
+                  <span class="dsb-attach-icon" aria-hidden="true">
+                    <span class="material-symbols-outlined ui-icon-sm">{{ att.kind === 'image' ? 'image' : 'description' }}</span>
+                  </span>
+                  <span class="dsb-attach-text">
+                    <span class="dsb-attach-name">{{ att.name }}</span>
+                  </span>
+                  <button type="button" class="dsb-attach-x" aria-label="移除附件" @click="removeAttachment(att.id)">
+                    <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">close</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="dsb-composer-row">
+                <div v-if="selectedBotKey !== 'main'" data-bot-plus-menu class="dsb-composer-tools relative">
+                  <button
+                    type="button"
+                    class="dsb-plus-btn"
+                    aria-label="添加附件"
+                    :disabled="!canSendToCurrent"
+                    @click="plusMenuOpen = !plusMenuOpen"
+                  >
+                    <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">add</span>
+                  </button>
+                  <div v-if="plusMenuOpen" class="dsb-cmenu">
+                    <button type="button" class="dsb-cmenu-row" @click="plusMenuOpen = false; imageInputEl?.click()">
+                      <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">image</span>
+                      <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">上传图片</span></span>
+                    </button>
+                    <button type="button" class="dsb-cmenu-row" @click="plusMenuOpen = false; fileInputEl?.click()">
+                      <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">attach_file</span>
+                      <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">上传文件</span></span>
+                    </button>
+                  </div>
+                  <input ref="imageInputEl" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple class="hidden" @change="handlePickedFiles(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
+                  <input ref="fileInputEl" type="file" multiple class="hidden" @change="handlePickedFiles(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
+                </div>
+
+                <div class="dsb-composer-input">
+                  <textarea
+                    ref="composerEl"
+                    v-model="draftText"
+                    rows="1"
+                    :disabled="!canSendToCurrent"
+                    :placeholder="canSendToCurrent ? `给 ${currentBotName} 发消息` : '当前不可发送'"
+                    @keydown="handleComposerKeydown"
+                  />
+                </div>
+
+                <div class="dsb-composer-trailing">
+                  <StudioSelect
+                    v-if="selectedBotKey === 'main' && (store.currentUser || store.maisBotModelConfig)"
+                    aria-label="Mais Bot 模型选择"
+                    variant="icon"
+                    icon="auto_awesome"
+                    placement="top"
+                    align="right"
+                    menu-min-width-class="min-w-[15rem] max-w-[19rem]"
+                    trigger-class="dsb-model-btn"
+                    :title="mainModelButtonTitle"
+                    :model-value="mainModelSelector.selected"
+                    :options="mainModelSelector.options"
+                    :options-disabled="mainModelDisabled"
+                    :active-indicator="Boolean(mainModelSelector.selected)"
+                    @update:model-value="changeMainModel"
+                  >
+                    <template #menu-header>
+                      <div class="mb-1 flex items-center justify-between gap-2 border-b border-studio-border/60 px-2 pb-1.5 pt-0.5 text-[11px] text-studio-muted">
+                        <span class="truncate font-medium text-studio-ink/90">Mais Bot 模型</span>
+                        <button
+                          v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
+                          type="button"
+                          aria-label="刷新 Mais Bot 模型"
+                          title="刷新 Mais Bot 模型"
+                          class="mobile-tap inline-flex size-6 shrink-0 items-center justify-center rounded-md text-studio-muted hover:bg-studio-bg/60 hover:text-studio-ink"
+                          @mousedown.prevent
+                          @click.stop="store.refreshMaisBotModelConfig()"
+                        >
+                          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
+                        </button>
+                      </div>
+                      <p v-if="mainModelStatus" role="status" class="px-2 pb-1 text-[11px] text-studio-muted">
+                        {{ mainModelStatus }}
+                      </p>
+                    </template>
+                  </StudioSelect>
+                  <StudioSelect
+                    v-else-if="activeJoinedBot && joinedBotModelOptions.length > 0"
+                    aria-label="Bot 模型选择"
+                    variant="icon"
+                    icon="auto_awesome"
+                    placement="top"
+                    align="right"
+                    menu-min-width-class="min-w-[15rem] max-w-[19rem]"
+                    trigger-class="dsb-model-btn"
+                    :model-value="joinedBotCurrentModelValue"
+                    :options="joinedBotModelOptions"
+                    :active-indicator="Boolean(joinedBotCurrentModelValue)"
+                    @update:model-value="changeJoinedBotModel"
+                  />
+                  <button
+                    v-if="isCurrentRunning && !draftText.trim() && attachments.length === 0"
+                    type="button"
+                    class="dsb-stop"
+                    aria-label="停止响应"
+                    @click="submitMessage"
+                  >
+                    <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">stop</span>
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="dsb-send"
+                    aria-label="发送消息"
+                    :disabled="!canSendToCurrent || (!draftText.trim() && attachments.length === 0)"
+                    @click="submitMessage"
+                  >
+                    <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">arrow_upward</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- DS Bot Right Details Drawer (details.zh.png replica, .bt-panel) -->
+    <aside v-if="detailsOpen" aria-label="Bot 详情" class="bt-panel">
+      <div class="bt-panel-top">
+        <button
+          v-if="activeJoinedBot"
+          type="button"
+          class="bt-round"
+          aria-label="在工作台查看原会话"
+          title="在工作台查看原会话"
+          @click="emit('openRawSession', activeJoinedBot.serverId, activeJoinedBot.sessionId)"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">open_in_new</span>
+        </button>
+        <button
+          type="button"
+          class="bt-round"
+          aria-label="关闭 Bot 详情"
+          @click="detailsOpen = false"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">close</span>
+        </button>
+      </div>
+
+      <div class="bt-panel-hero">
+        <PersonalAgentAvatar
+          v-if="selectedBotKey === 'main'"
+          :mood="mainBotMood"
+          :size="60"
+          :interactive="false"
+        />
+        <span
+          v-else-if="activeJoinedBot"
+          class="bt-ava bt-ava-lg"
+          :style="nodeAvatarBoxStyle(effectiveBotColor(activeJoinedBot.botColor, activeJoinedBot.online))"
+        >
+          <BotIcon
+            :size="34"
+            :status="activeJoinedBot.online ? (activeJoinedSession?.statusCategory ?? activeJoinedBot.statusCategory) : 'idle'"
+            :shape="activeJoinedBot.botShape"
+            :color="effectiveBotColor(activeJoinedBot.botColor, activeJoinedBot.online)"
+          />
+        </span>
+        <div class="bt-panel-name">{{ currentBotName }}</div>
+        <div class="bt-panel-sub">
+          {{ selectedBotKey === 'main' ? '总管' : (activeJoinedBot?.serverName ?? '') }}
+        </div>
+        <div class="bt-ptabs">
+          <span class="bt-ptab is-active">详情</span>
+        </div>
+      </div>
+
+      <div class="bt-panel-body">
+        <template v-if="selectedBotKey === 'main'">
+          <div v-if="store.currentUser || store.maisBotModelConfig" class="bt-panel-sec">
+            <div class="bt-panel-label flex items-center justify-between">
+              模型
+              <button type="button" class="mobile-tap" aria-label="刷新 Mais Bot 模型"
+                :disabled="store.maisBotModelLoading || store.maisBotModelSaving" @click="store.refreshMaisBotModelConfig()">
+                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
+              </button>
+            </div>
+            <div class="bt-panel-card">
+              <StudioSelect
+                aria-label="Mais Bot 详情模型选择"
+                :model-value="mainModelSelector.selected"
+                :options="mainModelSelector.options"
+                :disabled="store.maisBotModelSaving || store.maisBotModelLoading || isCurrentRunning || mainModelSelector.disabled"
+                @update:model-value="changeMainModel"
+              />
+              <div v-if="maisBotSelectedModelProvider" class="bt-panel-card-sub">
+                {{ maisBotSelectedModelProvider }}
+              </div>
+              <p v-if="mainModelSelector.pending" class="bt-panel-card-sub" role="status">原会话将在下次对话时恢复</p>
+              <p v-if="modelError || store.maisBotModelError" class="dsb-composer-error" style="margin: 6px 0 0;">{{ modelError || store.maisBotModelError }}</p>
+            </div>
+          </div>
+
+          <div class="bt-panel-sec">
+            <div class="bt-panel-label">团队概览</div>
+            <div class="bt-panel-card bt-kv-list">
+              <div class="bt-kv-row">
+                <span class="bt-kv-k">已加入 Bot</span>
+                <span class="bt-kv-v">{{ allJoinedBotsCount }}</span>
+              </div>
+              <div class="bt-kv-row">
+                <span class="bt-kv-k">在线节点</span>
+                <span class="bt-kv-v">{{ store.onlineNodesCount }} / {{ store.nodes.length }}</span>
+              </div>
+              <div class="bt-kv-row">
+                <span class="bt-kv-k">任务板</span>
+                <span class="bt-kv-v">{{ store.coordinatorTasks.length }}</span>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <template v-else-if="activeJoinedBot">
+          <div v-if="joinedBotModelOptions.length > 0" class="bt-panel-sec">
+            <div class="bt-panel-label">模型</div>
+            <div class="bt-panel-card">
+              <StudioSelect
+                aria-label="Bot 详情模型选择"
+                :model-value="joinedBotCurrentModelValue"
+                :options="joinedBotModelOptions"
+                @update:model-value="changeJoinedBotModel"
+              />
+            </div>
+          </div>
+
+          <div class="bt-panel-sec">
+            <div class="bt-panel-label">状态与权限</div>
+            <div class="bt-panel-card bt-kv-list">
+              <div class="bt-kv-row">
+                <span class="bt-kv-k">连接</span>
+                <span class="bt-kv-v">{{ activeJoinedBot.online ? '在线' : '离线' }}</span>
+              </div>
+              <div class="bt-kv-row">
+                <span class="bt-kv-k">状态</span>
+                <span class="bt-kv-v">{{ statusText(activeJoinedSession?.statusCategory ?? activeJoinedBot.statusCategory) }}</span>
+              </div>
+              <div class="bt-kv-row">
+                <span class="bt-kv-k">对话权限</span>
+                <span class="bt-kv-v">{{ activeJoinedBot.canSend ? '可发送' : '仅只读' }}</span>
+              </div>
+              <div class="bt-kv-row">
+                <span class="bt-kv-k">来源</span>
+                <span class="bt-kv-v">{{ activeJoinedBot.source === 'config' ? '配置管理' : '卡片菜单加入' }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="activeJoinedBot.source === 'web'" class="bt-panel-actions">
+            <button
+              type="button"
+              class="bt-soft bt-soft-full bt-soft-danger"
+              :disabled="removeBusy"
+              @click="removeJoinedBot(activeJoinedBot)"
+            >
+              从 Mais Bot 移除
+            </button>
+          </div>
+        </template>
+      </div>
+    </aside>
+  </section>
+</template>
+
+<style scoped>
+/* Authentic DS-Bot DeepSeek palette & chrome (--bt-* tokens, adapting to Mais light/dark mode) */
+.dsb-replica {
+  --bt-main: #141414;
+  --bt-sidebar: #1b1b1b;
+  --bt-bubble: #262626;
+  --bt-card: #1f1f1f;
+  --bt-ink: #f2f2f2;
+  --bt-ink-2: rgba(242, 242, 242, 0.64);
+  --bt-ink-3: rgba(242, 242, 242, 0.42);
+  --bt-user: #f2f2f2;
+  --bt-user-ink: #141414;
+  --bt-accent: #4d6bfe;
+  --bt-accent-ink: #ffffff;
+  --bt-line: rgba(255, 255, 255, 0.08);
+  --bt-line-2: rgba(255, 255, 255, 0.14);
+  --bt-hover: rgba(255, 255, 255, 0.06);
+  --bt-active: rgba(255, 255, 255, 0.10);
+  --bt-tag-bg: rgba(255, 255, 255, 0.07);
+  --bt-tag-ink: rgba(242, 242, 242, 0.72);
+  --bt-glass-bg: rgba(31, 31, 31, 0.84);
+  --bt-glass-rim: rgba(255, 255, 255, 0.14);
+  --bt-glass-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+  --bt-green: #22c55e;
+  --bt-warn: #f59e0b;
+  --bt-danger: #f87171;
+  --bt-danger-soft: rgba(248, 113, 113, 0.14);
+
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bt-main);
+  color: var(--bt-ink);
+}
+
+:global(:root[data-theme="light"]) .dsb-replica {
+  --bt-main: #fcfcfc;
+  --bt-sidebar: #f7f7f7;
+  --bt-bubble: #eeeeee;
+  --bt-card: #ffffff;
+  --bt-ink: #141414;
+  --bt-ink-2: rgba(20, 20, 20, 0.62);
+  --bt-ink-3: rgba(20, 20, 20, 0.40);
+  --bt-user: #070707;
+  --bt-user-ink: #fcfcfc;
+  --bt-accent: #4d6bfe;
+  --bt-accent-ink: #ffffff;
+  --bt-line: rgba(20, 20, 20, 0.08);
+  --bt-line-2: rgba(20, 20, 20, 0.14);
+  --bt-hover: rgba(20, 20, 20, 0.05);
+  --bt-active: rgba(20, 20, 20, 0.08);
+  --bt-tag-bg: rgba(20, 20, 20, 0.06);
+  --bt-tag-ink: rgba(20, 20, 20, 0.68);
+  --bt-glass-bg: rgba(255, 255, 255, 0.86);
+  --bt-glass-rim: rgba(20, 20, 20, 0.10);
+  --bt-glass-shadow: 0 2px 10px -1px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --bt-green: #16a34a;
+  --bt-warn: #d97706;
+  --bt-danger: #dc2626;
+  --bt-danger-soft: rgba(220, 38, 38, 0.10);
+}
+
+.dsb-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 24;
+  background: rgba(0, 0, 0, 0.46);
+}
+
+/* Left Sidebar */
+.dsb-side {
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 25;
+  width: 280px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 12px 10px;
+  background: var(--bt-sidebar);
+  border-right: 1px solid var(--bt-line);
+  box-sizing: border-box;
+  transform: translateX(-100%);
+  transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.dsb-side.is-open {
+  transform: translateX(0);
+}
+
+@media (min-width: 768px) {
+  .dsb-side {
+    position: static;
+    transform: none;
+    flex: none;
+  }
+
+  .dsb-side.is-desktop-hidden {
+    display: none;
+  }
+}
+
+.bt-side-top {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  height: 46px;
+  flex: none;
+  padding: 0 0 0 4px;
+}
+
+.bt-round {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  color: var(--bt-ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.bt-round:hover:not(:disabled) {
+  background: var(--bt-hover);
+  color: var(--bt-ink);
+}
+
+.bt-round:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.dsb-side-search {
+  padding: 0 0 8px;
+}
+
+.dsb-search-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--bt-line);
+  background: var(--bt-card);
+  color: var(--bt-ink);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.dsb-search-input:focus {
+  border-color: var(--bt-accent);
+}
+
+.bt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+/* Main Bot Spotlight Tile */
+.bt-tile-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 10px 0 14px;
+}
+
+.bt-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  width: 112px;
+  padding: 10px 8px 7px;
+  border-radius: 16px;
+  border: 0;
+  background: transparent;
+  color: var(--bt-ink);
+  cursor: pointer;
+  font: inherit;
+  transition: background-color 0.12s ease;
+}
+
+.bt-tile:hover {
+  background: var(--bt-hover);
+}
+
+.bt-tile[aria-current="page"] {
+  background: var(--bt-active);
+}
+
+.bt-tile-ava {
+  position: relative;
+  display: inline-flex;
+}
+
+.bt-tile-title {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.bt-tile-star {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #f59e0b;
+  color: #ffffff;
+  font-size: 9px;
+  line-height: 15px;
+  text-align: center;
+}
+
+.bt-tile-name {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bt-chip {
+  font-size: 11px;
+  line-height: 16px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--bt-tag-bg);
+  border: 0.5px solid var(--bt-line);
+  color: var(--bt-ink-2);
+}
+
+/* Roster Rows */
+.bt-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  padding: 8px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--bt-ink);
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  transition: background-color 0.12s ease;
+}
+
+.bt-row:hover {
+  background: var(--bt-hover);
+}
+
+.bt-row[aria-current="page"] {
+  background: var(--bt-active);
+}
+
+.bt-ava {
+  position: relative;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  border: 1px solid var(--bt-line);
+  background: var(--bt-card);
+  color: var(--bt-accent);
+  display: inline-grid;
+  place-items: center;
+}
+
+.bt-ava-lg {
+  width: 60px;
+  height: 60px;
+  border-radius: 18px;
+}
+
+.bt-ava-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--bt-sidebar);
+  background: var(--bt-accent);
+}
+
+.bt-ava-dot.is-pending {
+  background: var(--bt-warn);
+}
+
+.bt-ava-dot.is-error,
+.bt-ava-dot.is-offline {
+  background: var(--bt-danger);
+}
+
+.bt-row-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.bt-row-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 400;
+}
+
+.bt-row[aria-current="page"] .bt-row-name {
+  font-weight: 500;
+}
+
+.bt-row-title {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bt-tag {
+  flex: none;
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bt-tag-bg);
+  color: var(--bt-tag-ink);
+}
+
+.dsb-side-empty {
+  padding: 16px 8px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--bt-ink-3);
+}
+
+.dsb-side-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.dsb-side-empty-box {
+  margin: 6px 2px;
+  padding: 14px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--bt-line-2);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.dsb-side-empty-box p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--bt-ink-2);
+  white-space: pre-line;
+}
+
+.dsb-side-foot {
+  padding-top: 8px;
+  flex: none;
+}
+
+.dsb-foot-pill {
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 0.5px solid var(--bt-line-2);
+  background: var(--bt-card);
+  color: var(--bt-ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.dsb-foot-pill:hover {
+  background: var(--bt-hover);
+}
+
+.dsb-foot-count {
+  padding: 0 6px;
+  height: 18px;
+  line-height: 18px;
+  border-radius: 999px;
+  background: var(--bt-accent);
+  color: var(--bt-accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* Main Conversation Area */
+.dsb-main {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bt-main);
+}
+
+.dsb-head {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 8;
+  display: flex;
+  justify-content: center;
+  padding: 10px 12px 0;
+  pointer-events: none;
+}
+
+.dsb-head::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 68px;
+  background: linear-gradient(to bottom, var(--bt-main) 30%, transparent);
+  pointer-events: none;
+  z-index: -1;
+}
+
+.bt-head {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  height: 40px;
+}
+
+.dsb-mobile-menu {
+  pointer-events: auto;
+  position: absolute;
+  left: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 0.5px solid var(--bt-line-2);
+  background: var(--bt-card);
+  color: var(--bt-ink);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.bt-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 72%;
+  height: 40px;
+  padding: 6px 14px 6px 8px;
+  border-radius: 999px;
+  background: var(--bt-glass-bg);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  border: 0.5px solid var(--bt-glass-rim);
+  box-shadow: var(--bt-glass-shadow);
+  color: var(--bt-ink);
+  font: inherit;
+  font-size: 14px;
+  line-height: 20px;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color 0.12s ease, transform 0.14s ease;
+}
+
+.bt-pill:hover {
+  background: var(--bt-card);
+}
+
+.bt-pill:active {
+  transform: scale(0.97);
+}
+
+.bt-pill-ava {
+  flex: none;
+  display: inline-flex;
+}
+
+.bt-pill-bot {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 0.5px solid var(--bt-line);
+  background: var(--bt-tag-bg);
+  color: var(--bt-accent);
+  display: inline-grid;
+  place-items: center;
+}
+
+.bt-pill-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.bt-pill-go {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  width: 0;
+  margin-left: -8px;
+  overflow: hidden;
+  opacity: 0;
+  color: var(--bt-ink-2);
+  transition: width 0.18s ease, margin-left 0.18s ease, opacity 0.16s ease;
+}
+
+.bt-pill-go svg {
+  transition: transform 0.18s ease;
+}
+
+.bt-pill:hover .bt-pill-go,
+.bt-pill:focus-visible .bt-pill-go,
+.bt-pill[aria-expanded="true"] .bt-pill-go {
+  width: 16px;
+  margin-left: 0;
+  opacity: 1;
+}
+
+.bt-pill[aria-expanded="true"] .bt-pill-go svg {
+  transform: rotate(180deg);
+}
+
+.dsb-chat {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.dsb-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  padding: 68px 16px 20px;
+}
+
+.dsb-column {
+  max-width: min(860px, 100%);
+  min-width: 0;
+  margin: 0 auto;
+}
+
+.dsb-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dsb-thinking-row {
+  display: flex;
+  align-items: center;
+  padding: 4px 0;
+}
+
+.bt-time-sep {
+  text-align: center;
+  margin: 10px 0 6px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--bt-ink-3);
+}
+
+/* Welcome Block */
+.dsb-welcome {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.dsb-welcome-bot {
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  border: 1px solid var(--bt-line);
+  background: var(--bt-card);
+  color: var(--bt-accent);
+  display: inline-grid;
+  place-items: center;
+}
+
+.dsb-welcome-bubble {
+  max-width: 560px;
+}
+
+.dsb-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* DS Bot User Bubble */
+.bt-urow {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+.bt-ubody {
+  max-width: min(80%, 640px);
+  box-sizing: border-box;
+  background: var(--bt-user);
+  color: var(--bt-user-ink);
+  border-radius: 12px;
+  padding: 8px 13px;
+  font-size: 14px;
+  line-height: 22px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dsb-mention-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.dsb-mention-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.22);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.dsb-uatt-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dsb-uimg {
+  max-width: 220px;
+  max-height: 200px;
+  border-radius: 8px;
+  object-fit: cover;
+}
+
+.dsb-ufile-pill {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.22);
+  font-size: 12px;
+}
+
+/* DS Bot Assistant Stack */
+.bt-astack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.bt-claim {
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--bt-ink-3);
+}
+
+.bt-msg {
+  width: 100%;
+}
+
+.bt-msg-line {
+  display: flex;
+  align-items: flex-start;
+}
+
+.bt-bubble {
+  max-width: min(82%, calc(100% - 48px));
+  background: var(--bt-bubble);
+  color: var(--bt-ink);
+  border-radius: 12px;
+  padding: 8px 13px;
+  font-size: 14px;
+  line-height: 22px;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+
+.bt-bubble .bt-md :deep(p) {
+  margin: 0;
+}
+
+.bt-bubble .bt-md :deep(p + p) {
+  margin-top: 8px;
+}
+
+.bt-bubble .bt-md :deep(ul),
+.bt-bubble .bt-md :deep(ol) {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+
+.bt-bubble .bt-md :deep(li + li) {
+  margin-top: 4px;
+}
+
+.bt-bubble .bt-md :deep(pre) {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(128, 128, 128, 0.12);
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.bt-bubble .bt-md :deep(a) {
+  color: var(--bt-accent);
+  text-decoration: none;
+}
+
+/* Quiet DS-Bot Thought & Tools Fold */
+.dsb-thought-block {
+  max-width: min(82%, calc(100% - 48px));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dsb-thought-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--bt-ink-3);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 18px;
+  cursor: pointer;
+  align-self: flex-start;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.dsb-thought-toggle:hover {
+  color: var(--bt-ink-2);
+  background: var(--bt-hover);
+}
+
+.dsb-thought-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dsb-thought-label.is-shimmer {
+  color: transparent;
+  background: linear-gradient(
+    100deg,
+    var(--bt-ink-3) 0%,
+    var(--bt-ink-3) 34%,
+    var(--bt-ink) 50%,
+    var(--bt-ink-3) 66%,
+    var(--bt-ink-3) 100%
+  );
+  background-size: 240% 100%;
+  background-position: 100% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: dsb-text-shimmer 1.8s linear infinite;
+}
+
+@keyframes dsb-text-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dsb-thought-label.is-shimmer {
+    animation: none;
+    background: none;
+    color: inherit;
+    -webkit-text-fill-color: currentColor;
+  }
+}
+
+.dsb-thought-meta {
+  font-size: 11.5px;
+}
+
+.dsb-thought-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 10px;
+  border-left: 1.5px solid var(--bt-line-2);
+}
+
+.dsb-thought-text {
+  font-size: 12.5px;
+  line-height: 19px;
+  color: var(--bt-ink-2);
+  white-space: pre-wrap;
+}
+
+.dsb-tool-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dsb-tool {
+  border-radius: 10px;
+  background: var(--bt-card);
+  box-shadow: inset 0 0 0 1px var(--bt-line);
+  overflow: hidden;
+}
+
+.dsb-tool-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 0;
+  background: none;
+  color: var(--bt-ink);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.dsb-tool-head:hover {
+  background: var(--bt-hover);
+}
+
+.dsb-tool-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--bt-green);
+  flex: none;
+}
+
+.dsb-tool[data-phase="start"] .dsb-tool-dot {
+  background: var(--bt-accent);
+  animation: dsb-pulse 1.3s ease-in-out infinite;
+}
+
+.dsb-tool[data-error] .dsb-tool-dot {
+  background: var(--bt-danger);
+}
+
+@keyframes dsb-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.dsb-tool-name {
+  font-weight: 500;
+}
+
+.dsb-tool-state {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--bt-ink-3);
+}
+
+.dsb-tool-chev {
+  color: var(--bt-ink-3);
+  transition: transform 0.14s ease;
+}
+
+.dsb-tool[data-open] .dsb-tool-chev {
+  transform: rotate(90deg);
+}
+
+.dsb-tool-body {
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--bt-line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dsb-tool-pre {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: rgba(128, 128, 128, 0.09);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 17px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.dsb-compaction {
+  margin: 6px 0;
+}
+
+.dsb-compaction-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dsb-compaction-bar::before,
+.dsb-compaction-bar::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--bt-line);
+}
+
+.dsb-compaction-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--bt-hover);
+  color: var(--bt-ink-2);
+  font-size: 12px;
+}
+
+.dsb-status-center {
+  display: flex;
+  justify-content: center;
+  padding: 40px 0;
+}
+
+.dsb-slot-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--bt-card);
+  box-shadow: inset 0 0 0 1px var(--bt-line);
+  font-size: 13px;
+}
+
+.dsb-card-error-text {
+  color: var(--bt-ink-2);
+}
+
+/* Question & Approval Cards (.bt-q) */
+.bt-q {
+  margin: 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--bt-card);
+  box-shadow: inset 0 0 0 1px var(--bt-line-2);
+  border-radius: 16px;
+  padding: 14px 16px;
+}
+
+.bt-q-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.bt-q-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.bt-q-detail {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--bt-ink-2);
+}
+
+.dsb-q-prompt {
+  font-size: 13px;
+  font-weight: 500;
+  padding: 4px 4px 2px;
+}
+
+.bt-q-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bt-q-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--bt-ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.bt-q-opt:hover,
+.bt-q-opt[aria-pressed="true"] {
+  background: var(--bt-hover);
+}
+
+.bt-q-opt[aria-pressed="true"] .bt-key {
+  background: var(--bt-accent);
+  color: var(--bt-accent-ink);
+}
+
+.bt-key {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--bt-hover);
+  color: var(--bt-ink-2);
+  font-size: 12px;
+  line-height: 24px;
+  text-align: center;
+}
+
+.bt-q-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bt-q-label {
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.bt-q-desc {
+  font-size: 12px;
+  color: var(--bt-ink-2);
+}
+
+.bt-q-field {
+  display: flex;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 0.5px solid var(--bt-line-2);
+}
+
+.bt-q-input {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--bt-ink);
+  font: inherit;
+  font-size: 13.5px;
+}
+
+.bt-q-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.bt-q-submit,
+.bt-q-btn {
+  height: 34px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.bt-q-submit {
+  background: var(--bt-accent);
+  color: var(--bt-accent-ink);
+}
+
+.bt-q-btn {
+  background: var(--bt-hover);
+  color: var(--bt-ink);
+}
+
+/* Composer Capsule */
+.dsb-composer-root {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0 16px 14px;
+}
+
+.dsb-composer-wrap {
+  width: 100%;
+  max-width: min(860px, 100%);
+}
+
+.dsb-composer-error {
+  margin: 0 0 6px 6px;
+  font-size: 12px;
+  color: var(--bt-danger);
+}
+
+.dsb-composer-shell {
+  position: relative;
+  border-radius: 24px;
+  background: var(--bt-card);
+  border: 1px solid var(--bt-line-2);
+  box-shadow: 0 2px 10px -2px rgba(0, 0, 0, 0.08);
+  padding: 7px 8px 7px 10px;
+  transition: border-color 0.14s ease, border-radius 0.12s ease;
+}
+
+.dsb-composer-shell:focus-within {
+  border-color: var(--bt-accent);
+}
+
+.dsb-composer-shell[data-multiline="true"] {
+  border-radius: 18px;
+}
+
+.dsb-attach-rail {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 4px 8px;
+}
+
+.dsb-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--bt-line);
+  background: var(--bt-hover);
+}
+
+.dsb-attach-icon {
+  display: inline-flex;
+  color: var(--bt-ink-2);
+}
+
+.dsb-attach-name {
+  font-size: 12px;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsb-attach-x {
+  border: 0;
+  background: none;
+  color: var(--bt-ink-2);
+  cursor: pointer;
+  padding: 2px;
+  display: inline-flex;
+}
+
+.dsb-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.dsb-composer-tools {
+  display: flex;
+  flex: none;
+  align-self: flex-end;
+}
+
+.dsb-plus-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--bt-hover);
+  color: var(--bt-ink-2);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.dsb-plus-btn:hover:not(:disabled) {
+  background: var(--bt-active);
+  color: var(--bt-ink);
+}
+
+.dsb-plus-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.dsb-cmenu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 30;
+  min-width: 150px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--bt-card);
+  box-shadow: inset 0 0 0 1px var(--bt-line-2), 0 12px 30px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dsb-cmenu-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--bt-ink);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.dsb-cmenu-row:hover {
+  background: var(--bt-hover);
+}
+
+.dsb-cmenu-lead {
+  color: var(--bt-ink-2);
+}
+
+.dsb-composer-input {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0 6px;
+}
+
+.dsb-composer-input textarea {
+  width: 100%;
+  max-height: 168px;
+  margin: 0;
+  padding: 3px 0;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: none;
+  color: var(--bt-ink);
+  font: inherit;
+  font-size: 14px;
+  line-height: 24px;
+  box-sizing: border-box;
+}
+
+.dsb-composer-input textarea::placeholder {
+  color: var(--bt-ink-3);
+}
+
+.dsb-composer-trailing {
+  display: flex;
+  flex: none;
+  align-items: center;
+  align-self: flex-end;
+  gap: 6px;
+}
+
+:deep(.dsb-model-btn) {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--bt-hover);
+  color: var(--bt-ink-2);
+  cursor: pointer;
+}
+
+:deep(.dsb-model-btn:hover:not(:disabled)) {
+  background: var(--bt-active);
+  color: var(--bt-ink);
+}
+
+:deep(.dsb-model-btn[aria-expanded="true"]) {
+  background: var(--bt-active);
+  color: var(--bt-accent);
+}
+
+.dsb-send,
+.dsb-stop {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: opacity 0.14s ease, background-color 0.14s ease;
+}
+
+.dsb-send {
+  background: var(--bt-accent);
+  color: var(--bt-accent-ink);
+}
+
+.dsb-send:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.dsb-stop {
+  background: var(--bt-ink);
+  color: var(--bt-main);
+}
+
+/* Right Details Drawer (details.zh.png) */
+.bt-panel {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 26;
+  width: 300px;
+  background: var(--bt-sidebar);
+  border-left: 1px solid var(--bt-line);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  box-sizing: border-box;
+}
+
+@media (min-width: 768px) {
+  .bt-panel {
+    position: static;
+    flex: none;
+  }
+}
+
+.bt-panel-top {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  height: 48px;
+  padding: 0 12px;
+  flex: none;
+}
+
+.bt-panel-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 16px 14px;
+  border-bottom: 1px solid var(--bt-line);
+  text-align: center;
+}
+
+.bt-panel-name {
+  font-size: 16px;
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+.bt-panel-sub {
+  font-size: 12px;
+  color: var(--bt-ink-3);
+}
+
+.bt-ptabs {
+  display: inline-flex;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.bt-ptab {
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--bt-ink-2);
+}
+
+.bt-ptab.is-active {
+  background: var(--bt-active);
+  color: var(--bt-ink);
+}
+
+.bt-panel-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 14px 14px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.bt-panel-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bt-panel-label {
+  font-size: 12px;
+  color: var(--bt-ink-3);
+  padding: 0 4px;
+}
+
+.bt-panel-card {
+  border-radius: 12px;
+  background: var(--bt-card);
+  border: 0.5px solid var(--bt-line);
+  padding: 10px 12px;
+}
+
+.bt-panel-card-sub {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--bt-ink-3);
+}
+
+.bt-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bt-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+}
+
+.bt-kv-k {
+  color: var(--bt-ink-2);
+}
+
+.bt-kv-v {
+  font-weight: 500;
+  color: var(--bt-ink);
+}
+
+.bt-panel-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bt-soft {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0.5px solid var(--bt-line-2);
+  border-radius: 999px;
+  background: var(--bt-card);
+  color: var(--bt-ink);
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.bt-soft:hover:not(:disabled) {
+  background: var(--bt-hover);
+}
+
+.bt-soft:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.bt-soft-sm {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.bt-soft-full {
+  width: 100%;
+  height: 34px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.bt-soft-danger {
+  color: var(--bt-danger);
+  border-color: color-mix(in srgb, var(--bt-danger) 32%, transparent);
+}
+</style>

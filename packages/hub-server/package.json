@@ -6,7 +6,8 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "dsh-hub": "./dist/cli.js"
+    "dsh-hub": "./dist/cli.js",
+    "dsh-acp-stdio-bridge": "./dist/acp-stdio-bridge-cli.js"
   },
   "exports": {
     ".": {

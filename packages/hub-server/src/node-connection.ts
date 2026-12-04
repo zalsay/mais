@@ -56,6 +56,7 @@ export interface NodeConnectionEvents {
 interface PendingPermission {
   readonly sessionId: string
   readonly approvalId: string
+  readonly options: RequestPermissionRequest['options']
   readonly resolve: (res: RequestPermissionResponse) => void
 }
 
@@ -63,6 +64,10 @@ interface PendingPermission {
  * Wraps one active ACP WebSocket transport (forward-dialed or reverse-accepted)
  * with a typed ClientSideConnection and DSH extension helpers.
  */
+export class AcpPromptStoppedError extends Error {
+  constructor(readonly reason: PromptResponse['stopReason']) { super(`Execution stopped: ${reason}`) }
+}
+
 export class AcpNodeConnection {
   readonly serverId: string
   readonly generation: number
@@ -148,6 +153,7 @@ export class AcpNodeConnection {
           this.pendingPermissions.set(rpcId, {
             sessionId: params.sessionId,
             approvalId,
+            options: Array.isArray(params.options) ? params.options : [],
             resolve,
           })
           this.events.onDownlink({
@@ -309,6 +315,21 @@ export class AcpNodeConnection {
           })
           return { ok: true, value: { sessionId: res.sessionId } }
         }
+        case 'session.rename': {
+          const sessionId = typeof p['sessionId'] === 'string' ? p['sessionId'] : ''
+          const title = typeof p['title'] === 'string' ? p['title'].trim() : ''
+          if (!sessionId || !title) {
+            return { ok: false, error: { code: 'bad-request', message: 'sessionId and title are required' } }
+          }
+          this.pureAcp.setTitle(sessionId, title)
+          this.events.onDownlink({
+            serverId: this.serverId,
+            channel: 'mux',
+            rpcId,
+            frame: { type: 'session/projection', sessionId, key: 'title', value: title },
+          })
+          return { ok: true, value: { title } }
+        }
         case 'session.history': {
           const sessionId = typeof p['sessionId'] === 'string' ? p['sessionId'] : ''
           if (!sessionId) {
@@ -465,11 +486,15 @@ export class AcpNodeConnection {
     if (pending && params.kind === 'approval') {
       this.pendingPermissions.delete(params.rpcId)
       const outcome = (params.payload as { outcome?: string })?.outcome
+      const kind = outcome === 'allowed-once' ? 'allow_once' : outcome === 'rejected' ? 'reject_once' : undefined
+      const choices = pending.options.filter(option => kind !== undefined && option?.kind === kind)
+      const optionId = choices.length === 1 ? choices[0]?.optionId : undefined
+      const unique = typeof optionId === 'string' && optionId !== ''
+        && pending.options.filter(option => option?.optionId === optionId).length === 1
+      // The UI only expresses a binary, one-time decision. It cannot select among
+      // named choices or grant persistent approval, so cancel if it cannot be mapped.
       pending.resolve({
-        outcome: {
-          outcome: 'selected',
-          optionId: outcome === 'allowed-once' ? 'allow-once' : 'reject-once',
-        },
+        outcome: unique ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
       })
       return { accepted: true }
     }
@@ -531,7 +556,7 @@ export class AcpNodeConnection {
     })
     try {
       const { stopReason } = await this.prompt({ sessionId, prompt: [{ type: 'text', text }] })
-      if (stopReason !== 'end_turn') throw new Error(`Execution stopped: ${stopReason}`)
+      if (stopReason !== 'end_turn') throw new AcpPromptStoppedError(stopReason)
       return output
     } finally {
       cleanup()

@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
-import type { HubSessionView, SessionStatusCategory } from '../types.js'
+import type { HubSessionView, SessionStatusCategory, ToolCallEntry } from '../types.js'
 import { renderSafeMarkdown } from '../utils/markdown.js'
+import { nodeAvatarBoxStyle } from '../utils/botCatalog.js'
+import BotIcon from './BotIcon.vue'
+import DshComposer, { type ComposerMenuItem, type PendingAttachmentPayload } from './DshComposer.vue'
 import StatusDot from './StatusDot.vue'
 
 const store = useHubStore()
 const session = computed<HubSessionView>(() => store.activeSession!)
 
 const scrollContainerEl = ref<HTMLElement | null>(null)
-const inputEl = ref<HTMLInputElement | null>(null)
 const switcherButton = ref<HTMLButtonElement | null>(null)
 const closeSwitcherButton = ref<HTMLButtonElement | null>(null)
 const promptText = ref('')
@@ -80,6 +82,14 @@ function statusText(status: SessionStatusCategory): string {
   }
 }
 
+const toolStatusLabels: Record<ToolCallEntry['status'], string> = {
+  running: '执行中', completed: '已完成', failed: '失败', unconfirmed: '结果未确认',
+}
+
+function toolStatus(call: ToolCallEntry): ToolCallEntry['status'] {
+  return call.status === 'running' && !session.value.running ? 'unconfirmed' : call.status
+}
+
 const quickPrompts = computed(() => {
   if (session.value.statusCategory === 'running') {
     return ['查看当前变更详情', '输出阶段性总结', '/compact']
@@ -90,17 +100,38 @@ const quickPrompts = computed(() => {
   return ['展开执行细节', '运行项目测试', '总结本次变更']
 })
 
+const composerMenuItems = computed<ComposerMenuItem[]>(() => {
+  const promptItems: ComposerMenuItem[] = quickPrompts.value.map((p, idx) => ({
+    id: `prompt-${idx}`,
+    title: p,
+    insertText: p,
+    kind: p.startsWith('/') ? 'command' : 'prompt',
+  }))
+  const commands: ComposerMenuItem[] = [
+    { id: 'cmd-compact', title: '/compact', description: '压缩会话上下文以释放空间', insertText: '/compact ', kind: 'command' },
+    { id: 'cmd-plan', title: '/plan', description: '进入规划模式并生成执行计划', insertText: '/plan ', kind: 'command' },
+    { id: 'cmd-goal', title: '/goal', description: '设定持续执行的目标任务', insertText: '/goal ', kind: 'command' },
+    { id: 'cmd-status', title: '/status', description: '查看当前会话与服务状态', insertText: '/status', kind: 'command' },
+    { id: 'cmd-clear', title: '/clear', description: '开启新一轮清空上下文', insertText: '/clear', kind: 'command' },
+  ]
+  const seen = new Set(commands.map(c => c.title))
+  return [...commands, ...promptItems.filter(p => !seen.has(p.title))]
+})
+
 function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
 }
 
-async function handleSubmitPrompt(): Promise<void> {
+async function handleSubmitPrompt(
+  overrideMode?: 'queue' | 'steer',
+  attachments: PendingAttachmentPayload[] = [],
+): Promise<void> {
   const val = promptText.value.trim()
-  if (!val) return
-  const mode = session.value.running ? sendMode.value : 'queue'
+  if (!val && attachments.length === 0) return
+  const mode = session.value.running ? (overrideMode ?? sendMode.value) : 'queue'
   promptText.value = ''
   try {
-    await store.sendPrompt(val, mode)
+    await store.sendPrompt(val, mode, attachments)
   } catch {
     // Error notice is appended to the session timeline by store.sendPrompt
   }
@@ -118,16 +149,12 @@ async function commitRename(): Promise<void> {
   }
 }
 
-function onModelSelectChange(event: Event): void {
-  const value = (event.target as HTMLSelectElement).value
-  const sep = value.indexOf('::')
-  if (sep <= 0) return
-  void store.selectModel(value.slice(0, sep), value.slice(sep + 2))
+function selectModelFromComposer(provider: string, model: string): void {
+  void store.selectModel(provider, model)
 }
 
-function onPresetSelectChange(event: Event): void {
-  const value = (event.target as HTMLSelectElement).value
-  if (value) void store.selectPreset(value)
+function selectPresetFromComposer(presetId: string): void {
+  void store.selectPreset(presetId)
 }
 
 function toggleQuestionOption(questionId: string, label: string, multiSelect?: boolean): void {
@@ -173,18 +200,26 @@ async function saveEditQueue(id: string): Promise<void> {
         <button
           type="button"
           aria-label="返回卡片"
-          class="studio-header-btn mobile-tap bg-studio-panel border border-studio-border font-medium text-studio-ink hover:border-studio-accent/60 transition-colors shrink-0"
+          title="返回卡片 (Esc)"
+          class="studio-header-btn mobile-tap w-[2.125rem] px-0 bg-studio-panel border border-studio-border font-medium text-studio-ink hover:border-studio-accent/60 transition-colors shrink-0"
           @click="store.closeActiveSession()"
         >
-          <svg aria-hidden="true" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 5-7 7 7 7M5 12h14" /></svg>
-          <span class="hidden md:inline">返回卡片</span>
-          <span class="hidden md:inline font-mono text-[10px] leading-none text-studio-muted px-1 py-px rounded bg-studio-bg border border-studio-border">Esc</span>
+          <span aria-hidden="true" class="material-symbols-outlined">arrow_back</span>
         </button>
 
         <div class="hidden w-px h-5 bg-studio-border shrink-0 md:block" />
 
-        <div class="w-8 h-8 rounded-xl bg-studio-accent-soft border border-studio-accent/25 text-studio-accent flex items-center justify-center shrink-0">
-          <span class="material-symbols-outlined text-[18px]">{{ session.icon }}</span>
+        <div
+          class="w-8 h-8 rounded-xl border flex items-center justify-center shrink-0"
+          :class="!store.nodeAppearance(session.serverId).botColor ? 'bg-studio-accent-soft border-studio-accent/25 text-studio-accent' : undefined"
+          :style="nodeAvatarBoxStyle(store.nodeAppearance(session.serverId).botColor)"
+        >
+          <BotIcon
+            :size="20"
+            :status="session.statusCategory"
+            :shape="store.nodeAppearance(session.serverId).botShape"
+            :color="store.nodeAppearance(session.serverId).botColor"
+          />
         </div>
 
         <div class="min-w-0">
@@ -220,34 +255,8 @@ async function saveEditQueue(id: string): Promise<void> {
         </div>
       </div>
 
-      <!-- Right Action Controls: Model, Preset, Fork, Export, Switcher -->
+      <!-- Right Action Controls: Fork, Export, Switcher -->
       <div class="flex min-w-0 items-center gap-2 overflow-x-auto overscroll-x-contain rounded-sm xl:shrink-0" role="group" aria-label="会话操作">
-        <select
-          v-if="session.models"
-          :value="`${session.models.current.provider}::${session.models.current.model}`"
-          class="mobile-tap max-w-40 shrink-0 rounded-lg border border-studio-border aurora-surface px-2.5 md:h-[2.125rem] md:py-0 text-base md:hidden md:text-xs xl:block text-studio-ink focus:border-studio-accent focus:outline-none"
-          title="切换模型"
-          @change="onModelSelectChange"
-        >
-          <optgroup v-for="group in session.models.groups" :key="group.id" :label="group.name">
-            <option v-for="m in group.models" :key="m.id" :value="`${group.id}::${m.id}`">
-              {{ m.name }}
-            </option>
-          </optgroup>
-        </select>
-
-        <select
-          v-if="session.presets && session.presets.length > 0"
-          :value="session.agentPreset || 'standard'"
-          class="mobile-tap max-w-36 shrink-0 rounded-lg border border-studio-border aurora-surface px-2.5 md:h-[2.125rem] md:py-0 text-base md:hidden md:text-xs lg:block text-studio-ink focus:border-studio-accent focus:outline-none"
-          title="切换预设角色"
-          @change="onPresetSelectChange"
-        >
-          <option v-for="p in session.presets" :key="p.id" :value="p.id">
-            {{ p.name || p.id }}
-          </option>
-        </select>
-
         <button
           type="button"
           class="studio-header-btn mobile-tap shrink-0 border border-studio-border bg-studio-panel font-medium text-studio-ink hover:border-studio-accent/60"
@@ -255,7 +264,7 @@ async function saveEditQueue(id: string): Promise<void> {
           aria-label="创建分支会话"
           @click="store.forkActiveSession()"
         >
-          <span class="material-symbols-outlined text-base">call_split</span>
+          <span class="material-symbols-outlined">call_split</span>
           <span>分支</span>
         </button>
 
@@ -266,7 +275,7 @@ async function saveEditQueue(id: string): Promise<void> {
           aria-label="导出会话日志"
           @click="store.exportActiveSession()"
         >
-          <span class="material-symbols-outlined text-base">download</span>
+          <span class="material-symbols-outlined">download</span>
           <span>导出</span>
         </button>
 
@@ -278,7 +287,7 @@ async function saveEditQueue(id: string): Promise<void> {
           :aria-expanded="store.isDrawerOpen"
           @click="store.isDrawerOpen = true"
         >
-          <span class="material-symbols-outlined text-base text-studio-accent">dock_to_right</span>
+          <span class="material-symbols-outlined text-studio-accent">dock_to_right</span>
           <span>切换会话</span>
         </button>
       </div>
@@ -293,7 +302,7 @@ async function saveEditQueue(id: string): Promise<void> {
           <div v-if="session.statusCategory === 'running'" class="thinking-glass rounded-2xl p-4 flex flex-col gap-3">
             <div class="relative z-10 flex items-center justify-between gap-2">
               <div class="flex items-center gap-2">
-                <span class="material-symbols-outlined text-[16px] text-studio-accent animate-spin">progress_activity</span>
+                <span class="material-symbols-outlined text-studio-accent animate-spin">progress_activity</span>
                 <span class="text-xs font-semibold text-studio-ink">实时执行状态</span>
               </div>
               <div class="flex items-center gap-2">
@@ -327,7 +336,7 @@ async function saveEditQueue(id: string): Promise<void> {
           >
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-2 text-amber-300">
-                <span class="material-symbols-outlined text-[16px]">pending_actions</span>
+                <span class="material-symbols-outlined">pending_actions</span>
                 <span class="text-xs font-semibold">需要权限确认 · {{ session.pendingApproval.toolName }}</span>
               </div>
               <span class="font-mono text-[11px] text-studio-muted">{{ session.stepLabel }}</span>
@@ -341,7 +350,7 @@ async function saveEditQueue(id: string): Promise<void> {
                 class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-studio-accent text-studio-on-accent text-xs font-semibold hover:opacity-90"
                 @click="store.respondApproval('allowed-once')"
               >
-                <span class="material-symbols-outlined text-[15px]">check</span>
+                <span class="material-symbols-outlined">check</span>
                 <span>允许一次</span>
               </button>
               <button
@@ -360,7 +369,7 @@ async function saveEditQueue(id: string): Promise<void> {
             class="agent-liquid-glass-static rounded-2xl p-4 border-amber-500/40 flex flex-col gap-3"
           >
             <div class="flex items-center gap-2 text-amber-300">
-              <span class="material-symbols-outlined text-[16px]">quiz</span>
+              <span class="material-symbols-outlined">quiz</span>
               <span class="text-xs font-semibold">Agent 需要你回答以下问题</span>
             </div>
 
@@ -411,7 +420,7 @@ async function saveEditQueue(id: string): Promise<void> {
           >
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-2 text-rose-300">
-                <span class="material-symbols-outlined text-[16px]">warning</span>
+                <span class="material-symbols-outlined">warning</span>
                 <span class="text-xs font-semibold">任务异常中断</span>
               </div>
               <span class="font-mono text-[11px] text-studio-muted">{{ session.stepLabel }}</span>
@@ -423,7 +432,7 @@ async function saveEditQueue(id: string): Promise<void> {
                 class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-400 text-slate-950 text-xs font-semibold hover:opacity-90"
                 @click="store.retryErroredSession()"
               >
-                <span class="material-symbols-outlined text-[15px]">refresh</span>
+                <span class="material-symbols-outlined">refresh</span>
                 <span>重试执行</span>
               </button>
             </div>
@@ -432,7 +441,7 @@ async function saveEditQueue(id: string): Promise<void> {
           <!-- Idle Summary -->
           <div v-else class="agent-liquid-glass-static rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
             <div class="flex items-center gap-2 min-w-0">
-              <span class="material-symbols-outlined text-[16px] text-studio-accent">task_alt</span>
+              <span class="material-symbols-outlined text-studio-accent">task_alt</span>
               <span class="text-xs text-studio-muted truncate">{{ session.summaryText }}</span>
             </div>
             <span class="font-mono text-[11px] text-studio-muted shrink-0">{{ formatTime(session.updatedAt) }}</span>
@@ -442,7 +451,7 @@ async function saveEditQueue(id: string): Promise<void> {
         <!-- Todo / Plan Progress Strip -->
         <div v-if="session.todos.length > 0" class="rounded-xl border border-studio-border bg-studio-panel/65 px-4 py-2.5 flex flex-col gap-1.5">
           <div class="text-[11px] font-semibold text-studio-muted flex items-center gap-1.5">
-            <span class="material-symbols-outlined text-[14px] text-studio-accent">checklist</span>
+            <span class="material-symbols-outlined text-studio-accent">checklist</span>
             <span>执行计划 ({{ session.todos.filter(t => t.status === 'completed').length }}/{{ session.todos.length }})</span>
           </div>
           <div class="flex flex-wrap gap-2">
@@ -456,7 +465,7 @@ async function saveEditQueue(id: string): Promise<void> {
                   ? 'border-studio-accent/50 bg-studio-accent-soft text-studio-ink'
                   : 'border-studio-border bg-studio-bg/60 text-studio-muted'"
             >
-              <span class="material-symbols-outlined text-[13px]">
+              <span class="material-symbols-outlined ui-icon-sm">
                 {{ todo.status === 'completed' ? 'check_circle' : todo.status === 'in_progress' ? 'pending' : 'radio_button_unchecked' }}
               </span>
               <span>{{ todo.content }}</span>
@@ -470,7 +479,7 @@ async function saveEditQueue(id: string): Promise<void> {
           class="py-16 flex flex-col items-center justify-center gap-3 text-studio-muted"
         >
           <div class="agent-liquid-glass-static rounded-2xl px-6 py-4 flex items-center gap-3">
-            <span class="material-symbols-outlined text-[20px] text-studio-accent animate-spin">progress_activity</span>
+            <span class="material-symbols-outlined text-studio-accent animate-spin">progress_activity</span>
             <span class="text-sm text-studio-ink">正在读取历史会话…</span>
           </div>
         </div>
@@ -502,7 +511,7 @@ async function saveEditQueue(id: string): Promise<void> {
           >
             <span
               v-if="session.historyLoading"
-              class="material-symbols-outlined text-[14px] text-studio-accent animate-spin"
+              class="material-symbols-outlined ui-icon-sm text-studio-accent animate-spin"
             >
               progress_activity
             </span>
@@ -515,9 +524,30 @@ async function saveEditQueue(id: string): Promise<void> {
           <template v-for="m in session.messages" :key="m.id">
             <!-- User Bubble -->
             <div v-if="m.role === 'user'" class="self-end max-w-[80%] flex flex-col items-end gap-1">
-              <div class="bg-studio-accent text-studio-on-accent font-medium rounded-2xl rounded-tr-sm px-4 py-2.5 text-sm leading-relaxed">
-                <span v-if="m.isSteer" class="inline-block mr-1.5 px-1.5 py-0.5 rounded bg-slate-950/20 text-[10px] font-mono">STEER</span>
-                {{ m.text }}
+              <div class="bg-studio-accent text-studio-on-accent font-medium rounded-2xl rounded-tr-sm px-4 py-2.5 text-sm leading-relaxed flex flex-col gap-2">
+                <div v-if="m.attachments && m.attachments.length > 0" class="flex flex-wrap gap-1.5">
+                  <template v-for="(att, idx) in m.attachments" :key="`${m.id}-att-${idx}`">
+                    <img
+                      v-if="att.kind === 'image' && att.previewUrl"
+                      :src="att.previewUrl"
+                      :alt="att.name"
+                      class="w-20 h-20 rounded-lg object-cover border border-white/20"
+                    />
+                    <span
+                      v-else
+                      class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black/15 text-[11px] font-mono"
+                    >
+                      <span class="material-symbols-outlined ui-icon-sm">
+                        {{ att.kind === 'image' ? 'image' : 'description' }}
+                      </span>
+                      <span class="truncate max-w-44">{{ att.name }}</span>
+                    </span>
+                  </template>
+                </div>
+                <div v-if="m.text" class="whitespace-pre-wrap">
+                  <span v-if="m.isSteer" class="inline-block mr-1.5 px-1.5 py-0.5 rounded bg-slate-950/20 text-[10px] font-mono">STEER</span>
+                  {{ m.text }}
+                </div>
               </div>
               <span class="font-mono text-[10px] text-studio-muted px-1">你 · {{ formatTime(m.time) }}</span>
             </div>
@@ -536,54 +566,72 @@ async function saveEditQueue(id: string): Promise<void> {
             <!-- Assistant Bubble -->
             <div v-else class="self-start max-w-[88%] flex flex-col items-start gap-1.5">
               <div class="agent-liquid-glass-static rounded-2xl rounded-tl-sm px-4 py-3 text-sm text-studio-ink leading-relaxed flex flex-col gap-2.5 w-full">
-                <!-- Collapsible Reasoning -->
-                <div v-if="m.reasoning" class="rounded-xl border border-studio-border/80 bg-studio-bg/55 overflow-hidden">
+                <!-- Collapsible Reasoning & Tool Calls -->
+                <div
+                  v-if="m.reasoning || (m.toolCalls && m.toolCalls.length > 0)"
+                  class="rounded-xl border border-studio-border/80 bg-studio-bg/55 overflow-hidden"
+                >
                   <button
                     type="button"
-                    class="w-full px-3 py-1.5 flex items-center justify-between text-[11px] text-studio-muted hover:text-studio-ink"
+                    class="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-studio-muted hover:text-studio-ink"
+                    :aria-expanded="Boolean(expandedReasoning[m.id])"
                     @click="expandedReasoning[m.id] = !expandedReasoning[m.id]"
                   >
-                    <span class="inline-flex items-center gap-1.5">
-                      <span class="material-symbols-outlined text-[14px] text-studio-accent">psychology</span>
-                      <span>思考过程 (Reasoning)</span>
+                    <span class="inline-flex items-center gap-1.5 min-w-0">
+                      <span class="material-symbols-outlined ui-icon-sm text-studio-accent shrink-0">psychology</span>
+                      <span class="truncate">思考过程 (Reasoning)</span>
+                      <span
+                        v-if="m.toolCalls && m.toolCalls.length > 0"
+                        class="inline-flex items-center gap-1 font-mono text-[10px] text-studio-muted/90 shrink-0"
+                      >
+                        <span
+                          v-if="m.toolCalls.some(tc => toolStatus(tc) === 'running')"
+                          class="w-1.5 h-1.5 rounded-full bg-studio-accent animate-ping"
+                        />
+                        <span>· {{ m.toolCalls.length }} 个工具调用</span>
+                      </span>
                     </span>
-                    <span class="material-symbols-outlined text-[15px]">
+                    <span class="material-symbols-outlined ui-icon-sm shrink-0">
                       {{ expandedReasoning[m.id] ? 'expand_less' : 'expand_more' }}
                     </span>
                   </button>
-                  <div v-if="expandedReasoning[m.id]" class="px-3 pb-2.5 text-xs text-studio-muted whitespace-pre-wrap border-t border-studio-border/50 pt-2">
-                    {{ m.reasoning }}
-                  </div>
-                </div>
-
-                <!-- Tool Calls -->
-                <div v-if="m.toolCalls && m.toolCalls.length > 0" class="flex flex-col gap-1.5">
                   <div
-                    v-for="tc in m.toolCalls"
-                    :key="tc.callId"
-                    class="rounded-xl border border-studio-border/80 bg-studio-bg/65 overflow-hidden"
+                    v-if="expandedReasoning[m.id]"
+                    class="px-3 pb-2.5 border-t border-studio-border/50 pt-2 flex flex-col gap-2"
                   >
-                    <button
-                      type="button"
-                      class="w-full px-3 py-1.5 flex items-center justify-between text-xs"
-                      @click="expandedTools[tc.callId] = !expandedTools[tc.callId]"
-                    >
-                      <span class="inline-flex items-center gap-2 font-mono text-[11px]">
-                        <span
-                          class="w-1.5 h-1.5 rounded-full"
-                          :class="tc.status === 'running' ? 'bg-studio-accent animate-ping' : tc.status === 'failed' ? 'bg-rose-400' : 'bg-studio-accent'"
-                        />
-                        <span class="text-studio-ink">{{ tc.name }}</span>
-                        <span class="text-studio-muted">{{ tc.status }}</span>
-                      </span>
-                      <span class="material-symbols-outlined text-[15px] text-studio-muted">
-                        {{ expandedTools[tc.callId] ? 'expand_less' : 'expand_more' }}
-                      </span>
-                    </button>
-                    <div v-if="expandedTools[tc.callId]" class="px-3 pb-2.5 pt-2 border-t border-studio-border/50 flex flex-col gap-1.5 font-mono text-[11px]">
-                      <div class="text-studio-muted">Args: {{ tc.argumentsRaw }}</div>
-                      <div v-if="tc.output" :class="tc.isError ? 'text-rose-300' : 'text-studio-ink'" class="whitespace-pre-wrap break-all">
-                        {{ tc.output }}
+                    <div v-if="m.reasoning" class="text-xs text-studio-muted whitespace-pre-wrap">
+                      {{ m.reasoning }}
+                    </div>
+
+                    <div v-if="m.toolCalls && m.toolCalls.length > 0" class="flex flex-col gap-1.5">
+                      <div
+                        v-for="tc in m.toolCalls"
+                        :key="tc.callId"
+                        class="rounded-lg border border-studio-border/75 bg-studio-panel/60 overflow-hidden"
+                      >
+                        <button
+                          type="button"
+                          class="w-full px-2.5 py-1.5 flex items-center justify-between text-xs hover:bg-studio-bg/40 transition-colors"
+                          @click="expandedTools[tc.callId] = !expandedTools[tc.callId]"
+                        >
+                          <span class="inline-flex items-center gap-2 font-mono text-[11px] min-w-0">
+                            <span
+                              class="w-1.5 h-1.5 rounded-full shrink-0"
+                              :class="toolStatus(tc) === 'running' ? 'bg-studio-accent animate-ping' : toolStatus(tc) === 'failed' ? 'bg-rose-400' : toolStatus(tc) === 'unconfirmed' ? 'bg-studio-muted' : 'bg-studio-accent'"
+                            />
+                            <span class="text-studio-ink truncate">{{ tc.name }}</span>
+                            <span class="text-studio-muted shrink-0">{{ toolStatusLabels[toolStatus(tc)] }}</span>
+                          </span>
+                          <span class="material-symbols-outlined ui-icon-sm text-studio-muted shrink-0">
+                            {{ expandedTools[tc.callId] ? 'expand_less' : 'expand_more' }}
+                          </span>
+                        </button>
+                        <div v-if="expandedTools[tc.callId]" class="px-2.5 pb-2 pt-1.5 border-t border-studio-border/50 flex flex-col gap-1.5 font-mono text-[11px]">
+                          <div class="text-studio-muted break-all">Args: {{ tc.argumentsRaw }}</div>
+                          <div v-if="tc.output" :class="tc.isError ? 'text-rose-300' : 'text-studio-ink'" class="whitespace-pre-wrap break-all">
+                            {{ tc.output }}
+                          </div>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -606,7 +654,7 @@ async function saveEditQueue(id: string): Promise<void> {
     </div>
 
     <!-- Bottom Composer + QueueDock -->
-    <form :inert="store.isDrawerOpen" class="mobile-safe-bottom shrink-0 border-t border-studio-border bg-studio-panel/80 p-3 backdrop-blur-md md:p-4" @submit.prevent="handleSubmitPrompt">
+    <div :inert="store.isDrawerOpen" class="mobile-safe-bottom shrink-0 bg-transparent px-3 pb-3 pt-1.5 md:px-6 md:pb-4">
       <div class="max-w-3xl mx-auto flex flex-col gap-2.5">
         <!-- QueueDock -->
         <div v-if="session.queue.length > 0" class="max-md:max-h-[min(8rem,24dvh)] max-md:overflow-y-auto max-md:overscroll-contain rounded-xl border border-studio-border bg-studio-bg/85 p-2.5 flex flex-col gap-1.5">
@@ -661,54 +709,22 @@ async function saveEditQueue(id: string): Promise<void> {
           </div>
         </div>
 
-        <!-- Quick Prompts -->
-        <div class="flex items-center gap-1.5 overflow-x-auto overscroll-x-contain md:flex-wrap">
-          <button
-            v-for="p in quickPrompts"
-            :key="p"
-            type="button"
-            class="shrink-0 px-2.5 py-1 max-md:min-h-8 rounded-full border border-studio-border bg-studio-panel/70 text-[11px] text-studio-muted hover:text-studio-ink hover:border-studio-accent/50 transition-colors"
-            @click="promptText = p; inputEl?.focus()"
-          >
-            {{ p }}
-          </button>
-        </div>
-
-        <!-- Input Bar -->
-        <div class="rounded-xl border border-studio-border aurora-surface p-2 flex items-center gap-2 focus-within:border-studio-accent transition-colors">
-          <button
-            v-if="session.running"
-            type="button"
-            class="mobile-tap px-2 py-1 rounded-lg border text-[11px] shrink-0 transition-colors"
-            :class="sendMode === 'steer'
-              ? 'border-studio-accent bg-studio-accent-soft text-studio-accent'
-              : 'border-studio-border text-studio-muted hover:text-studio-ink'"
-            title="切换排队发送或中途插话"
-            @click="sendMode = sendMode === 'queue' ? 'steer' : 'queue'"
-          >
-            {{ sendMode === 'steer' ? '中途插话' : '排队发送' }}
-          </button>
-
-          <input
-            ref="inputEl"
-            v-model="promptText"
-            type="text"
-            enterkeyhint="send"
-            aria-label="发送消息"
-            :placeholder="session.running ? '发送排队消息或切换插话…' : '输入消息或 /指令…'"
-            class="min-w-0 flex-1 border-0 bg-transparent text-base md:text-sm text-studio-ink placeholder:text-studio-muted focus:ring-0 focus:outline-none px-1"
-          />
-
-          <button
-            type="submit"
-            class="mobile-tap inline-flex items-center gap-1 px-2.5 py-1.5 md:px-3.5 rounded-lg bg-studio-accent text-studio-on-accent text-xs font-semibold hover:opacity-90 shrink-0"
-          >
-            <span class="material-symbols-outlined text-[15px]">arrow_upward</span>
-            <span>{{ session.running && sendMode === 'steer' ? '插话' : '发送' }}</span>
-          </button>
-        </div>
+        <DshComposer
+          v-model="promptText"
+          v-model:send-mode="sendMode"
+          :running="session.running"
+          :models="session.models"
+          :presets="session.presets"
+          :agent-preset="session.agentPreset"
+          :has-queue="session.queue.length > 0"
+          :menu-items="composerMenuItems"
+          @submit="handleSubmitPrompt"
+          @cancel="store.cancelActiveSession()"
+          @select-model="selectModelFromComposer"
+          @select-preset="selectPresetFromComposer"
+        />
       </div>
-    </form>
+    </div>
 
     <!-- Session switcher: bottom sheet on mobile, right drawer on desktop. -->
     <div
@@ -726,7 +742,7 @@ async function saveEditQueue(id: string): Promise<void> {
       >
         <div class="px-4 py-3.5 border-b border-studio-border flex items-center justify-between gap-2 shrink-0">
           <div class="flex items-center gap-2">
-            <span class="material-symbols-outlined text-[18px] text-studio-accent">hub</span>
+            <span class="material-symbols-outlined text-studio-accent">hub</span>
             <span class="text-xs font-semibold text-studio-ink">跨服务器会话切换</span>
             <span class="font-mono text-[10px] text-studio-muted px-1.5 py-0.5 rounded-full bg-studio-bg border border-studio-border">
               {{ store.sessions.length }}
@@ -739,7 +755,7 @@ async function saveEditQueue(id: string): Promise<void> {
             class="mobile-tap size-7 rounded-lg text-studio-muted hover:text-studio-ink hover:bg-studio-bg flex items-center justify-center transition-colors"
             @click="store.isDrawerOpen = false"
           >
-            <svg aria-hidden="true" class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18" /></svg>
+            <span aria-hidden="true" class="material-symbols-outlined">close</span>
           </button>
         </div>
 
@@ -757,10 +773,18 @@ async function saveEditQueue(id: string): Promise<void> {
             <div class="flex items-start justify-between gap-2">
               <div class="flex items-center gap-2.5 min-w-0">
                 <div
-                  class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
-                  :class="item.key === session.key ? 'bg-studio-accent text-studio-on-accent' : 'bg-studio-accent-soft text-studio-accent'"
+                  class="w-8 h-8 rounded-lg border flex items-center justify-center shrink-0"
+                  :class="store.nodeAppearance(item.serverId).botColor
+                    ? undefined
+                    : (item.key === session.key ? 'bg-studio-accent text-studio-on-accent border-transparent' : 'bg-studio-accent-soft text-studio-accent border-studio-accent/20')"
+                  :style="nodeAvatarBoxStyle(store.nodeAppearance(item.serverId).botColor)"
                 >
-                  <span class="material-symbols-outlined text-[16px]">{{ item.icon }}</span>
+                  <BotIcon
+                    :size="18"
+                    :status="item.statusCategory"
+                    :shape="store.nodeAppearance(item.serverId).botShape"
+                    :color="store.nodeAppearance(item.serverId).botColor"
+                  />
                 </div>
                 <div class="min-w-0">
                   <div class="text-xs font-semibold text-studio-ink truncate">

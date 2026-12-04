@@ -1,0 +1,240 @@
+import { createRequire } from 'node:module'
+import { apply as mountBotTools, inject as botToolsInject } from '../../dsh-plugin-acp/src/bot-tools.js'
+import { AgentSideConnection, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
+import { createWebSocketMessageStream, sha256Hex } from '@dsh-hub/protocol'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it, vi } from 'vitest'
+import { WebSocketServer } from 'ws'
+import { resolveHubConfig, startHubServer } from '../src/index.js'
+import { BotDispatchLedger } from '../src/bot-dispatch-ledger.js'
+
+const writeToken = `mais_share_${'a'.repeat(64)}`
+const readToken = `mais_share_${'b'.repeat(64)}`
+const otherToken = `mais_share_${'c'.repeat(64)}`
+const paths = '/api/bot-sessions'
+const cleanups: Array<() => Promise<unknown>> = []
+afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop() })
+
+async function setup(mode: boolean | 'builtin' = false) {
+  const managed = mode === true
+  const builtin = mode === 'builtin'
+  const ledgerDir = await mkdtemp(join(tmpdir(), 'mais-bot-http-'))
+  cleanups.push(() => rm(ledgerDir, { recursive: true, force: true }))
+  const seen: Array<{ method: string; payload: unknown }> = []
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  cleanups.push(() => new Promise<void>(resolve => { for (const socket of wss.clients) socket.terminate(); wss.close(() => resolve()) }))
+  wss.on('connection', socket => {
+    new AgentSideConnection(() => ({
+      initialize: async () => ({ protocolVersion: PROTOCOL_VERSION, agentCapabilities: { _meta: { dsh: { version: 1 } } } }),
+      authenticate: async () => {},
+      newSession: async () => { throw new Error('unexpected session/new') },
+      cancel: async () => {},
+      prompt: async () => { throw new Error('unexpected standard prompt') },
+      extMethod: async (name, params) => {
+        if (name === '_dsh/events.subscribe') return {}
+        const method = String(params.method)
+        seen.push({ method, payload: params.payload })
+        const ok = (value: unknown) => ({ rpcId: params.rpcId, result: { ok: true, value } })
+        if (method === 'session.list') return ok({ items: [
+          { sessionId: 'existing', running: true, cwd: '/private/path', projections: { values: { title: 'test' } } },
+          { sessionId: 'outside', running: false },
+        ] })
+        if (method === 'session.history') return ok({ events: [
+          { event: { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }, { type: 'image', url: 'hidden-image' }] } } },
+          { event: { seq: 2, type: 'tool/result', data: { secret: 'hidden-tool-result' } } },
+          { event: { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'answer' }, { type: 'reasoning', text: 'hidden-reasoning' }] } } } },
+        ], hasMore: true })
+        if (method === 'session.prompt') {
+          const first = (params.payload as { content?: Array<{ text?: string }> }).content?.[0]?.text
+          return ok({ accepted: first !== 'no acknowledgement' })
+        }
+        throw new Error('unexpected RPC')
+      },
+    }), createWebSocketMessageStream(socket))
+  })
+  await new Promise(resolve => wss.once('listening', resolve))
+  const address = wss.address() as { port: number }
+  const shared = { shareId: 'my-task', serverId: 'node-a', sessionId: 'existing', label: 'Test task' }
+  const config = resolveHubConfig({ host: '127.0.0.1', port: 0,
+    webTokens: [{ id: 'web', token: 'web-only' }],
+    ...(managed || builtin ? { usersFile: join(ledgerDir, 'users.yaml') } : {}),
+    staticNodes: [{ serverId: 'node-a', url: `ws://127.0.0.1:${address.port}`, token: '' }],
+    ...(!builtin ? { botDispatchLedgerFile: join(ledgerDir, 'dispatch.sqlite'), botSessionAccess: [
+      { id: 'writer', sha256: sha256Hex(writeToken), sessions: [{ ...shared, canSend: true }] },
+      { id: 'reader', sha256: sha256Hex(readToken), ...(managed ? { manageFromWeb: true } : {}), sessions: [{ ...shared, shareId: 'read-task' }] },
+      { id: 'other', sha256: sha256Hex(otherToken), sessions: [{ ...shared, shareId: 'expired', expiresAt: '2000-01-01T00:00:00.000Z' }] },
+    ] } : {}),
+  })
+  const legacyGrant = managed ? await (async () => {
+    const ledger = await BotDispatchLedger.open(config.botDispatchLedgerFile!)
+    try { return ledger.saveGrant('reader', { serverId: 'node-a', sessionId: 'outside' }, 'Legacy external share', false) }
+    finally { ledger.close() }
+  })() : undefined
+  let hub = await startHubServer(config)
+  cleanups.push(() => hub.close())
+  await vi.waitFor(() => expect(hub.registry.getConnection('node-a')?.isDshNode).toBe(true))
+  return { seen, url: hub.url, legacyGrant, restart: async () => {
+    await hub.close()
+    hub = await startHubServer(config)
+    await vi.waitFor(() => expect(hub.registry.getConnection('node-a')?.isDshNode).toBe(true))
+  }, request: (path: string, token?: string, body?: unknown) => fetch(`${hub.url}${path}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }) }
+}
+
+it('refuses insecure Hub configuration and credential reuse', async () => {
+  const shared = [{ id: 'reader', sha256: sha256Hex(readToken), sessions: [] }]
+  await expect(startHubServer(resolveHubConfig({ port: 0, botSessionAccess: shared }))).rejects.toThrow(/requires authentication/)
+  await expect(startHubServer(resolveHubConfig({ port: 0, botSessionAccess: shared, webTokens: [{ id: 'web', token: readToken }] }))).rejects.toThrow(/do not reuse/)
+})
+
+it('lists only matching, unexpired shares and rejects web tokens', async () => {
+  const { request, seen } = await setup()
+  expect((await request(paths)).status).toBe(401)
+  expect((await request(paths, 'web-only')).status).toBe(401)
+  expect((await request('/api/nodes', writeToken)).status).toBe(401)
+  expect(await (await request(paths, writeToken)).json()).toEqual({ sessions: [{ shareId: 'my-task', label: 'Test task', online: true, canSend: true }] })
+  expect(await (await request(paths, otherToken)).json()).toEqual({ sessions: [] })
+  expect((await request(`${paths}/my-task`, readToken)).status).toBe(404)
+  expect((await request(`${paths}/expired`, otherToken)).status).toBe(404)
+  expect(seen).toEqual([])
+})
+
+it('returns recent plain-text history and queues only to the bound existing session', async () => {
+  const { seen, request } = await setup()
+  const read = await request(`${paths}/my-task?limit=5`, writeToken)
+  expect(read.status).toBe(200)
+  expect(await read.json()).toMatchObject({ running: true, messages: [{ seq: 1, role: 'user', text: 'hello' }, { seq: 3, role: 'assistant', text: 'answer' }], hasMore: true })
+  expect(seen).toContainEqual({ method: 'session.history', payload: { sessionId: 'existing', maxMessages: 5 } })
+  const sendPath = `${paths}/my-task/messages`
+  expect((await request(`${paths}/read-task/messages`, readToken, { text: 'no' })).status).toBe(403)
+  expect((await request(sendPath, writeToken, { text: '　 /permission bypass' })).status).toBe(400)
+  expect((await request(sendPath, writeToken, { text: 'no', sessionId: 'outside', mode: 'steer' })).status).toBe(400)
+  const res = await request(sendPath, writeToken, { text: ' follow up ' })
+  expect(res.status).toBe(202)
+  expect(await res.json()).toMatchObject({ shareId: 'my-task', accepted: true })
+  expect(seen.filter(call => call.method === 'session.prompt')).toEqual([
+    { method: 'session.prompt', payload: { sessionId: 'existing', mode: 'queue', content: [{ type: 'text', text: 'follow up' }] } },
+  ])
+})
+
+
+it('executes the three tools through the native DSH registry, Hub and ACP without starting a new session', async () => {
+  const { seen, url } = await setup()
+  const requireFromPlugin = createRequire(new URL('../../dsh-plugin-acp/package.json', import.meta.url))
+  const toolsPath = requireFromPlugin.resolve('@deepseek-ai/dsh-tools')
+  const requireFromTools = createRequire(toolsPath)
+  const { Context } = await import(requireFromTools.resolve('@deepseek-ai/cordis'))
+  const { default: ToolRuntime } = await import(toolsPath)
+  const { default: SystemPrompt } = await import(requireFromTools.resolve('@deepseek-ai/dsh-system-prompt'))
+  const ctx = new Context()
+  cleanups.push(() => ctx.fiber.dispose())
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolRuntime)
+  vi.stubEnv('MAIS_TEST_NATIVE_TOKEN', writeToken)
+  try {
+    const plugin = await ctx.plugin({ inject: botToolsInject, apply: mountBotTools }, { hubUrl: url, tokenEnv: 'MAIS_TEST_NATIVE_TOKEN' })
+    const invoke = async (name: string, args: object) => {
+      const result = await (ctx.get('tools') as { execute(input: unknown): Promise<{ isError?: boolean; content: Array<{ text: string }> }> }).execute({ name, arguments: args, callId: name, signal: new AbortController().signal })
+      expect(result.isError).not.toBe(true)
+      return JSON.parse(result.content[0].text)
+    }
+    expect((await invoke('mais_list_shared_sessions', {})).sessions[0].shareId).toBe('my-task')
+    expect((await invoke('mais_read_session', { shareId: 'my-task' })).messages.at(-1).text).toBe('answer')
+    expect(await invoke('mais_send_message', { shareId: 'my-task', text: 'from native DSH' })).toMatchObject({ accepted: true })
+    expect(seen.at(-1)).toEqual({ method: 'session.prompt', payload: { sessionId: 'existing', mode: 'queue', content: [{ type: 'text', text: 'from native DSH' }] } })
+    await plugin.dispose()
+    expect(ctx.tools.get('mais_send_message')).toBeUndefined()
+  } finally { vi.unstubAllEnvs() }
+})
+
+
+it('deduplicates concurrent sends, returns saved receipts after restart and rejects ID reuse', async () => {
+  const { request, seen, restart } = await setup()
+  const endpoint = `${paths}/my-task/messages`
+  const body = { requestId: 'task-1', text: 'original instruction' }
+  const responses = await Promise.all([request(endpoint, writeToken, body), request(endpoint, writeToken, body)])
+  expect(responses.map(r => r.status)).toContain(202)
+  for (const response of responses) expect([202, 409]).toContain(response.status)
+  expect(seen.filter(call => call.method === 'session.prompt')).toHaveLength(1)
+  expect((await request(endpoint, writeToken, { ...body, text: 'changed instruction' })).status).toBe(409)
+  expect((await request(`${paths}/read-task/messages/task-1`, readToken)).status).toBe(404)
+
+  const ambiguous = { requestId: 'task-2', text: 'no acknowledgement' }
+  expect(await (await request(endpoint, writeToken, ambiguous)).json()).toMatchObject({ status: 'unconfirmed' })
+  expect(seen.filter(call => call.method === 'session.prompt')).toHaveLength(2)
+  await restart()
+  for (const [id, status] of [['task-1', 'accepted'], ['task-2', 'unconfirmed']]) {
+    expect(await (await request(`${endpoint}/${id}`, writeToken)).json()).toMatchObject({ requestId: id, status })
+  }
+  expect((await request(endpoint, writeToken, body)).status).toBe(202)
+  expect((await request(endpoint, writeToken, ambiguous)).status).toBe(502)
+  expect(seen.filter(call => call.method === 'session.prompt')).toHaveLength(2)
+})
+
+
+it('keeps existing external grants separate from built-in memberships, even for the same session', async () => {
+  const { request, legacyGrant } = await setup(true)
+  const target = { serverId: 'node-a', sessionId: 'outside' }
+  const endpoint = '/api/mais-bot/session-access'
+  const { token } = await (await request('/api/auth/setup', undefined, { username: 'admin', password: 'test-password' })).json() as { token: string }
+  expect(legacyGrant?.shareId).toBeTruthy()
+  const external = `${paths}/${legacyGrant!.shareId}`
+  expect((await request(external, readToken)).status).toBe(200)
+  expect((await request(`${external}/messages`, readToken, { text: 'read only' })).status).toBe(403)
+  expect((await request('/api/mais-bot/sessions', readToken)).status).toBe(401)
+  expect(await (await request('/api/mais-bot/sessions', token)).json()).toMatchObject({ sessions: [] })
+  expect((await request(endpoint, token, { ...target, botId: 'reader' })).status).toBe(400)
+  const { shareId } = await (await request(endpoint, token, target)).json() as { shareId: string }
+  expect(shareId).toBeTruthy()
+  expect(shareId).not.toBe(legacyGrant!.shareId)
+  expect((await request(`${paths}/${shareId}`, readToken)).status).toBe(404)
+  expect((await request(`/api/mais-bot/sessions/${legacyGrant!.shareId}`, token)).status).toBe(404)
+  expect((await request(`${endpoint}/revoke`, token, target)).status).toBe(200)
+  expect((await request(external, readToken)).status).toBe(200)
+})
+
+it('joins the built-in Mais Bot with only a personal account, isolates members, and stops access when removed', async () => {
+  const { request, restart, seen } = await setup('builtin')
+  const base = '/api/mais-bot'
+  const endpoint = `${base}/session-access`
+  const target = { serverId: 'node-a', sessionId: 'existing' }
+  const admin = { username: 'admin', password: 'test-password' }
+  const member = { username: 'member', password: 'test-password' }
+  const login = async (credentials: typeof member) => ((await (await request('/api/auth/login', undefined, credentials)).json()) as { token: string }).token
+  const { token: adminToken } = await (await request('/api/auth/setup', undefined, admin)).json() as { token: string }
+  expect((await request('/api/auth/users', adminToken, { ...member, role: 'user' })).ok).toBe(true)
+  let token = await login(member)
+  expect((await request(endpoint, undefined, target)).status).toBe(401)
+  expect((await request(endpoint, 'web-only', target)).status).toBe(403)
+  expect((await request(endpoint, token, { ...target, sessionId: 'not-found' })).status).toBe(404)
+  const joined = await request(endpoint, token, target)
+  expect(joined.status).toBe(200)
+  const { shareId } = await joined.json() as { shareId: string }
+  expect(shareId).toBeTruthy()
+  expect(await (await request(endpoint, token, target)).json()).toMatchObject({ shareId, canSend: true })
+  expect(await (await request(`${base}/sessions`, token)).json()).toMatchObject({ sessions: [{ ...target, shareId, canSend: true }] })
+  expect(await (await request(`${base}/sessions`, adminToken)).json()).toMatchObject({ sessions: [] })
+  const session = `${base}/sessions/${shareId}`
+  expect((await request(session, adminToken)).status).toBe(404)
+  expect((await request(`${session}/messages`, adminToken, { text: 'wrong account' })).status).toBe(404)
+  expect((await request(`${paths}/${shareId}`, readToken)).status).toBe(401)
+  expect(seen.some(call => call.method === 'session.prompt')).toBe(false)
+  await restart()
+  token = await login(member)
+  expect(await (await request(session, token)).json()).toMatchObject({ messages: [{ text: 'hello' }, { text: 'answer' }] })
+  const message = { text: 'follow up', requestId: 'test-send' }
+  expect((await request(`${session}/messages`, token, message)).status).toBe(202)
+  expect((await request(`${session}/messages`, token, message)).status).toBe(202)
+  expect(seen.filter(call => call.method === 'session.prompt')).toEqual([
+    { method: 'session.prompt', payload: { sessionId: 'existing', mode: 'queue', content: [{ type: 'text', text: 'follow up' }] } },
+  ])
+  expect((await request(`${endpoint}/revoke`, token, target)).status).toBe(200)
+  expect(await (await request(`${base}/sessions`, token)).json()).toMatchObject({ sessions: [] })
+  expect((await request(session, token)).status).toBe(404)
+  expect((await request(`${session}/messages`, token, message)).status).toBe(404)
+})

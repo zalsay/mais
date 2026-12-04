@@ -33,6 +33,15 @@ interface V2DirectoryPickerController {
   createDirectory(path: string, name: string): Promise<string>
 }
 
+interface V2FileUploads {
+  uploadStream(request: {
+    sessionId: string
+    data: AsyncIterable<Uint8Array>
+    signal?: AbortSignal
+    name?: string
+  }): Promise<{ receiptId: string }>
+}
+
 async function wrapRpc<T>(fn: () => Promise<T>): Promise<{ result: RpcResult<T> }> {
   try {
     const value = await fn()
@@ -59,6 +68,7 @@ async function* emptyAsyncStream(): AsyncIterable<never> {
 export function createV2ApiProxyShim(ctx: Context): ApiProxy {
   const sc = () => ctx.get('sessionController') as V2SessionController | undefined
   const dp = () => ctx.get('directoryPickerController') as V2DirectoryPickerController | undefined
+  const fu = () => ctx.get('fileUploads') as V2FileUploads | undefined
   const hostListeners = new Set<(frame: HostFrame) => void>()
 
   const emitHostFrame = (frame: HostFrame): void => {
@@ -143,11 +153,40 @@ export function createV2ApiProxyShim(ctx: Context): ApiProxy {
     prompt: async (req: { rpcId?: string; payload: Record<string, unknown> }, signal?: AbortSignal) => wrapRpc(async () => {
       const controller = sc()
       if (!controller) throw new Error('sessionController not mounted')
+      const sig = signal ?? new AbortController().signal
       const sessionId = String(req.payload['sessionId'] ?? '')
+      const rawContent = Array.isArray(req.payload['content'])
+        ? req.payload['content'] as Array<Record<string, unknown>>
+        : []
+      const uploader = fu()
+      const resolvedContent: unknown[] = []
+      for (const part of rawContent) {
+        if (part['type'] === 'file' && typeof part['dataBase64'] === 'string' && !part['receiptId']) {
+          const name = typeof part['name'] === 'string' && part['name'] ? part['name'] : 'attachment'
+          const bytes = Buffer.from(part['dataBase64'], 'base64')
+          if (uploader) {
+            const uploaded = await uploader.uploadStream({
+              sessionId,
+              name,
+              signal: sig,
+              data: (async function* () { yield bytes })(),
+            })
+            resolvedContent.push({ type: 'file', receiptId: uploaded.receiptId })
+          } else {
+            resolvedContent.push({
+              type: 'text',
+              text: `[上传文件: ${name} (${bytes.byteLength} bytes)]\n${bytes.toString('utf8')}`,
+            })
+          }
+        } else {
+          resolvedContent.push(part)
+        }
+      }
       const res = await controller.prompt({
         requestId: req.rpcId || randomUUID(),
         ...req.payload,
-      }, signal ?? new AbortController().signal) as { accepted?: boolean; command?: unknown }
+        ...(rawContent.length > 0 ? { content: resolvedContent } : {}),
+      }, sig) as { accepted?: boolean; command?: unknown }
       if (sessionId && !res?.command) {
         emitHostFrame({ type: 'host/session-status', sessionId: sessionId as never, running: true })
         const agents = ctx.get('agents') as { get?: (id: unknown) => { whenIdle?: () => Promise<void> } | undefined } | undefined

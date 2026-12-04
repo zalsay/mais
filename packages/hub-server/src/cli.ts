@@ -2,6 +2,7 @@
 import { ApiKeyStore } from './api-key-store.js'
 import { loadHubConfigFromEnv } from './config.js'
 import { startHubServer } from './index.js'
+import { runMaisCli } from './mais-cli.js'
 import { UserStore } from './user-store.js'
 
 function parseFlag(argv: readonly string[], name: string): string | undefined {
@@ -98,6 +99,13 @@ async function handleUserCli(argv: readonly string[]): Promise<boolean> {
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2)
+  if (argv[0] === 'mais') {
+    await runMaisCli(argv.slice(1), {
+      env: process.env, stdin: process.stdin,
+      write: line => { process.stdout.write(line) }, notice: line => { process.stderr.write(line) },
+    })
+    return
+  }
   if (await handleUserCli(argv)) return
   if (await handleApiKeyCli(argv)) return
 
@@ -120,6 +128,6 @@ async function main(): Promise<void> {
 }
 
 void main().catch((error: unknown) => {
-  process.stderr.write(`dsh-hub failed to start: ${String(error)}\n`)
+  process.stderr.write(`dsh-hub: ${error instanceof Error ? error.message : String(error)}\n`)
   process.exit(1)
 })

@@ -1,0 +1,15 @@
+{
+  "webhookConnectors": [
+    {
+      "id": "feishu-main",
+      "provider": "feishu",
+      "secretEnv": "MAIS_FEISHU_ENCRYPT_KEY",
+      "appId": "cli_replace",
+      "appSecretEnv": "MAIS_FEISHU_APP_SECRET",
+      "verificationTokenEnv": "MAIS_FEISHU_VERIFICATION_TOKEN",
+      "user": "alice",
+      "userCreatedAt": "2026-12-03T00:00:00.000Z",
+      "senderAllowlist": ["ou_xxx"]
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "Mais",
+  "short_name": "Mais",
+  "description": "Mais Agent Hub",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0c1214",
+  "background_color": "#0c1214",
+  "icons": [
+    { "src": "./mais-icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "./mais-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

@@ -14,12 +14,18 @@ export interface PersistedTrustedNodeRecord {
   readonly tags?: readonly string[]
 }
 
+export interface NodeAppearanceRecord {
+  readonly botShape?: string
+  readonly botColor?: string
+}
+
 export interface PersistedNodesDocument {
   readonly version: 1
   readonly nodes: readonly StaticForwardNodeConfig[]
   readonly removedStaticIds?: readonly string[]
   readonly trustedNodes?: readonly PersistedTrustedNodeRecord[]
   readonly displayNameOverrides?: Readonly<Record<string, string>>
+  readonly nodeAppearances?: Readonly<Record<string, NodeAppearanceRecord>>
 }
 
 /**
@@ -50,6 +56,9 @@ export class NodeStore {
       ...(Array.isArray(parsed.trustedNodes) ? { trustedNodes: parsed.trustedNodes } : {}),
       ...(parsed.displayNameOverrides && typeof parsed.displayNameOverrides === 'object'
         ? { displayNameOverrides: parsed.displayNameOverrides }
+        : {}),
+      ...(parsed.nodeAppearances && typeof parsed.nodeAppearances === 'object'
+        ? { nodeAppearances: parsed.nodeAppearances }
         : {}),
     }
   }
