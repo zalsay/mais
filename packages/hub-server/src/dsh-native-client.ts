@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { request as httpRequest } from 'node:http'
 
 export interface DshNativeClientConfig {
   readonly baseUrl: string
   readonly token?: string
+  readonly loginAuthority?: string
   readonly maxBodyBytes?: number
 }
 
@@ -32,8 +34,10 @@ interface RpcEnvelope<T> {
 export class DshNativeClient {
   readonly baseUrl: string
   private readonly token?: string
+  private readonly loginAuthority?: string
   private readonly maxBodyBytes: number
   private cookie?: string
+  private cookieRefreshAt = 0
   private cookiePromise?: Promise<void>
 
   constructor(config: DshNativeClientConfig) {
@@ -43,22 +47,48 @@ export class DshNativeClient {
     }
     this.baseUrl = base.href.replace(/\/$/, '')
     this.token = config.token
+    this.loginAuthority = config.loginAuthority
     this.maxBodyBytes = config.maxBodyBytes ?? 512_000
   }
 
+  private async login(signal: AbortSignal): Promise<{ status: number; cookies: string[] }> {
+    const url = new URL(`${this.baseUrl}/?token=${encodeURIComponent(this.token!)}`)
+    // fetch may replace Host with the URL authority. DSH names its browser
+    // cookie after Host, which must instead match the trusted public origin.
+    if (this.loginAuthority) {
+      return new Promise((resolve, reject) => {
+        const req = httpRequest(url, { headers: { host: this.loginAuthority }, signal }, res => {
+          res.on('error', reject)
+          res.resume()
+          resolve({ status: res.statusCode ?? 502, cookies: res.headers['set-cookie'] ?? [] })
+        })
+        req.once('error', reject)
+        req.end()
+      })
+    }
+    const response = await fetch(url, { redirect: 'manual', signal })
+    const headers = response.headers as Headers & { getSetCookie?: () => string[] }
+    const cookies = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [headers.get('set-cookie') ?? '']
+    return { status: response.status, cookies }
+  }
+
   private async ensureCookie(signal: AbortSignal): Promise<void> {
-    if (!this.token || this.cookie) return
+    if (!this.token || (this.cookie && Date.now() < this.cookieRefreshAt)) return
     if (!this.cookiePromise) {
       this.cookiePromise = (async () => {
-        const response = await fetch(`${this.baseUrl}/?token=${encodeURIComponent(this.token!)}`, { redirect: 'manual', signal })
-        const headers = response.headers as Headers & { getSetCookie?: () => string[] }
-        const cookies = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [headers.get('set-cookie') ?? '']
+        const { status, cookies } = await this.login(signal)
         const value = cookies.find(item => item.includes('='))?.split(';', 1)[0]
-        if (!value) throw new Error(`DSH 原生服务登录失败（HTTP ${response.status}）。`)
+        if (!value || status < 200 || status >= 400) throw new Error(`DSH 原生服务登录失败（HTTP ${status}）。`)
         this.cookie = value
+        this.cookieRefreshAt = this.loginAuthority ? Date.now() + 30_000 : Infinity
       })().finally(() => { this.cookiePromise = undefined })
     }
     await this.cookiePromise
+  }
+
+  async proxyCookie(signal: AbortSignal): Promise<string | undefined> {
+    await this.ensureCookie(signal)
+    return this.cookie
   }
 
   async call<T>(method: string, request: Record<string, unknown> | undefined, signal: AbortSignal): Promise<T> {

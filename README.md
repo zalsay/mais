@@ -12,7 +12,7 @@
 | `@dsh-hub/muse-agent-acp` | [`packages/muse-agent-acp`](packages/muse-agent-acp) | Muse 个人智能体（竹子）的 ACP 节点：纯 ACP 节点接入 Hub（正向监听 / 反向注册），prompt 经本地唤醒队列由智能体运行时执行 |
 | `@dsh-hub/web-ui` | [`packages/web-ui`](packages/web-ui) | 基于 Vue 3 + Tailwind CSS 的绿色极光液态玻璃多服务器统一 Web 控制台 |
 
-详细协议与 Web UI 接口契约见 [docs/protocol.md](docs/protocol.md)。
+详细协议与 Web UI 接口契约见 [docs/protocol.md](docs/protocol.md)。主 Bot 的账号隔离、DSH 原生 Web 接入与切换验收见 [部署指南](docs/mais-native-web.md)。
 
 MiniMax Code 或其他支持 ACP stdio 的 CLI 可通过 [通用 stdio 桥接](docs/acp-stdio-bridge.md)作为正向节点接入。
 

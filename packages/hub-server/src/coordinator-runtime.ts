@@ -12,6 +12,7 @@ import type { CoordinatorConfig } from './config.js'
 import { Coordinator, CoordinatorCancelledError, CoordinatorContextError, CoordinatorError, CoordinatorExecutionError, type CoordinatorMain, type CoordinatorTools } from './coordinator.js'
 import { CoordinatorJournal, MAIS_MEMORY_KEY, MAX_SCHEDULE_INTERVAL, MIN_SCHEDULE_INTERVAL } from './coordinator-journal.js'
 import { AcpPromptStoppedError } from './node-connection.js'
+import type { createNativeWebAccess } from './native-web-access.js'
 import type { NodeRegistry } from './node-registry.js'
 import { untilAbort } from './until-abort.js'
 import { loadDshNativeModels, openDshNativeMain } from './dsh-native-main.js'
@@ -287,7 +288,7 @@ async function openMain(config: CoordinatorConfig, tools: CoordinatorTools, rost
   }
 }
 
-export async function createCoordinator(config: CoordinatorConfig, registry: NodeRegistry): Promise<{ coordinator: Coordinator; journal?: CoordinatorJournal }> {
+export async function createCoordinator(config: CoordinatorConfig, registry: NodeRegistry, nativeWeb?: ReturnType<typeof createNativeWebAccess>): Promise<{ coordinator: Coordinator; journal?: CoordinatorJournal }> {
   const transport = config.transport ?? 'acp'
   if (!isAbsolute(config.cwd) || !config.workers.length) throw new Error('Invalid coordinator options')
   if (transport === 'acp' && !config.command?.trim()) throw new Error('ACP coordinator command is required')
@@ -322,14 +323,32 @@ export async function createCoordinator(config: CoordinatorConfig, registry: Nod
     token: config.dshNative?.tokenEnv ? process.env[config.dshNative.tokenEnv] : undefined,
   } : undefined
   const journal = config.stateFile ? await CoordinatorJournal.open(config.stateFile) : undefined
+  try {
+    if (journal && nativeWeb) {
+      for (const owner of nativeWeb.owners()) {
+        const existing = journal.bindings(owner).mainSessionId
+        if (existing && existing !== nativeWeb.runtime(owner)?.sessionId) {
+          throw new Error('Mais native Web session must match the existing owner binding')
+        }
+      }
+    }
+  } catch (error) { journal?.close(); throw error }
   const coordinator = new Coordinator({
     journal,
     policy: { ...config.policy, maxDelegationsPerTurn, maxChildren },
     models: nativeDshConfig ? undefined : catalog.data, defaultModel: config.model, nativeSettingsUrl: config.dshNative?.settingsUrl,
-    loadModelCatalog: nativeDshConfig && (() => loadDshNativeModels(nativeDshConfig)),
-    openMain: (_owner, tools, signal, restore, model) => nativeDshConfig
-      ? openDshNativeMain({ ...nativeDshConfig, cwd: config.cwd, model: config.model, sessionId: restore }, model, signal)
-      : openMain(config, tools, roster, signal, restore, model),
+    mainSessionForOwner: owner => nativeWeb?.runtime(owner)?.sessionId,
+    loadModelCatalog: async owner => {
+      const runtime = nativeWeb?.runtime(owner) ?? nativeDshConfig
+      return runtime ? await loadDshNativeModels(runtime) : undefined
+    },
+    openMain: (owner, tools, signal, restore, model) => {
+      const bound = nativeWeb?.runtime(owner)
+      const runtime = bound ?? nativeDshConfig
+      return runtime
+        ? openDshNativeMain({ ...runtime, cwd: config.cwd, model: config.model, sessionId: bound?.sessionId ?? restore }, bound ? undefined : model, signal)
+        : openMain(config, tools, roster, signal, restore, model)
+    },
     list: () => Array.from(workers.keys(), id => {
       const info = registry.getNodeInfo(id)
       return { id, name: info?.displayName ?? id, online: Boolean(registry.getConnection(id)) }

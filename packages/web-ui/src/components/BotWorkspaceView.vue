@@ -7,6 +7,7 @@ import { buildJoinedBotsList, formatCoordinatorThinkingLabel, type JoinedBotItem
 import { renderSafeMarkdown } from '../utils/markdown.js'
 import BotIcon from './BotIcon.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
+import MaisNativeChatEntry from './MaisNativeChatEntry.vue'
 import PersonalAgentAvatar from './PersonalAgentAvatar.vue'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
 import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
@@ -28,6 +29,10 @@ const emit = defineEmits<{
 const store = useHubStore()
 
 const selectedBotKey = ref<'main' | string>('main')
+const legacyMainChat = computed(() => store.maisNativeWeb.kind === 'legacy')
+const nativeMainChat = computed(() => store.maisNativeWeb.kind === 'native')
+const mainChatAvailable = computed(() => legacyMainChat.value || nativeMainChat.value)
+let pagingMainHistory = false
 const localRosterOpenMobile = ref(false)
 const rosterOpenMobile = computed({
   get: () => props.mobileRosterOpen || localRosterOpenMobile.value,
@@ -111,32 +116,34 @@ const currentBotName = computed(() =>
 
 const isCurrentRunning = computed(() => {
   if (selectedBotKey.value === 'main') {
-    return store.coordinatorBusy || Boolean(store.coordinatorActiveId)
+    return nativeMainChat.value ? store.nativeChat.running : store.coordinatorBusy || Boolean(store.coordinatorActiveId)
   }
   return Boolean(activeJoinedSession.value?.running)
 })
 
 const canSendToCurrent = computed(() => {
-  if (selectedBotKey.value === 'main') return !store.maisBotModelSaving
+  if (selectedBotKey.value === 'main') return nativeMainChat.value ? store.nativeChat.canSubmit : legacyMainChat.value && !store.maisBotModelSaving
   const bot = activeJoinedBot.value
   return Boolean(bot && bot.online && bot.canSend)
 })
 
 const mainBotMood = computed(() =>
-  store.coordinatorBusy || Boolean(store.coordinatorActiveId) ? 'running' : store.avatarMood,
+  (nativeMainChat.value ? store.nativeChat.running : store.coordinatorBusy || Boolean(store.coordinatorActiveId)) ? 'running' : store.avatarMood,
 )
 
 const mainThinkingActive = computed(() =>
-  store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
+  nativeMainChat.value ? store.nativeChat.running || store.nativeChat.submitting :
+    store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
 )
 
 const mainThinkingLabel = computed(() =>
-  formatCoordinatorThinkingLabel(store.sessions, store.coordinatorDispatchedKeys, store.coordinatorCancelNotice),
+  nativeMainChat.value ? (store.nativeChat.cancelRequested ? '已请求停止' : store.nativeChat.submitting ? '正在发送…' : 'Mais Bot 正在处理…') :
+    formatCoordinatorThinkingLabel(store.sessions, store.coordinatorDispatchedKeys, store.coordinatorCancelNotice),
 )
 
 const openingTimeLabel = computed(() => {
   const firstTs = selectedBotKey.value === 'main'
-    ? store.coordinatorMessages[0]?.time
+    ? store.mainChatMessages[0]?.time
     : activeJoinedSession.value?.messages[0]?.time
   if (!firstTs) return ''
   const d = new Date(firstTs)
@@ -231,6 +238,19 @@ async function selectBot(key: 'main' | string): Promise<void> {
   composerEl.value?.focus()
 }
 
+async function loadMainHistory(): Promise<void> {
+  const pane = scrollContainerEl.value
+  if (!pane || pagingMainHistory) return
+  const previous = pane.scrollHeight - pane.scrollTop
+  pagingMainHistory = true
+  try {
+    if (await store.nativeChat.loadOlder()) {
+      await nextTick()
+      if (scrollContainerEl.value === pane) pane.scrollTop = pane.scrollHeight - previous
+    }
+  } finally { pagingMainHistory = false }
+}
+
 function scrollToBottom(): void {
   if (scrollContainerEl.value) {
     scrollContainerEl.value.scrollTop = scrollContainerEl.value.scrollHeight
@@ -240,15 +260,15 @@ function scrollToBottom(): void {
 watch(
   () => [
     selectedBotKey.value,
-    store.coordinatorMessages.length,
-    store.coordinatorMessages.at(-1)?.text,
+    store.mainChatMessages.length,
+    store.mainChatMessages.at(-1)?.text,
     mainThinkingActive.value,
     mainThinkingLabel.value,
     activeJoinedSession.value?.messages.length,
     activeJoinedSession.value?.messages.at(-1)?.text,
   ],
   () => {
-    void nextTick(scrollToBottom)
+    if (!pagingMainHistory) void nextTick(scrollToBottom)
   },
 )
 
@@ -340,11 +360,15 @@ function clearAttachments(): PendingAttachment[] {
 }
 
 async function submitMessage(): Promise<void> {
+  if (selectedBotKey.value === 'main' && !mainChatAvailable.value) return
   const text = draftText.value.trim()
   const hasAtt = attachments.value.length > 0
 
   if (isCurrentRunning.value && !text && !hasAtt) {
-    if (selectedBotKey.value === 'main') await store.cancelCoordinatorTurn()
+    if (selectedBotKey.value === 'main') {
+      if (nativeMainChat.value) await store.nativeChat.cancel()
+      else await store.cancelCoordinatorTurn()
+    }
     else await store.cancelActiveSession()
     return
   }
@@ -354,7 +378,8 @@ async function submitMessage(): Promise<void> {
 
   if (selectedBotKey.value === 'main') {
     draftText.value = ''
-    void store.sendCoordinatorDispatch(text)
+    if (nativeMainChat.value) await store.sendNativeMainMessage(text)
+    else void store.sendCoordinatorDispatch(text)
     return
   }
 
@@ -706,8 +731,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- Transcript Stream (.dsb-chat > .dsb-scroll > .dsb-column > .dsb-flow) -->
-      <div class="dsb-chat">
+      <MaisNativeChatEntry v-if="selectedBotKey === 'main' && !mainChatAvailable"
+        :state="store.maisNativeWeb" @retry="store.refreshMaisNativeWeb()" />
+
+      <!-- Both native and legacy main Bot use the same transcript and composer. -->
+      <div v-else class="dsb-chat">
         <div ref="scrollContainerEl" class="dsb-scroll">
           <div class="dsb-column">
             <div class="dsb-flow">
@@ -715,7 +743,9 @@ onBeforeUnmount(() => {
 
               <!-- MAIN BOT -->
               <template v-if="selectedBotKey === 'main'">
-                <div v-if="store.coordinatorMessages.length === 0" class="dsb-welcome">
+                <button v-if="nativeMainChat && store.nativeChat.hasMore" type="button" class="mobile-tap self-center rounded-md px-3 py-1 text-xs text-studio-accent" :disabled="store.nativeChat.loadingOlder" @click="loadMainHistory">{{ store.nativeChat.loadingOlder ? '正在读取…' : '加载更早记录' }}</button>
+                <p v-if="nativeMainChat && !store.nativeChat.loaded && !store.nativeChat.syncNotice" role="status" class="text-sm text-studio-muted">正在读取主 Bot 会话…</p>
+                <div v-if="legacyMainChat && store.mainChatMessages.length === 0" class="dsb-welcome">
                   <div class="bt-bubble dsb-welcome-bubble">
                     <div class="bt-md">
                       <p>你好！我是 <strong>Mais Bot</strong>，你的团队总管。有需要派活、统筹或直接对话的事，找我就行。</p>
@@ -735,7 +765,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <template v-for="m in store.coordinatorMessages" :key="m.id">
+                <template v-for="m in store.mainChatMessages" :key="m.id">
                   <div v-if="m.role === 'user'" class="bt-urow">
                     <div class="bt-ubody">
                       <span v-if="m.mentions?.length" class="dsb-mention-tags">
@@ -967,7 +997,11 @@ onBeforeUnmount(() => {
               <span class="dsb-card-error-text">当前会话无法发送消息</span>
             </div>
 
-            <p v-if="removeError || attachmentError || (selectedBotKey === 'main' && (modelError || store.maisBotModelError))" class="dsb-composer-error">
+            <p v-if="selectedBotKey === 'main' && nativeMainChat && (store.nativeChat.syncNotice || store.nativeChat.actionNotice)" role="status" class="mb-1.5 text-xs text-amber-300">
+        {{ store.nativeChat.actionNotice || store.nativeChat.syncNotice }}
+        <button v-if="store.nativeChat.syncNotice" type="button" class="mobile-tap px-2 text-studio-accent" @click="store.nativeChat.retryConnection()">重新连接</button>
+      </p>
+            <p v-if="removeError || attachmentError || (selectedBotKey === 'main' && legacyMainChat && (modelError || store.maisBotModelError))" class="dsb-composer-error">
               {{ removeError || attachmentError || modelError || store.maisBotModelError }}
             </p>
 
@@ -1024,7 +1058,7 @@ onBeforeUnmount(() => {
 
                 <div class="dsb-composer-trailing">
                   <StudioSelect
-                    v-if="selectedBotKey === 'main' && (store.currentUser || store.maisBotModelConfig)"
+                    v-if="selectedBotKey === 'main' && legacyMainChat && (store.currentUser || store.maisBotModelConfig)"
                     aria-label="Mais Bot 模型选择"
                     variant="icon"
                     icon="auto_awesome"
@@ -1078,6 +1112,7 @@ onBeforeUnmount(() => {
                     type="button"
                     class="dsb-stop"
                     aria-label="停止响应"
+                     :disabled="selectedBotKey === 'main' && nativeMainChat && (store.nativeChat.cancelling || store.nativeChat.cancelRequested)"
                     @click="submitMessage"
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">stop</span>
@@ -1153,7 +1188,7 @@ onBeforeUnmount(() => {
 
       <div class="bt-panel-body">
         <template v-if="selectedBotKey === 'main'">
-          <div v-if="store.currentUser || store.maisBotModelConfig" class="bt-panel-sec">
+          <div v-if="legacyMainChat && (store.currentUser || store.maisBotModelConfig)" class="bt-panel-sec">
             <div class="bt-panel-label flex items-center justify-between">
               模型
               <button type="button" class="mobile-tap" aria-label="刷新 Mais Bot 模型"

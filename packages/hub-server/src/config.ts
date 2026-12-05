@@ -52,6 +52,26 @@ export interface CoordinatorConfig {
   }
 }
 
+export interface NativeWebConfig {
+  /** Shared secret between the reverse proxy and its Hub authorization subrequest. */
+  readonly proxySecretEnv: string
+  /** Canonical browser origin. DSH derives its authentication cookie name from this authority. */
+  readonly publicOrigin: string
+  readonly accounts: readonly {
+    readonly username: string
+    readonly userCreatedAt: string
+    /** Stable, non-secret URL identifier. An open tab must never switch owners. */
+    readonly routeId: string
+    /** Existing DSH main session in this account's own instance. */
+    readonly mainSessionId: string
+    /** Dedicated private DSH HTTP origin, not the shared legacy DSH host. */
+    readonly origin: string
+    readonly tokenEnv?: string
+    /** Mode-0600 launch token file maintained by the isolated DSH process. */
+    readonly tokenFile?: string
+  }[]
+}
+
 export interface StaticForwardNodeConfig {
   readonly serverId: string
   readonly displayName?: string
@@ -78,6 +98,7 @@ export interface HubServerConfig {
   /** Optional path to built @dsh-hub/web-ui dist directory for serving the SPA. */
   readonly webDistDir?: string
   readonly coordinator?: CoordinatorConfig
+  readonly nativeWeb?: NativeWebConfig
   readonly botSessionAccess: readonly BotSessionAccess[]
   readonly botDispatchLedgerFile?: string
   /** Optional JSON file path for persisting dynamically added/removed forward and trusted nodes. */
@@ -105,6 +126,7 @@ export interface RawHubConfigFile {
   reconnectMaxMs?: number
   webDistDir?: string
   coordinator?: CoordinatorConfig
+  nativeWeb?: NativeWebConfig
   botSessionAccess?: BotSessionAccess[]
   botDispatchLedgerFile?: string
   nodesFile?: string
@@ -149,6 +171,7 @@ export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
     reconnectMaxMs: Math.max(1000, raw.reconnectMaxMs ?? 30000),
     webDistDir: raw.webDistDir,
     coordinator: raw.coordinator,
+    nativeWeb: raw.nativeWeb,
     botSessionAccess: raw.botSessionAccess ?? [],
     botDispatchLedgerFile: raw.botDispatchLedgerFile,
     nodesFile: raw.nodesFile,

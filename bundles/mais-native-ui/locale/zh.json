@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Mais Bot 原生 Web",
+    "description": "在 DSH 原生界面打开已绑定的主 Bot 会话，复用原生聊天和历史。"
+  }
+}

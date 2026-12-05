@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, ref, watch } from 'vue'
+import { computed, onScopeDispose, reactive, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import type { ApiKeyInfo, CoordinatorStatus, HubDownlinkEvent, MaisSchedule, HubNodeInfo, HubSessionSummary, MaisTask, MaisBotModelConfig, MaisBotModelUpdate } from '@dsh-hub/protocol'
 import {
@@ -9,6 +9,9 @@ import {
   type MaisBotSessionAccess,
   type MaisBotSessionTarget,
 } from '../api/hubClient.js'
+import { fetchMaisNativeWeb, maisNativeWebEndpoint, type MaisNativeWebState } from '../api/maisNativeWeb.js'
+import { maisNativeChatEndpoint } from '../api/maisNativeChat.js'
+import { useMaisNativeChat } from './maisNativeChat.js'
 import type {
   AgentPresetItem,
   BackgroundJobItem,
@@ -292,6 +295,7 @@ export const useHubStore = defineStore('hub', () => {
   const nodes = ref<HubNodeInfo[]>([])
   const sessionsMap = ref<Map<string, HubSessionView>>(new Map())
   const coordinatorMessages = ref<CoordinatorMessage[]>([])
+  const coordinatorRemoteMessages = ref<CoordinatorMessage[]>([])
   const coordinatorBusy = ref(false)
   const coordinatorTasks = ref<MaisTask[]>([])
   const coordinatorSchedules = ref<MaisSchedule[]>([])
@@ -315,6 +319,17 @@ export const useHubStore = defineStore('hub', () => {
   const maisBotModelError = ref<string>()
   const maisBotModelSaving = ref(false)
   const maisBotModelLoading = ref(false)
+  const maisNativeWeb = ref<MaisNativeWebState>({ kind: 'pending' })
+  const nativeChat = reactive(useMaisNativeChat(computed(() => maisNativeWeb.value.kind === 'native'
+    ? maisNativeChatEndpoint(hubBaseUrl.value) : undefined), nativeWebAuthMatchesStorage))
+  const legacyMainMessages = computed(() => [...coordinatorMessages.value, ...coordinatorRemoteMessages.value]
+    .sort((a, b) => a.time - b.time || a.id.localeCompare(b.id, undefined, { numeric: true })))
+  const mainChatMessages = computed<readonly CoordinatorMessage[]>(() => maisNativeWeb.value.kind === 'native'
+    ? [...nativeChat.messages.map(message => ({ id: message.id, role: message.role, text: message.text, time: message.time })),
+        ...coordinatorRemoteMessages.value].sort((a, b) => a.time - b.time)
+    : legacyMainMessages.value)
+  let nativeWebRequest: AbortController | undefined
+  let hubConnectEpoch = 0
   let maisBotModelRequest: AbortController | undefined
   let maisBotModelSaveRequest: AbortController | undefined
   let coordinatorRequest: AbortController | undefined
@@ -376,7 +391,11 @@ export const useHubStore = defineStore('hub', () => {
   )
 
   watch(() => activeSession.value?.serverId, dismissOfflineNotice, { flush: 'sync' })
+  watch([() => currentUser.value?.username, () => currentUser.value?.createdAt, hubBaseUrl, webToken, authRequiresLogin],
+    resetMaisNativeWeb, { flush: 'sync' })
+  if (typeof window !== 'undefined') window.addEventListener('storage', onNativeWebStorageChange)
   onScopeDispose(() => {
+    if (typeof window !== 'undefined') window.removeEventListener('storage', onNativeWebStorageChange)
     stopEvents?.()
     dismissOfflineNotice()
     cancelHomeRedirect()
@@ -481,6 +500,7 @@ export const useHubStore = defineStore('hub', () => {
   }
 
   function clearConnectionState(): void {
+    ++hubConnectEpoch
     stopEvents?.()
     stopEvents = undefined
     closeActiveSession()
@@ -858,7 +878,57 @@ export const useHubStore = defineStore('hub', () => {
     return next
   }
 
+  function resetMaisNativeWeb(): void {
+    nativeWebRequest?.abort()
+    nativeWebRequest = undefined
+    maisNativeWeb.value = { kind: 'pending' }
+  }
+
+  function nativeWebAuthMatchesStorage(): boolean {
+    return (localStorage.getItem('dsh_hub_token') ?? '') === webToken.value
+      && (localStorage.getItem('dsh_hub_url') ?? '') === hubBaseUrl.value
+  }
+
+  function onNativeWebStorageChange(event: StorageEvent): void {
+    if ((event.key === null || event.key === 'dsh_hub_token' || event.key === 'dsh_hub_url')
+      && !nativeWebAuthMatchesStorage()) {
+      resetMaisNativeWeb()
+      maisNativeWeb.value = { kind: 'unavailable', reason: 'account-changed' }
+    }
+  }
+
+  async function refreshMaisNativeWeb(): Promise<void> {
+    resetMaisNativeWeb()
+    if (!nativeWebAuthMatchesStorage()) {
+      maisNativeWeb.value = { kind: 'unavailable', reason: 'account-changed' }
+      return
+    }
+    if (!currentUser.value || authRequiresLogin.value) {
+      maisNativeWeb.value = { kind: 'unavailable', reason: 'signin' }
+      return
+    }
+    const endpoint = maisNativeWebEndpoint(hubBaseUrl.value)
+    if (!endpoint) {
+      maisNativeWeb.value = { kind: 'unavailable', reason: 'cross-origin' }
+      return
+    }
+    const request = nativeWebRequest = new AbortController()
+    try {
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(10_000)])
+      const result = await fetchMaisNativeWeb(endpoint, signal)
+      if (nativeWebRequest === request && !request.signal.aborted) {
+        maisNativeWeb.value = nativeWebAuthMatchesStorage() ? result : { kind: 'unavailable', reason: 'account-changed' }
+      }
+    } catch {
+      if (nativeWebRequest === request && !request.signal.aborted) maisNativeWeb.value = { kind: 'error' }
+    } finally {
+      if (nativeWebRequest === request) nativeWebRequest = undefined
+    }
+  }
+
   async function connectHub(options?: { baseUrl?: string; token?: string }): Promise<void> {
+    const epoch = ++hubConnectEpoch
+    resetMaisNativeWeb()
     if (options?.baseUrl !== undefined && options.baseUrl !== hubBaseUrl.value) {
       offlineNotifiedNodeIds.clear()
       dismissOfflineNotice()
@@ -881,13 +951,14 @@ export const useHubStore = defineStore('hub', () => {
     client.updateConfig({ baseUrl: hubBaseUrl.value, token: webToken.value })
     try {
       const authStatus = await client.fetchAuthStatus()
-      if (homeRedirectNotice.value) return
+      if (epoch !== hubConnectEpoch || homeRedirectNotice.value) return
       authChecked.value = true
       userAuthEnabled.value = authStatus.userAuthEnabled
       hasUsers.value = authStatus.hasUsers
       if (authStatus.userAuthEnabled && !authStatus.user && !webToken.value) {
         hubConnected.value = false
         handleAuthExpired()
+        void refreshMaisNativeWeb()
         return
       }
 
@@ -896,12 +967,13 @@ export const useHubStore = defineStore('hub', () => {
       }
       currentUser.value = authStatus.user
       authRequiresLogin.value = false
+      void refreshMaisNativeWeb()
       if (authStatus.user) void refreshMaisBotSessions()
       const [nodeList, sessionRes] = await Promise.all([
         client.fetchNodes(),
         client.fetchSessions(),
       ])
-      if (homeRedirectNotice.value) return
+      if (epoch !== hubConnectEpoch || homeRedirectNotice.value) return
       applyNodeList(nodeList)
       sessionsMap.value.clear()
       for (const s of sessionRes.items) {
@@ -913,6 +985,8 @@ export const useHubStore = defineStore('hub', () => {
         hubConnected.value = connected
       }, handleUnexpectedDisconnect)
     } catch (error) {
+      if (epoch !== hubConnectEpoch) return
+      if (maisNativeWeb.value.kind === 'pending' && !nativeWebRequest) maisNativeWeb.value = { kind: 'error' }
       authChecked.value = true
       hubConnected.value = false
       const status = (error as { status?: number })?.status
@@ -1443,6 +1517,7 @@ export const useHubStore = defineStore('hub', () => {
   }
 
   function resetCoordinatorView(): void {
+    resetMaisNativeWeb()
     maisBotModelRequest?.abort()
     maisBotModelSaveRequest?.abort()
     maisBotModelRequest = maisBotModelSaveRequest = undefined
@@ -1477,6 +1552,7 @@ export const useHubStore = defineStore('hub', () => {
     coordinatorRunsError.value = undefined
     coordinatorCancelNotice.value = undefined
     coordinatorMessages.value = []
+    coordinatorRemoteMessages.value = []
     coordinatorDispatchedKeys.value.clear()
   }
 
@@ -1706,7 +1782,7 @@ export const useHubStore = defineStore('hub', () => {
     maisBotSendBusy.value = true
     const mentionName = displayLabel || target.label
     const id = ++coordinatorMessageSeq
-    coordinatorMessages.value.push({
+    coordinatorRemoteMessages.value.push({
       id: `coord-u-${id}`,
       role: 'user',
       text: trimmed,
@@ -1749,7 +1825,7 @@ export const useHubStore = defineStore('hub', () => {
       }
       if (controller.signal.aborted) return
       if (accepted) {
-        coordinatorMessages.value.push({
+        coordinatorRemoteMessages.value.push({
           id: `coord-a-${id}`,
           role: 'assistant',
           badge: `已发送 · @${mentionName}`,
@@ -1759,7 +1835,7 @@ export const useHubStore = defineStore('hub', () => {
         })
         void refreshAll().catch(() => undefined)
       } else {
-        coordinatorMessages.value.push({
+        coordinatorRemoteMessages.value.push({
           id: `coord-e-${id}`,
           role: 'assistant',
           badge: '未确认',
@@ -1771,7 +1847,7 @@ export const useHubStore = defineStore('hub', () => {
     } catch (error) {
       if (!controller.signal.aborted) {
         const msg = error instanceof Error ? error.message : String(error)
-        coordinatorMessages.value.push({
+        coordinatorRemoteMessages.value.push({
           id: `coord-e-${id}`,
           role: 'assistant',
           badge: '发送失败',
@@ -1820,6 +1896,10 @@ export const useHubStore = defineStore('hub', () => {
     showOfflineNotice,
     homeRedirectNotice,
     coordinatorMessages,
+    coordinatorRemoteMessages,
+    mainChatMessages,
+    nativeChat,
+    sendNativeMainMessage: (text: string) => nativeChat.submit(text, newCoordinatorRequestId()),
     coordinatorBusy,
     coordinatorTasks,
     coordinatorTasksLoading,
@@ -1878,6 +1958,8 @@ export const useHubStore = defineStore('hub', () => {
     refreshMaisBotSessions,
     sendMaisBotSessionMessage,
     sendCoordinatorDispatch,
+    maisNativeWeb,
+    refreshMaisNativeWeb,
     maisBotModelConfig,
     maisBotModelError,
     maisBotModelSaving,

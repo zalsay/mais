@@ -96,7 +96,8 @@ export class Coordinator {
     openMain: (owner: string, tools: CoordinatorTools, signal: AbortSignal, restore?: string, model?: string) => Promise<CoordinatorMain>
     models?: readonly MaisBotModel[]
     defaultModel?: string
-    loadModelCatalog?: () => Promise<ModelCatalog>
+    mainSessionForOwner?: (owner: string) => string | undefined
+    loadModelCatalog?: (owner: string) => Promise<ModelCatalog | undefined>
     nativeSettingsUrl?: string
     policy?: CoordinatorConfig['policy']
   }) {}
@@ -109,7 +110,7 @@ export class Coordinator {
       if (this.conversations.size >= 8) throw new CoordinatorError(503, '主 Agent 会话已达容量上限。')
       const bindings = this.deps.journal?.bindings(owner)
       conversation = {
-        mainSessionId: bindings?.mainSessionId,
+        mainSessionId: this.deps.mainSessionForOwner?.(owner) ?? bindings?.mainSessionId,
         children: new Map(bindings?.children.map(child => [JSON.stringify([child.serverId, child.thread]), child.sessionId])),
         attached: new Map(), busyChildren: new Set(),
       }
@@ -143,7 +144,7 @@ export class Coordinator {
 
   status(owner: string, requestId?: string): CoordinatorStatus {
     const conversation = this.conversations.get(owner)
-    const sessionId = conversation?.mainSessionId ?? this.deps.journal?.bindings(owner).mainSessionId
+    const sessionId = conversation?.mainSessionId ?? this.deps.mainSessionForOwner?.(owner) ?? this.deps.journal?.bindings(owner).mainSessionId
     return {
       ...(sessionId ? { main: { sessionId, connected: conversation?.main?.isAlive() ?? false } } : {}),
       turns: this.deps.journal?.turns(owner, requestId) ?? [],
@@ -151,20 +152,20 @@ export class Coordinator {
     }
   }
 
-  private async readModelCatalog() {
-    try { return await this.deps.loadModelCatalog?.() }
+  private async readModelCatalog(owner: string) {
+    try { return await this.deps.loadModelCatalog?.(owner) }
     catch { throw new CoordinatorError(503, '暂时无法从 Mais Bot 专用 DSH 读取模型列表，请稍后刷新。') }
   }
 
   async modelConfig(owner: string): Promise<MaisBotModelConfig> {
-    return this.modelConfigSnapshot(owner, await this.readModelCatalog())
+    return this.modelConfigSnapshot(owner, await this.readModelCatalog(owner))
   }
 
   private modelConfigSnapshot(owner: string, native?: ModelCatalog): MaisBotModelConfig {
     const state = this.conversations.get(owner)
     const journal = this.deps.journal
     const prefs = journal?.botModelPreferences(owner)
-    const sessionExists = Boolean(state?.mainSessionId ?? journal?.bindings(owner).mainSessionId)
+    const sessionExists = Boolean(state?.mainSessionId ?? this.deps.mainSessionForOwner?.(owner) ?? journal?.bindings(owner).mainSessionId)
     const main = state?.main?.isAlive() ? state.main : undefined
     const live = main?.modelState?.()
     const sessionConnected = Boolean(main)
@@ -194,7 +195,7 @@ export class Coordinator {
   async updateModelConfig(owner: string, update: MaisBotModelUpdate): Promise<MaisBotModelConfig> {
     const journal = this.deps.journal
     if (!journal || this.lifetime.signal.aborted) throw new CoordinatorError(503, 'Mais Bot 模型配置暂不可用。')
-    const native = await this.readModelCatalog()
+    const native = await this.readModelCatalog(owner)
     if (this.lifetime.signal.aborted) throw new CoordinatorError(503, 'Mais Bot 模型配置暂不可用。')
     const config = this.modelConfigSnapshot(owner, native)
     if (config.busy) throw new CoordinatorError(409, 'Mais Bot 正在处理消息或切换模型，请稍后重试。')

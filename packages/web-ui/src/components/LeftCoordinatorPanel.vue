@@ -4,6 +4,7 @@ import type { CoordinatorExecutionStatus, MaisScheduleOutcome, MaisScheduleStatu
 import CoordinatorRunList from './CoordinatorRunList.vue'
 import BotIcon from './BotIcon.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
+import MaisNativeChatEntry from './MaisNativeChatEntry.vue'
 import StudioSelect from './StudioSelect.vue'
 import { formatCoordinatorThinkingLabel } from '../utils/botWorkspace.js'
 import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
@@ -18,6 +19,10 @@ const props = withDefaults(defineProps<{ mobileOpen: boolean; desktopOpen?: bool
 const emit = defineEmits<{ close: []; openSession: [] }>()
 
 const store = useHubStore()
+const legacyMainChat = computed(() => store.maisNativeWeb.kind === 'legacy')
+const nativeMainChat = computed(() => store.maisNativeWeb.kind === 'native')
+const mainChatAvailable = computed(() => legacyMainChat.value || nativeMainChat.value)
+let pagingMainHistory = false
 const inputText = ref('')
 const taskReference = ref<MaisTask>()
 const view = ref<'chat' | 'tasks' | 'runs' | 'schedules'>('chat')
@@ -54,10 +59,12 @@ function selectView(id: typeof view.value): void {
 }
 
 async function askAboutTask(task: MaisTask): Promise<void> {
-  taskReference.value = task
+  taskReference.value = legacyMainChat.value ? task : undefined
   view.value = 'chat'
-  await nextTick()
-  composer.value?.focus()
+  if (mainChatAvailable.value) {
+    await nextTick()
+    composer.value?.focus()
+  }
 }
 
 watch(() => props.expanded, expanded => {
@@ -366,11 +373,13 @@ const runningWorkCards = computed(() =>
 )
 
 const coordinatorThinkingActive = computed(() =>
-  store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
+  nativeMainChat.value ? store.nativeChat.running || store.nativeChat.submitting :
+    store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
 )
 
 const coordinatorThinkingLabel = computed(() =>
-  formatCoordinatorThinkingLabel(store.sessions, store.coordinatorDispatchedKeys, store.coordinatorCancelNotice),
+  nativeMainChat.value ? (store.nativeChat.cancelRequested ? '已请求停止' : store.nativeChat.submitting ? '正在发送…' : 'Mais Bot 正在处理…') :
+    formatCoordinatorThinkingLabel(store.sessions, store.coordinatorDispatchedKeys, store.coordinatorCancelNotice),
 )
 
 function agentLabel(s: HubSessionView): string {
@@ -393,7 +402,7 @@ const submitDisabled = computed(() => {
   if (selectedAgent.value) {
     return store.maisBotSendBusy || !selectedAgent.value.online || !selectedAgent.value.canSend
   }
-  return store.coordinatorBusy || store.maisBotModelSaving
+  return nativeMainChat.value ? !store.nativeChat.canSubmit : !legacyMainChat.value || store.coordinatorBusy || store.maisBotModelSaving
 })
 
 function submitDispatch(): void {
@@ -408,15 +417,34 @@ function submitDispatch(): void {
     void store.sendMaisBotSessionMessage(target, val, target.displayName)
     return
   }
-  if (store.coordinatorBusy || store.maisBotModelSaving) return
+  if (submitDisabled.value) return
+  if (nativeMainChat.value) {
+    inputText.value = ''
+    taskReference.value = undefined
+    void store.sendNativeMainMessage(val)
+    return
+  }
   const taskId = taskReference.value?.taskId
   inputText.value = ''
   taskReference.value = undefined
   void store.sendCoordinatorDispatch(taskId ? `任务板任务 ID：${taskId}\n${val}` : val)
 }
 
-watch(() => [store.coordinatorMessages.length, store.coordinatorMessages.at(-1)?.text], () => {
-  if (threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight
+async function loadMainHistory(): Promise<void> {
+  const pane = threadEl.value
+  if (!pane || pagingMainHistory) return
+  const previous = pane.scrollHeight - pane.scrollTop
+  pagingMainHistory = true
+  try {
+    if (await store.nativeChat.loadOlder()) {
+      await nextTick()
+      if (threadEl.value === pane) pane.scrollTop = pane.scrollHeight - previous
+    }
+  } finally { pagingMainHistory = false }
+}
+
+watch(() => [store.mainChatMessages.length, store.mainChatMessages.at(-1)?.text], () => {
+  if (!pagingMainHistory && threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight
 }, { flush: 'post' })
 
 defineExpose({
@@ -463,7 +491,7 @@ defineExpose({
         </div>
         <p v-if="task.details" class="whitespace-pre-wrap text-xs text-studio-muted">{{ task.details }}</p>
         <CoordinatorRunList :runs="task.runs" @open-session="openSession" />
-        <button type="button" class="mobile-tap rounded-md px-2 text-xs text-studio-accent hover:bg-studio-accent-soft" @click="askAboutTask(task)">与 Bot 讨论此任务</button>
+        <button type="button" class="mobile-tap rounded-md px-2 text-xs text-studio-accent hover:bg-studio-accent-soft" @click="askAboutTask(task)">{{ legacyMainChat ? '与 Bot 讨论此任务' : '前往主 Bot' }}</button>
       </article>
     </div>
 
@@ -508,9 +536,13 @@ defineExpose({
       </article>
     </div>
 
+    <MaisNativeChatEntry v-else-if="!mainChatAvailable" :state="store.maisNativeWeb" @retry="store.refreshMaisNativeWeb()" />
+
     <div v-else ref="threadEl" class="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain p-4 [overflow-wrap:anywhere]"
       :class="expanded ? 'w-full max-w-4xl self-center' : undefined">
-      <div v-if="store.coordinatorMessages.length === 0 && !store.coordinatorBusy" class="my-auto flex flex-col gap-2 py-4">
+      <button v-if="nativeMainChat && store.nativeChat.hasMore" type="button" class="mobile-tap self-center rounded-md px-3 py-1 text-xs text-studio-accent" :disabled="store.nativeChat.loadingOlder" @click="loadMainHistory">{{ store.nativeChat.loadingOlder ? '正在读取…' : '加载更早记录' }}</button>
+                <p v-if="nativeMainChat && !store.nativeChat.loaded && !store.nativeChat.syncNotice" role="status" class="text-sm text-studio-muted">正在读取主 Bot 会话…</p>
+      <div v-if="legacyMainChat && store.mainChatMessages.length === 0 && !store.coordinatorBusy" class="my-auto flex flex-col gap-2 py-4">
         <div class="space-y-2">
           <p class="text-[11px] font-semibold uppercase tracking-[0.16em] text-studio-muted">快速开始</p>
           <button v-for="prompt in quickStarts" :key="prompt" type="button" class="mobile-tap block w-full rounded-xl border border-studio-border bg-studio-panel/60 px-3 py-2.5 text-left text-xs text-studio-muted transition-colors hover:border-studio-accent/50 hover:text-studio-ink" @click="useQuickStart(prompt)">
@@ -518,7 +550,7 @@ defineExpose({
           </button>
         </div>
       </div>
-      <template v-for="msg in store.coordinatorMessages" :key="msg.id">
+      <template v-for="msg in store.mainChatMessages" :key="msg.id">
         <div
           v-if="msg.role === 'user'"
           class="self-end max-w-[85%] bg-studio-bg border border-studio-border rounded-xl px-3.5 py-2.5 text-sm text-studio-ink whitespace-pre-wrap"
@@ -564,11 +596,11 @@ defineExpose({
       <div v-if="coordinatorThinkingActive" class="flex items-center justify-between gap-2 pt-1">
         <MaisBotThinkingPill :label="coordinatorThinkingLabel" />
         <button
-          v-if="store.coordinatorActiveId"
+          v-if="nativeMainChat ? store.nativeChat.running : store.coordinatorActiveId"
           type="button"
           class="mobile-tap shrink-0 px-2 text-xs text-studio-accent disabled:opacity-40"
-          :disabled="Boolean(store.coordinatorCancelNotice)"
-          @click="store.cancelCoordinatorTurn()"
+          :disabled="nativeMainChat ? store.nativeChat.cancelling || store.nativeChat.cancelRequested : Boolean(store.coordinatorCancelNotice)"
+          @click="nativeMainChat ? store.nativeChat.cancel() : store.cancelCoordinatorTurn()"
         >
           请求取消
         </button>
@@ -705,15 +737,22 @@ defineExpose({
         <p v-if="mentionError" role="alert" class="mt-1 text-[11px] text-rose-400">{{ mentionError }}</p>
       </div>
 
-      <p v-if="!selectedAgent && store.currentUser && (modelSelectError || store.maisBotModelError)" role="status" class="mb-1.5 text-xs text-amber-300">
+      <p v-if="legacyMainChat && !selectedAgent && store.currentUser && (modelSelectError || store.maisBotModelError)" role="status" class="mb-1.5 text-xs text-amber-300">
         {{ modelSelectError || store.maisBotModelError }}
       </p>
 
-      <div v-if="taskReference && !selectedAgent" class="mb-1.5 flex items-center justify-between gap-2 text-xs text-studio-muted">
+      <div v-if="legacyMainChat && taskReference && !selectedAgent" class="mb-1.5 flex items-center justify-between gap-2 text-xs text-studio-muted">
         <span class="truncate">关联任务：{{ taskReference.title }}</span>
         <button type="button" class="mobile-tap shrink-0 px-2 text-studio-accent" @click="taskReference = undefined">移除</button>
       </div>
-      <div class="rounded-xl border border-studio-border aurora-surface p-2.5 flex items-center gap-2 focus-within:border-studio-accent transition-colors">
+      <p v-if="nativeMainChat && !selectedAgent && (store.nativeChat.syncNotice || store.nativeChat.actionNotice)" role="status" class="mb-1.5 text-xs text-amber-300">
+        {{ store.nativeChat.actionNotice || store.nativeChat.syncNotice }}
+        <button v-if="store.nativeChat.syncNotice" type="button" class="mobile-tap px-2 text-studio-accent" @click="store.nativeChat.retryConnection()">重新连接</button>
+      </p>
+      <button v-if="!mainChatAvailable && !selectedAgent" type="button"
+        class="mobile-tap rounded-lg px-2 py-1.5 text-xs font-semibold text-studio-accent hover:bg-studio-accent-soft"
+        :aria-expanded="mentionMenuOpen" @click="toggleMentionMenu" @keydown="handleComposerKeydown">@ 选择 Agent</button>
+      <div v-else class="rounded-xl border border-studio-border aurora-surface p-2.5 flex items-center gap-2 focus-within:border-studio-accent transition-colors">
         <button
           type="button"
           aria-label="@ 已加入 Mais Bot 的 Agent"
@@ -741,7 +780,7 @@ defineExpose({
           @keydown="handleComposerKeydown"
         />
         <StudioSelect
-          v-if="!selectedAgent && store.currentUser"
+          v-if="legacyMainChat && !selectedAgent && store.currentUser"
           aria-label="Mais Bot 模型选择"
           variant="icon"
           icon="auto_awesome"
