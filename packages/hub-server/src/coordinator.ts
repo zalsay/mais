@@ -25,8 +25,19 @@ type BatchResult = { ok: true; result: DelegationResult } | { ok: false; message
 /** One native-session tool call may outlive a browser request, but not indefinitely. */
 const NATIVE_DELEGATION_TIMEOUT_MS = 10 * 60_000
 
+/** One session explicitly joined into Mais Bot; distinct from an ACP execution worker. */
+export interface MaisBotSummary {
+  readonly shareId: string
+  readonly label: string
+  readonly serverId: string
+  readonly sessionId: string
+  readonly online: boolean
+  readonly canSend: boolean
+}
+
 export interface CoordinatorTools {
   list(): { id: string; name: string; online: boolean }[]
+  listBots(): MaisBotSummary[]
   listChildren(): { serverId: string; thread: string }[]
   listTasks(status?: MaisTaskStatus): MaisTask[]
   createTask(input: { title: string; details?: string }): MaisTask
@@ -100,6 +111,7 @@ export class Coordinator {
     models?: readonly MaisBotModel[]
     defaultModel?: string
     mainSessionForOwner?: (owner: string) => string | undefined
+    listBots?: (owner: string) => MaisBotSummary[]
     loadModelCatalog?: (owner: string) => Promise<ModelCatalog | undefined>
     nativeSettingsUrl?: string
     policy?: CoordinatorConfig['policy']
@@ -276,6 +288,7 @@ export class Coordinator {
         }
         const main = await this.deps.openMain(owner, {
           list: () => this.deps.list?.() ?? [],
+          listBots: () => this.deps.listBots?.(owner) ?? [],
           listChildren: () => Array.from(conversation.children.keys(), key => {
             const [serverId, thread] = JSON.parse(key) as [string, string]
             return { serverId, thread }

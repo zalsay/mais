@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import type { CoordinatorConfig } from './config.js'
-import type { Coordinator, CoordinatorTools } from './coordinator.js'
+import type { Coordinator, CoordinatorTools, MaisBotSummary } from './coordinator.js'
 import { registerMaisTools, workerRoster } from './mais-tools.js'
 import type { createNativeWebAccess } from './native-web-access.js'
 
@@ -25,6 +25,7 @@ export function registerNativeToolsRoutes(app: FastifyInstance, deps: {
   readonly coordinator: Coordinator | undefined
   readonly identity: (request: FastifyRequest) => string | undefined
   readonly config: CoordinatorConfig | undefined
+  readonly joinedBots: { list(owner: string): MaisBotSummary[] }
 }): void {
   const seen = new Map<string, { lastSeen: number }>()
   const roster = workerRoster(deps.config)
@@ -39,6 +40,7 @@ export function registerNativeToolsRoutes(app: FastifyInstance, deps: {
     const signal = AbortSignal.timeout(TOOL_TIMEOUT_MS)
     const tools: CoordinatorTools = {
       list: () => coordinator.listWorkers(),
+      listBots: () => deps.joinedBots.list(owner),
       listChildren: () => coordinator.listChildren(owner),
       listTasks: status => coordinator.listTasks(owner, status),
       createTask: input => coordinator.createTask(owner, input),

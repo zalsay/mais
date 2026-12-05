@@ -4,6 +4,7 @@ import { extractBearerToken, sha256Hex, verifyTokenAgainstDigests } from '@dsh-h
 import { z } from 'zod'
 import { BotDispatchLedger, type DispatchReceipt } from './bot-dispatch-ledger.js'
 import type { BotSessionGrant, HubServerConfig } from './config.js'
+import type { MaisBotSummary } from './coordinator.js'
 import type { NodeRegistry } from './node-registry.js'
 import { untilAbort } from './until-abort.js'
 
@@ -63,8 +64,23 @@ interface SessionRoster {
   readonly manageFromWeb?: boolean
 }
 
+/** Sessions the user joined into the built-in Mais Bot; the source of truth for "my Bots". */
+export function joinedBotsFor(ledger: BotDispatchLedger | undefined, registry: NodeRegistry, owner: string): MaisBotSummary[] {
+  if (!ledger) return []
+  return ledger.listGrants(`${builtinPrefix}${sha256Hex(owner)}`)
+    .filter(grant => active(grant) && (grant.canRead !== false || grant.canSend === true))
+    .map(grant => ({
+      shareId: grant.shareId,
+      label: grant.label ?? grant.sessionId,
+      serverId: grant.serverId,
+      sessionId: grant.sessionId,
+      online: Boolean(registry.getConnection(grant.serverId)),
+      canSend: grant.canSend === true,
+    }))
+}
+
 export async function registerBotSessionRoutes(app: FastifyInstance, config: HubServerConfig, registry: NodeRegistry,
-  authorizeOwner: OwnerAuthorizer): Promise<void> {
+  authorizeOwner: OwnerAuthorizer, publishRoster?: (list: (owner: string) => MaisBotSummary[]) => void): Promise<void> {
   const bots = access.parse(config.botSessionAccess ?? [])
   if (bots.length && !config.usersFile?.trim() && config.webTokenDigests.length === 0) {
     throw new Error('Bot session access requires authentication on the Hub web/API endpoints')
@@ -107,6 +123,8 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     const current = grants(bot).find(item => item.shareId === grant.shareId && item.serverId === grant.serverId && item.sessionId === grant.sessionId)
     return Boolean(current && active(current) && (action === 'read' ? current.canRead !== false : current.canSend === true))
   }
+
+  publishRoster?.(owner => joinedBotsFor(ledger, registry, owner))
 
   function serializeGrant(grant: BotSessionGrant) {
     return {

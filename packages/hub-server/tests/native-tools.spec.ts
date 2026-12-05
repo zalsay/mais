@@ -2,6 +2,10 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
+import { sha256Hex } from '@dsh-hub/protocol'
+import { BotDispatchLedger } from '../src/bot-dispatch-ledger.js'
+import { joinedBotsFor } from '../src/bot-session-access.js'
+import type { NodeRegistry } from '../src/node-registry.js'
 import { resolveHubConfig, startHubServer, UserStore } from '../src/index.js'
 
 const aliceTools = 'alice-tools-token-'.padEnd(48, 'a')
@@ -54,10 +58,12 @@ it('exposes owner-scoped Mais tools to the native DSH instance and rejects every
     expect(init.body.result.protocolVersion).toBeTruthy()
     const list = await rpc(aliceTools, { method: 'tools/list', params: {} }, 2)
     const names = list.body.result.tools.map((tool: { name: string }) => tool.name)
-    for (const name of ['list_workers', 'delegate', 'delegate_many', 'handoff', 'list_children',
+    for (const name of ['list_bots', 'list_workers', 'delegate', 'delegate_many', 'handoff', 'list_children',
       'list_tasks', 'create_task', 'update_task', 'list_schedules', 'create_schedule', 'cancel_schedule',
       'remember', 'recall', 'forget']) expect(names).toContain(name)
     expect(names).not.toContain('send_message')
+    const workerTool = list.body.result.tools.find((tool: { name: string }) => tool.name === 'list_workers')
+    expect(workerTool.description).toContain('NOT a Bot')
     const call = async (token: string, name: string, args: object, id: number) => {
       const result = await rpc(token, { method: 'tools/call', params: { name, arguments: args } }, id)
       expect(result.status).toBe(200)
@@ -65,6 +71,7 @@ it('exposes owner-scoped Mais tools to the native DSH instance and rejects every
       expect(payload.isError ?? false).toBe(false)
       return JSON.parse(payload.content[0].text)
     }
+    expect((await call(aliceTools, 'list_bots', {}, 11)).bots).toEqual([])
     expect((await call(aliceTools, 'remember', { key: 'note', value: 'alice-only' }, 3)).value).toBe('alice-only')
     expect((await call(aliceTools, 'recall', { key: 'note' }, 4)).entries[0].value).toBe('alice-only')
     expect((await call(bobTools, 'recall', { key: 'note' }, 5)).entries).toEqual([])
@@ -85,5 +92,28 @@ it('exposes owner-scoped Mais tools to the native DSH instance and rejects every
     await hub.close()
     await rm(work, { recursive: true, force: true })
     vi.unstubAllEnvs()
+  }
+})
+
+it('lists only sessions explicitly joined into Mais Bot, never execution workers', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'mais-joined-bots-'))
+  const ledger = await BotDispatchLedger.open(join(work, 'ledger.sqlite'))
+  const registry = { getConnection: (serverId: string) => serverId === 'node-online' ? {} : undefined } as unknown as NodeRegistry
+  try {
+    const owner = JSON.stringify(['alice', '2026-12-04T12:00:00.000Z'])
+    const botId = `mais_builtin:${sha256Hex(owner)}`
+    ledger.saveGrant(botId, { serverId: 'node-online', sessionId: 'session-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }, '研究助手', true)
+    ledger.saveGrant(botId, { serverId: 'node-offline', sessionId: 'session-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }, '写作助手', false)
+    expect(joinedBotsFor(ledger, registry, owner)).toEqual([
+      { shareId: expect.any(String), label: '研究助手', serverId: 'node-online',
+        sessionId: 'session-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', online: true, canSend: true },
+      { shareId: expect.any(String), label: '写作助手', serverId: 'node-offline',
+        sessionId: 'session-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', online: false, canSend: false },
+    ])
+    expect(joinedBotsFor(ledger, registry, JSON.stringify(['bob', '2026-12-04T12:00:00.000Z']))).toEqual([])
+    expect(joinedBotsFor(undefined, registry, owner)).toEqual([])
+  } finally {
+    ledger.close()
+    await rm(work, { recursive: true, force: true })
   }
 })

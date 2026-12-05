@@ -37,12 +37,16 @@ export function registerMaisTools(mcp: McpServer, tools: CoordinatorTools, roste
     try { return { content: [{ type: 'text' as const, text: JSON.stringify(await run()) }] } }
     catch (error) { return { isError: true, content: [{ type: 'text' as const, text: error instanceof Error ? error.message : 'Mais 操作失败' }] } }
   }
+  mcp.registerTool('list_bots', {
+    description: 'List the sessions/agents the user explicitly joined into Mais Bot. These are the user’s Bots. A worker returned by list_workers is a remote execution server, not a Bot. Read-only.',
+    annotations: { readOnlyHint: true },
+  }, async () => resultOf(() => ({ bots: tools.listBots() })))
   mcp.registerTool('list_workers', {
-    description: 'List the only allowed ACP workers and their worker IDs. This does not dispatch work.',
+    description: 'List remote ACP execution nodes (servers) with their worker IDs for delegate. A worker is a server, NOT a Bot; use list_bots for the user’s Bots. This does not dispatch work.',
     annotations: { readOnlyHint: true },
   }, async () => resultOf(() => tools.list().map(({ id, name, online }) => ({ workerId: rosterIds.get(id), name, online }))))
   mcp.registerTool('list_children', {
-    description: 'List this conversation’s existing child threads and their worker IDs. No session is created.',
+    description: 'List this conversation’s existing delegated child threads. These are task sessions, not the user’s Bots (use list_bots). No session is created.',
     annotations: { readOnlyHint: true },
   }, async () => resultOf(() => tools.listChildren().flatMap(({ serverId, thread }) => {
     const workerId = rosterIds.get(serverId)

@@ -10,7 +10,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod'
 import { MAIS_TASK_STATUSES, type MaisBotModel } from '@dsh-hub/protocol'
 import type { CoordinatorConfig } from './config.js'
-import { Coordinator, CoordinatorCancelledError, CoordinatorContextError, CoordinatorError, CoordinatorExecutionError, type CoordinatorMain, type CoordinatorTools } from './coordinator.js'
+import { Coordinator, CoordinatorCancelledError, CoordinatorContextError, CoordinatorError, CoordinatorExecutionError, type CoordinatorMain, type CoordinatorTools, type MaisBotSummary } from './coordinator.js'
 import { CoordinatorJournal, MAIS_MEMORY_KEY, MAX_SCHEDULE_INTERVAL, MIN_SCHEDULE_INTERVAL } from './coordinator-journal.js'
 import { AcpPromptStoppedError } from './node-connection.js'
 import type { createNativeWebAccess } from './native-web-access.js'
@@ -193,7 +193,7 @@ async function openMain(config: CoordinatorConfig, tools: CoordinatorTools, rost
   }
 }
 
-export async function createCoordinator(config: CoordinatorConfig, registry: NodeRegistry, nativeWeb?: ReturnType<typeof createNativeWebAccess>): Promise<{ coordinator: Coordinator; journal?: CoordinatorJournal }> {
+export async function createCoordinator(config: CoordinatorConfig, registry: NodeRegistry, nativeWeb?: ReturnType<typeof createNativeWebAccess>, joinedBots?: { list(owner: string): MaisBotSummary[] }): Promise<{ coordinator: Coordinator; journal?: CoordinatorJournal }> {
   const transport = config.transport ?? 'acp'
   if (!isAbsolute(config.cwd) || !config.workers.length) throw new Error('Invalid coordinator options')
   if (transport === 'acp' && !config.command?.trim()) throw new Error('ACP coordinator command is required')
@@ -241,6 +241,7 @@ export async function createCoordinator(config: CoordinatorConfig, registry: Nod
     policy: { ...config.policy, maxDelegationsPerTurn, maxChildren },
     models: nativeDshConfig ? undefined : catalog.data, defaultModel: config.model, nativeSettingsUrl: config.dshNative?.settingsUrl,
     mainSessionForOwner: owner => nativeWeb?.runtime(owner)?.sessionId,
+    listBots: owner => joinedBots?.list(owner) ?? [],
     loadModelCatalog: async owner => {
       const runtime = nativeWeb?.runtime(owner) ?? nativeDshConfig
       return runtime ? await loadDshNativeModels(runtime) : undefined

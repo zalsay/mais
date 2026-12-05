@@ -19,9 +19,9 @@ import {
   type WebSocketLike,
 } from '@dsh-hub/protocol'
 import { ApiKeyStore, type VerifiedApiKeyPrincipal } from './api-key-store.js'
-import { registerBotSessionRoutes } from './bot-session-access.js'
+import { joinedBotsFor, registerBotSessionRoutes } from './bot-session-access.js'
 import type { HubServerConfig } from './config.js'
-import { CoordinatorContextError, CoordinatorError } from './coordinator.js'
+import { CoordinatorContextError, CoordinatorError, type MaisBotSummary } from './coordinator.js'
 import { MAIS_MEMORY_KEY } from './coordinator-journal.js'
 import { createCoordinator } from './coordinator-runtime.js'
 import { MaisScheduler } from './mais-scheduler.js'
@@ -238,7 +238,9 @@ export async function buildHubApp(
   readonly apiKeyStore: ApiKeyStore
 }> {
   const nativeWeb = createNativeWebAccess(config)
-  const coordination = config.coordinator ? await createCoordinator(config.coordinator, registry, nativeWeb) : undefined
+  // Filled in when the Bot-session routes open their ledger; tools read it lazily.
+  const joinedBots = { list: (_owner: string): MaisBotSummary[] => [] }
+  const coordination = config.coordinator ? await createCoordinator(config.coordinator, registry, nativeWeb, joinedBots) : undefined
   const coordinator = coordination?.coordinator
   const userStore = new UserStore(config.usersFile)
   const apiKeyStore = new ApiKeyStore(config.apiKeysFile)
@@ -330,7 +332,7 @@ export async function buildHubApp(
 
   registerNativeChatRoutes(app, nativeWebIdentity, owner => nativeWeb?.runtime(owner))
   registerNativeToolsRoutes(app, {
-    nativeWeb, coordinator, identity: nativeWebIdentity, config: config.coordinator,
+    nativeWeb, coordinator, identity: nativeWebIdentity, config: config.coordinator, joinedBots,
   })
 
   app.get('/_mais_internal/native-web', async (request, reply) => {
@@ -812,7 +814,7 @@ export async function buildHubApp(
 
   // ---- Unified Web UI endpoints ----
 
-  await registerBotSessionRoutes(app, config, registry, personalOwner)
+  await registerBotSessionRoutes(app, config, registry, personalOwner, list => { joinedBots.list = list })
 
   app.get('/api/nodes', async (request, reply) => {
     if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
