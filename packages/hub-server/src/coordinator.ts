@@ -22,6 +22,9 @@ interface Delegation {
 type DelegationResult = { sessionId: string; text: string }
 type BatchResult = { ok: true; result: DelegationResult } | { ok: false; message: string }
 
+/** One native-session tool call may outlive a browser request, but not indefinitely. */
+const NATIVE_DELEGATION_TIMEOUT_MS = 10 * 60_000
+
 export interface CoordinatorTools {
   list(): { id: string; name: string; online: boolean }[]
   listChildren(): { serverId: string; thread: string }[]
@@ -105,16 +108,7 @@ export class Coordinator {
   start(owner: string, text: string, emit: Turn['emit'], signal?: AbortSignal, requestId: string = randomUUID()): Promise<void> {
     if (this.lifetime.signal.aborted) throw new CoordinatorError(503, '主 Agent 服务正在关闭。')
     if (this.modelChanges.has(owner)) throw new CoordinatorError(409, 'Mais Bot 正在切换模型。')
-    let conversation = this.conversations.get(owner)
-    if (!conversation) {
-      if (this.conversations.size >= 8) throw new CoordinatorError(503, '主 Agent 会话已达容量上限。')
-      const bindings = this.deps.journal?.bindings(owner)
-      conversation = {
-        mainSessionId: this.deps.mainSessionForOwner?.(owner) ?? bindings?.mainSessionId,
-        children: new Map(bindings?.children.map(child => [JSON.stringify([child.serverId, child.thread]), child.sessionId])),
-        attached: new Map(), busyChildren: new Set(),
-      }
-    }
+    let conversation = this.conversationFor(owner)
     if (conversation.turn) throw new CoordinatorError(409, '主 Agent 正在处理上一条消息。')
     if (conversation.main && !conversation.main.isAlive()) {
       if (!this.deps.journal) throw new CoordinatorError(503, '主 Agent 会话已断开，无法恢复原上下文。')
@@ -424,6 +418,110 @@ export class Coordinator {
     turn.pending.add(task)
     try { return await task }
     finally { turn.pending.delete(task); conversation.busyChildren.delete(key) }
+  }
+
+  private conversationFor(owner: string): Conversation {
+    let conversation = this.conversations.get(owner)
+    if (!conversation) {
+      if (this.conversations.size >= 8) throw new CoordinatorError(503, '主 Agent 会话已达容量上限。')
+      const bindings = this.deps.journal?.bindings(owner)
+      conversation = {
+        mainSessionId: this.deps.mainSessionForOwner?.(owner) ?? bindings?.mainSessionId,
+        children: new Map(bindings?.children.map(child => [JSON.stringify([child.serverId, child.thread]), child.sessionId])),
+        attached: new Map(), busyChildren: new Set(),
+      }
+      this.conversations.set(owner, conversation)
+    }
+    return conversation
+  }
+
+  private ledgerFor(feature: 'taskBoard' | 'memory' | 'schedules'): CoordinatorJournal {
+    if (!this.allows(feature)) throw new Error('Mais Bot 策略未启用此功能。')
+    if (!this.deps.journal) throw new Error('Mais 持久化账本未启用。')
+    return this.deps.journal
+  }
+
+  /** Owner-scoped tools for the native DSH main session; no chat turn is required. */
+  listWorkers(): { id: string; name: string; online: boolean }[] { return this.deps.list?.() ?? [] }
+
+  listChildren(owner: string): { serverId: string; thread: string }[] {
+    return [...this.conversationFor(owner).children.keys()].map(key => {
+      const [serverId, thread] = JSON.parse(key) as [string, string]
+      return { serverId, thread }
+    })
+  }
+
+  createTask(owner: string, input: { title: string; details?: string }): MaisTask {
+    return this.ledgerFor('taskBoard').createTask(owner, input)
+  }
+
+  updateTask(owner: string, input: { taskId: string; status?: MaisTaskStatus; title?: string; details?: string }): MaisTask {
+    return this.ledgerFor('taskBoard').updateTask(owner, input)
+  }
+
+  remember(owner: string, input: { key: string; value: string }): MaisMemoryEntry {
+    return this.ledgerFor('memory').remember(owner, input)
+  }
+
+  recall(owner: string, key?: string): MaisMemoryEntry[] {
+    return this.ledgerFor('memory').recallMemory(owner, key)
+  }
+
+  forget(owner: string, key: string): boolean {
+    return this.ledgerFor('memory').forgetMemory(owner, key)
+  }
+
+  listSchedules(owner: string): MaisSchedule[] {
+    return this.ledgerFor('schedules').listSchedules(owner)
+  }
+
+  createSchedule(owner: string, input: NewMaisSchedule): MaisSchedule {
+    return this.ledgerFor('schedules').createSchedule(owner, input)
+  }
+
+  cancelSchedule(owner: string, scheduleId: string): MaisSchedule {
+    const schedule = this.ledgerFor('schedules').cancelSchedule(owner, scheduleId)
+    if (!schedule) throw new Error('计划不存在或已结束。')
+    return schedule
+  }
+
+  private nativeTurn(owner: string, signal: AbortSignal, requestId = `native-${randomUUID()}`): { conversation: Conversation; turn: Turn } {
+    if (this.lifetime.signal.aborted) throw new CoordinatorError(503, '主 Agent 服务正在关闭。')
+    const conversation = this.conversationFor(owner)
+    if (conversation.turn) throw new CoordinatorError(409, '主 Agent 正在处理上一条消息。')
+    const controller = new AbortController()
+    const deadline = AbortSignal.timeout(NATIVE_DELEGATION_TIMEOUT_MS)
+    const hardSignal = AbortSignal.any([this.lifetime.signal, deadline, signal])
+    const turn: Turn = {
+      requestId, emit: () => {}, controller, deadline, hardSignal,
+      acceptingDelegates: true, delegates: 0, pending: new Set(),
+      signal: AbortSignal.any([hardSignal, controller.signal]),
+    }
+    conversation.turn = turn
+    return { conversation, turn }
+  }
+
+  private releaseNativeTurn(owner: string, conversation: Conversation): void {
+    conversation.turn = undefined
+    if (!conversation.mainSessionId) this.conversations.delete(owner)
+  }
+
+  async delegateOwner(owner: string, args: Delegation, signal: AbortSignal): Promise<DelegationResult> {
+    const { conversation } = this.nativeTurn(owner, signal)
+    try { return await this.delegate(owner, conversation, args) }
+    finally { this.releaseNativeTurn(owner, conversation) }
+  }
+
+  async handoffOwner(owner: string, args: Delegation & { taskId: string }, signal: AbortSignal): Promise<DelegationResult> {
+    const { conversation } = this.nativeTurn(owner, signal)
+    try { return await this.delegate(owner, conversation, args, 'handoff') }
+    finally { this.releaseNativeTurn(owner, conversation) }
+  }
+
+  async delegateManyOwner(owner: string, args: Delegation[], signal: AbortSignal): Promise<BatchResult[]> {
+    const { conversation } = this.nativeTurn(owner, signal)
+    try { return await this.delegateMany(owner, conversation, args) }
+    finally { this.releaseNativeTurn(owner, conversation) }
   }
 
   async close(): Promise<void> {

@@ -28,6 +28,7 @@ import { MaisScheduler } from './mais-scheduler.js'
 import { configureMaisWebhooks } from './mais-webhook.js'
 import type { AcpNodeConnection } from './node-connection.js'
 import { registerNativeChatRoutes } from './native-chat.js'
+import { registerNativeToolsRoutes } from './native-tools.js'
 import { createNativeWebAccess, nativeWebOwner } from './native-web-access.js'
 import { NodeRegistry } from './node-registry.js'
 import type { PersistedTrustedNodeRecord } from './node-store.js'
@@ -328,6 +329,9 @@ export async function buildHubApp(
   })
 
   registerNativeChatRoutes(app, nativeWebIdentity, owner => nativeWeb?.runtime(owner))
+  registerNativeToolsRoutes(app, {
+    nativeWeb, coordinator, identity: nativeWebIdentity, config: config.coordinator,
+  })
 
   app.get('/_mais_internal/native-web', async (request, reply) => {
     void reply.header('cache-control', 'no-store')

@@ -18,6 +18,8 @@ const schema = z.strictObject({
     origin: z.string(),
     tokenEnv: envName.optional(),
     tokenFile: z.string().refine(path => isAbsolute(path)).optional(),
+    /** Bearer token the account's own DSH instance uses for the Mais tool endpoint. */
+    toolsTokenEnv: envName.optional(),
   }).refine(row => Boolean(row.tokenEnv) !== Boolean(row.tokenFile), 'Specify exactly one token source')),
 })
 
@@ -65,7 +67,10 @@ export function createNativeWebAccess(config: HubServerConfig, env = process.env
   if (legacyOrigin) origins.add(legacyOrigin)
   if (legacyPort) ports.add(legacyPort)
   if (legacyToken) tokens.add(legacyToken)
-  const accounts = new Map<string, { routeId: string; mainSessionId: string; origin: string; token: string; readToken: () => string; client: DshNativeClient }>()
+  const accounts = new Map<string, {
+    routeId: string; mainSessionId: string; origin: string; token: string
+    readToken: () => string; toolsDigest?: Buffer; client: DshNativeClient
+  }>()
   const routes = new Map<string, string>()
   const sessions = new Set<string>()
   for (const account of options.accounts) {
@@ -81,11 +86,16 @@ export function createNativeWebAccess(config: HubServerConfig, env = process.env
     }
     const token = readToken()
     if (!token || token.length < 32) throw new Error('Mais native Web account token must be at least 32 characters')
+    const toolsToken = account.toolsTokenEnv ? env[account.toolsTokenEnv] : undefined
+    if (account.toolsTokenEnv && (!toolsToken || toolsToken.length < 32)) {
+      throw new Error('Mais native Web tool token must be at least 32 characters')
+    }
+    const toolsDigest = toolsToken === undefined ? undefined : digest(toolsToken)
     if (accounts.has(owner) || routes.has(account.routeId) || sessions.has(account.mainSessionId)
       || origins.has(origin) || ports.has(port) || tokens.has(token)) {
       throw new Error('Mais native Web requires distinct owners, routes, sessions, ports and credentials')
     }
-    accounts.set(owner, { routeId: account.routeId, mainSessionId: account.mainSessionId, origin, token, readToken,
+    accounts.set(owner, { routeId: account.routeId, mainSessionId: account.mainSessionId, origin, token, readToken, toolsDigest,
       client: new DshNativeClient({ baseUrl: origin, token, loginAuthority: publicOrigin.host }),
     })
     sessions.add(account.mainSessionId)
@@ -115,6 +125,16 @@ export function createNativeWebAccess(config: HubServerConfig, env = process.env
     },
     sessionId(owner: string, routeId: string) {
       return routes.get(routeId) === owner ? accounts.get(owner)?.mainSessionId : undefined
+    },
+    toolsConfigured: (owner: string) => accounts.get(owner)?.toolsDigest !== undefined,
+    toolsConfiguredAny: () => [...accounts.values()].some(account => account.toolsDigest !== undefined),
+    ownerForToolsToken(value: string | undefined) {
+      if (!value) return undefined
+      const candidate = digest(value)
+      for (const [owner, account] of accounts) {
+        if (account.toolsDigest && timingSafeEqual(account.toolsDigest, candidate)) return owner
+      }
+      return undefined
     },
     path(owner: string) {
       const account = accounts.get(owner)
