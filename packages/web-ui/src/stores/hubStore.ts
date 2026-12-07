@@ -1,6 +1,18 @@
 import { computed, onScopeDispose, reactive, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
-import type { ApiKeyInfo, CoordinatorStatus, HubDownlinkEvent, MaisSchedule, HubNodeInfo, HubSessionSummary, MaisTask, MaisBotModelConfig, MaisBotModelUpdate } from '@dsh-hub/protocol'
+import type {
+  ApiKeyInfo,
+  CoordinatorStatus,
+  HubDownlinkEvent,
+  MaisSchedule,
+  HubNodeInfo,
+  HubSessionSummary,
+  MaisTask,
+  MaisBotModelConfig,
+  MaisBotModelUpdate,
+  ReasoningEffort,
+} from '@dsh-hub/protocol'
+import { normalizeReasoningEffort } from '../utils/reasoningEffort.js'
 import {
   HubApiError,
   HubClient,
@@ -29,7 +41,7 @@ import type {
   TodoEntry,
 } from '../types.js'
 import { appendIdentifiedAcpText, applyAcpSessionUpdate } from '../utils/acpNotification.js'
-import { groupSessionsByTitle } from '../utils/sessionGroups.js'
+import { groupSessionsByTitle, isWorkspaceVisibleSession } from '../utils/sessionGroups.js'
 
 function sessionKey(serverId: string, sessionId: string): string {
   return `${serverId}::${sessionId}`
@@ -200,7 +212,6 @@ export function foldRawEventsToTimeline(
         messages[messages.length - 1] = activeAssistant
       }
     } else if (event.type === 'assistant/message') {
-      const target = ensureAssistant(event.seq, event.time)
       const msg = event.data['message'] as { content?: Array<{ type?: string; text?: string }> } | undefined
       let text = ''
       let reasoning = ''
@@ -208,13 +219,17 @@ export function foldRawEventsToTimeline(
         if (block.type === 'text' && block.text) text += block.text
         else if (block.type === 'reasoning' && block.text) reasoning += block.text
       }
-      activeAssistant = {
-        ...target,
-        text: text || target.text,
-        reasoning: reasoning || target.reasoning,
-        isStreaming: false,
+      const cleanText = text.trim() ? text : ''
+      if (cleanText || reasoning || activeAssistant) {
+        const target = ensureAssistant(event.seq, event.time)
+        activeAssistant = {
+          ...target,
+          text: cleanText || target.text,
+          reasoning: reasoning || target.reasoning,
+          isStreaming: false,
+        }
+        messages[messages.length - 1] = activeAssistant
       }
-      messages[messages.length - 1] = activeAssistant
     } else if (event.type === 'tool/call') {
       const target = ensureAssistant(event.seq, event.time)
       const toolCalls = [
@@ -357,9 +372,12 @@ export const useHubStore = defineStore('hub', () => {
       .sort((a, b) => b.updatedAt - a.updatedAt)
   })
 
+  // Keep internal sessions in the store for coordination, not in workspace lists.
+  const workspaceSessions = computed(() => sessions.value.filter(isWorkspaceVisibleSession))
+
   const searchedSessions = computed(() => {
     const q = searchQuery.value.trim().toLowerCase()
-    return sessions.value.filter((s) => {
+    return workspaceSessions.value.filter((s) => {
       if (serverFilter.value !== 'all' && s.serverId !== serverFilter.value) return false
       if (!q) return true
       return (
@@ -375,8 +393,7 @@ export const useHubStore = defineStore('hub', () => {
     statusFilter.value === 'all' || session.statusCategory === statusFilter.value,
   ))
 
-  // The home canvas is a title-oriented view. The raw `sessions` collection is
-  // intentionally kept intact for switching to and opening every session.
+  // The home canvas groups visible sessions by title.
   const sessionTitleGroups = computed(() => groupSessionsByTitle(searchedSessions.value))
 
   // Filter individual sessions first so a match isn't hidden behind a newer
@@ -404,8 +421,8 @@ export const useHubStore = defineStore('hub', () => {
 
   const statusCounts = computed(() => {
     const base = serverFilter.value === 'all'
-      ? sessions.value
-      : sessions.value.filter(s => s.serverId === serverFilter.value)
+      ? workspaceSessions.value
+      : workspaceSessions.value.filter(s => s.serverId === serverFilter.value)
     return {
       all: base.length,
       running: base.filter(s => s.statusCategory === 'running').length,
@@ -1103,9 +1120,9 @@ export const useHubStore = defineStore('hub', () => {
 
   async function openSession(serverId: string, sessionId: string): Promise<void> {
     const k = sessionKey(serverId, sessionId)
-    activeSessionKey.value = k
     const cur = sessionsMap.value.get(k)
-    if (!cur) return
+    if (!cur || !isWorkspaceVisibleSession(cur)) return
+    activeSessionKey.value = k
 
     if (!cur.historyLoaded && !cur.historyLoading) {
       sessionsMap.value.set(k, {
@@ -1146,7 +1163,37 @@ export const useHubStore = defineStore('hub', () => {
           historyError: err instanceof Error ? err.message : String(err),
         })
       }
+    } else if (!cur.models) {
+      void refreshSessionModels(serverId, sessionId)
     }
+  }
+
+  async function refreshSessionModels(serverId: string, sessionId: string): Promise<void> {
+    const k = sessionKey(serverId, sessionId)
+    const models = await client.callRpc<SessionModelsSnapshot>(serverId, 'session.models', { sessionId }).catch(() => undefined)
+    if (!models) return
+    const latest = sessionsMap.value.get(k)
+    if (!latest) return
+    const prevCurrent = latest.models?.current
+    const preservedEffort = (
+      models.current.reasoningEffort === undefined
+      && prevCurrent?.provider === models.current.provider
+      && prevCurrent?.model === models.current.model
+      && prevCurrent?.reasoningEffort !== undefined
+    )
+      ? { reasoningEffort: prevCurrent.reasoningEffort }
+      : {}
+    sessionsMap.value.set(k, {
+      ...latest,
+      models: {
+        ...models,
+        current: {
+          ...models.current,
+          ...preservedEffort,
+        },
+      },
+      modelLabel: models.current.model ?? latest.modelLabel,
+    })
   }
 
   async function loadOlderHistory(): Promise<void> {
@@ -1300,15 +1347,45 @@ export const useHubStore = defineStore('hub', () => {
     await sendPrompt('请重试上一步操作')
   }
 
-  async function selectModel(provider: string, model: string): Promise<void> {
-    const cur = activeSession.value
+  async function selectModel(provider: string, model: string, targetKey?: string, reasoningEffort?: ReasoningEffort): Promise<void> {
+    const cur = targetKey ? sessionsMap.value.get(targetKey) : activeSession.value
     if (!cur) return
-    await client.callRpc(cur.serverId, 'session.selectModel', {
+    const effortToSend = reasoningEffort !== undefined
+      ? normalizeReasoningEffort(reasoningEffort)
+      : normalizeReasoningEffort(cur.models?.current.reasoningEffort)
+    const res = await client.callRpc<{
+      selected?: { provider?: string; model?: string; reasoningEffort?: string }
+      current?: { provider?: string; model?: string; reasoningEffort?: string }
+    } | undefined>(cur.serverId, 'session.selectModel', {
       sessionId: cur.sessionId,
       provider,
       model,
+      reasoningEffort: effortToSend,
     })
-    sessionsMap.value.set(cur.key, { ...cur, modelLabel: model })
+    const confirmed = res?.current ?? res?.selected
+    const nextProvider = confirmed?.provider ?? provider
+    const nextModel = confirmed?.model ?? model
+    const resolvedEffort = confirmed?.reasoningEffort ?? (reasoningEffort !== undefined ? effortToSend : undefined)
+    const latest = sessionsMap.value.get(cur.key) ?? cur
+    sessionsMap.value.set(cur.key, {
+      ...latest,
+      modelLabel: nextModel,
+      ...(latest.models
+        ? {
+            models: {
+              ...latest.models,
+              current: {
+                ...latest.models.current,
+                provider: nextProvider,
+                model: nextModel,
+                ...(resolvedEffort !== undefined
+                  ? { reasoningEffort: resolvedEffort }
+                  : {}),
+              },
+            },
+          }
+        : {}),
+    })
   }
 
   async function selectPreset(agentPreset: string): Promise<void> {
@@ -1879,6 +1956,7 @@ export const useHubStore = defineStore('hub', () => {
     configApiKeyCount,
     nodes,
     sessions,
+    workspaceSessions,
     filteredSessions,
     filteredSessionGroups,
     activeSession,
@@ -1923,6 +2001,7 @@ export const useHubStore = defineStore('hub', () => {
     changeOwnPassword,
     refreshAll,
     openSession,
+    refreshSessionModels,
     loadOlderHistory,
     closeActiveSession,
     dismissOfflineNotice,

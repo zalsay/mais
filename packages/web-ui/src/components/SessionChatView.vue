@@ -3,17 +3,20 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 import type { HubSessionView, SessionStatusCategory, ToolCallEntry } from '../types.js'
 import { renderSafeMarkdown } from '../utils/markdown.js'
-import { nodeAvatarBoxStyle } from '../utils/botCatalog.js'
+import { nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
 import BotIcon from './BotIcon.vue'
 import DshComposer, { type ComposerMenuItem, type PendingAttachmentPayload } from './DshComposer.vue'
 import StatusDot from './StatusDot.vue'
 
 const store = useHubStore()
 const session = computed<HubSessionView>(() => store.activeSession!)
+const sessionBotColor = computed(() => store.nodeAppearance(session.value.serverId).botColor)
+const sessionThemeStyle = computed(() => serverThemeStyle(sessionBotColor.value))
 
 const scrollContainerEl = ref<HTMLElement | null>(null)
 const switcherButton = ref<HTMLButtonElement | null>(null)
 const closeSwitcherButton = ref<HTMLButtonElement | null>(null)
+const mobileActionSheetOpen = ref(false)
 const promptText = ref('')
 const sendMode = ref<'queue' | 'steer'>('queue')
 const editingTitle = ref(false)
@@ -149,8 +152,8 @@ async function commitRename(): Promise<void> {
   }
 }
 
-function selectModelFromComposer(provider: string, model: string): void {
-  void store.selectModel(provider, model)
+function selectModelFromComposer(provider: string, model: string, reasoningEffort?: import('@dsh-hub/protocol').ReasoningEffort): void {
+  void store.selectModel(provider, model, undefined, reasoningEffort)
 }
 
 function selectPresetFromComposer(presetId: string): void {
@@ -193,9 +196,66 @@ async function saveEditQueue(id: string): Promise<void> {
 </script>
 
 <template>
-  <section class="relative flex-1 flex flex-col min-h-0 overflow-hidden">
-    <!-- Session context and actions -->
-    <header :inert="store.isDrawerOpen" class="flex min-w-0 shrink-0 flex-col gap-2 border-b border-studio-border bg-studio-header/85 px-3 py-2 backdrop-blur-xl transition-colors md:px-5 md:py-3 xl:flex-row xl:items-center xl:justify-between xl:gap-4">
+  <section class="relative flex-1 flex flex-col min-h-0 overflow-hidden" :style="sessionThemeStyle">
+    <!-- Mobile Unified Top Bar (cc-sandbox 01-chat/composer.jpg) -->
+    <header :inert="store.isDrawerOpen" class="mobile-topbar border-b border-studio-border/40 bg-studio-bg/90 md:hidden">
+      <div class="mobile-topbar__side">
+        <button
+          type="button"
+          aria-label="返回卡片"
+          title="返回卡片"
+          class="mobile-header-disc"
+          @click="store.closeActiveSession()"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">chevron_left</span>
+        </button>
+      </div>
+
+      <button
+        v-if="!editingTitle"
+        type="button"
+        class="mobile-topbar__center"
+        @click="mobileActionSheetOpen = true"
+      >
+        <span class="mobile-topbar__title">{{ session.title || `Session ${session.sessionId.slice(0, 8)}` }}</span>
+        <span class="mobile-topbar__sub">{{ session.serverName }} · {{ statusText(session.statusCategory) }}</span>
+      </button>
+      <div v-else class="mobile-topbar__center px-1">
+        <input
+          v-model="titleDraft"
+          type="text"
+          class="w-full rounded-lg border border-studio-accent aurora-surface px-2.5 py-1 text-center text-base font-semibold text-studio-ink focus:outline-none"
+          @keyup.enter="commitRename"
+          @blur="commitRename"
+        />
+      </div>
+
+      <div class="mobile-topbar__side mobile-topbar__side--right">
+        <div class="mobile-header-capsule">
+          <button
+            type="button"
+            class="mobile-header-disc"
+            aria-label="切换会话"
+            aria-controls="session-switcher"
+            :aria-expanded="store.isDrawerOpen"
+            @click="store.isDrawerOpen = true"
+          >
+            <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">dock_to_right</span>
+          </button>
+          <button
+            type="button"
+            class="mobile-header-disc"
+            aria-label="更多会话操作"
+            @click="mobileActionSheetOpen = true"
+          >
+            <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">more_horiz</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Desktop Session context and actions -->
+    <header :inert="store.isDrawerOpen" class="hidden md:flex min-w-0 shrink-0 flex-col gap-2 border-b border-studio-border bg-studio-header/85 px-3 py-2 backdrop-blur-xl transition-colors md:px-5 md:py-3 xl:flex-row xl:items-center xl:justify-between xl:gap-4">
       <div class="flex min-w-0 items-center gap-2 md:gap-3">
         <button
           type="button"
@@ -294,7 +354,7 @@ async function saveEditQueue(id: string): Promise<void> {
     </header>
 
     <!-- Scrollable Message Stream & Live Status Panel -->
-    <div ref="scrollContainerEl" :inert="store.isDrawerOpen" class="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 md:px-6 md:py-5 [overflow-wrap:anywhere]">
+    <div ref="scrollContainerEl" :inert="store.isDrawerOpen" class="mobile-scroll-hidden min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 md:px-6 md:py-5 [overflow-wrap:anywhere]">
       <div class="max-w-3xl w-full mx-auto flex flex-col gap-5">
         <!-- Live Status / Action Card -->
         <div>
@@ -639,7 +699,7 @@ async function saveEditQueue(id: string): Promise<void> {
 
                 <!-- Rendered Assistant Markdown -->
                 <div
-                  v-if="m.text"
+                  v-if="m.text.trim()"
                   class="dsh-markdown text-sm text-studio-ink"
                   v-html="renderSafeMarkdown(m.text)"
                 />
@@ -718,6 +778,7 @@ async function saveEditQueue(id: string): Promise<void> {
           :agent-preset="session.agentPreset"
           :has-queue="session.queue.length > 0"
           :menu-items="composerMenuItems"
+          :accent-color="sessionBotColor"
           @submit="handleSubmitPrompt"
           @cancel="store.cancelActiveSession()"
           @select-model="selectModelFromComposer"
@@ -725,6 +786,54 @@ async function saveEditQueue(id: string): Promise<void> {
         />
       </div>
     </div>
+
+    <!-- Mobile Session Actions Bottom Sheet -->
+    <Teleport to="body">
+      <div
+        v-if="mobileActionSheetOpen"
+        class="mobile-sheet-scrim md:hidden"
+        @click.self="mobileActionSheetOpen = false"
+      >
+        <div role="dialog" aria-modal="true" aria-label="会话操作" class="mobile-bottom-sheet" :style="sessionThemeStyle">
+          <div class="mobile-sheet-handle" aria-hidden="true" />
+          <div class="flex items-center justify-between gap-3 px-4 py-2.5">
+            <div class="min-w-0">
+              <div class="truncate text-sm font-semibold text-studio-ink">{{ session.title || `Session ${session.sessionId.slice(0, 8)}` }}</div>
+              <div class="truncate text-[11px] text-studio-muted">{{ session.serverName }}<template v-if="session.cwd"> · {{ session.cwd }}</template></div>
+            </div>
+            <button type="button" aria-label="关闭会话操作" class="mobile-header-disc" @click="mobileActionSheetOpen = false">
+              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">close</span>
+            </button>
+          </div>
+          <div class="flex flex-col gap-1 px-3 pb-3">
+            <button
+              type="button"
+              class="flex min-h-[48px] items-center gap-3 rounded-xl px-3 text-left text-sm text-studio-ink active:bg-studio-bg/60"
+              @click="mobileActionSheetOpen = false; startRename()"
+            >
+              <span class="material-symbols-outlined text-studio-muted">edit</span>
+              <span>重命名会话</span>
+            </button>
+            <button
+              type="button"
+              class="flex min-h-[48px] items-center gap-3 rounded-xl px-3 text-left text-sm text-studio-ink active:bg-studio-bg/60"
+              @click="mobileActionSheetOpen = false; store.forkActiveSession()"
+            >
+              <span class="material-symbols-outlined text-studio-muted">call_split</span>
+              <span>创建分支会话</span>
+            </button>
+            <button
+              type="button"
+              class="flex min-h-[48px] items-center gap-3 rounded-xl px-3 text-left text-sm text-studio-ink active:bg-studio-bg/60"
+              @click="mobileActionSheetOpen = false; store.exportActiveSession()"
+            >
+              <span class="material-symbols-outlined text-studio-muted">download</span>
+              <span>导出会话日志</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
 
     <!-- Session switcher: bottom sheet on mobile, right drawer on desktop. -->
     <div
@@ -745,7 +854,7 @@ async function saveEditQueue(id: string): Promise<void> {
             <span class="material-symbols-outlined text-studio-accent">hub</span>
             <span class="text-xs font-semibold text-studio-ink">跨服务器会话切换</span>
             <span class="font-mono text-[10px] text-studio-muted px-1.5 py-0.5 rounded-full bg-studio-bg border border-studio-border">
-              {{ store.sessions.length }}
+              {{ store.workspaceSessions.length }}
             </span>
           </div>
           <button
@@ -761,7 +870,7 @@ async function saveEditQueue(id: string): Promise<void> {
 
         <div class="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto overscroll-contain p-3">
           <button
-            v-for="item in store.sessions"
+            v-for="item in store.workspaceSessions"
             :key="item.key"
             type="button"
             class="w-full text-left rounded-xl p-3 border transition-all flex flex-col gap-2"

@@ -1,32 +1,47 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { ReasoningEffort } from '@dsh-hub/protocol'
+import { normalizeReasoningEffort } from '../utils/reasoningEffort.js'
 import { useHubStore } from '../stores/hubStore.js'
 import type { HubSessionView, SessionStatusCategory, ToolCallEntry } from '../types.js'
-import { botStatusDotStyle, effectiveBotColor, nodeAvatarBoxStyle } from '../utils/botCatalog.js'
-import { buildJoinedBotsList, formatCoordinatorThinkingLabel, type JoinedBotItem } from '../utils/botWorkspace.js'
+import { botAccentStyle, botStatusDotStyle, effectiveBotColor, nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
+import { buildBotDisplayMessages, buildJoinedBotsList, formatCoordinatorThinkingLabel, type JoinedBotItem } from '../utils/botWorkspace.js'
+import { createMobilePaneSwipeHandlers } from '../utils/mobileSwipe.js'
 import { renderSafeMarkdown } from '../utils/markdown.js'
 import BotIcon from './BotIcon.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
 import MaisNativeChatEntry from './MaisNativeChatEntry.vue'
 import PersonalAgentAvatar from './PersonalAgentAvatar.vue'
+import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
 import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
+import { useResizableSidebar } from '../utils/resizableSidebar.js'
 
 const props = withDefaults(defineProps<{
   desktopRosterOpen?: boolean
   mobileRosterOpen?: boolean
+  mobileDetailsOpen?: boolean
 }>(), {
   desktopRosterOpen: true,
   mobileRosterOpen: false,
+  mobileDetailsOpen: false,
 })
 
 const emit = defineEmits<{
   'update:mobileRosterOpen': [open: boolean]
+  'update:mobileDetailsOpen': [open: boolean]
   openWorkspace: []
   openRawSession: [serverId: string, sessionId: string]
+  openCoordinator: [trigger: HTMLElement]
 }>()
 
 const store = useHubStore()
+
+const isMobileViewport = ref(false)
+let mobileMediaQuery: MediaQueryList | undefined
+const syncMobileViewport = () => {
+  isMobileViewport.value = mobileMediaQuery?.matches ?? false
+}
 
 const selectedBotKey = ref<'main' | string>('main')
 const legacyMainChat = computed(() => store.maisNativeWeb.kind === 'legacy')
@@ -41,7 +56,13 @@ const rosterOpenMobile = computed({
     emit('update:mobileRosterOpen', val)
   },
 })
-const detailsOpen = ref(false)
+const detailsOpen = ref(props.mobileDetailsOpen)
+watch(detailsOpen, (open) => {
+  emit('update:mobileDetailsOpen', open)
+})
+watch(() => props.mobileDetailsOpen, (open) => {
+  if (open !== detailsOpen.value) detailsOpen.value = open
+})
 const searchOpen = ref(false)
 const searchQuery = ref('')
 const draftText = ref('')
@@ -107,6 +128,14 @@ const activeJoinedSession = computed<HubSessionView | undefined>(() => {
   if (store.activeSession?.key === bot.key) return store.activeSession
   return store.sessions.find(s => s.key === bot.key)
 })
+
+const joinedDisplayMessages = computed(() =>
+  buildBotDisplayMessages(activeJoinedSession.value?.messages ?? []),
+)
+
+const mainThemeStyle = computed(() =>
+  activeJoinedBot.value ? serverThemeStyle(activeJoinedBot.value.botColor) : undefined,
+)
 
 const currentBotName = computed(() =>
   selectedBotKey.value === 'main'
@@ -194,6 +223,44 @@ const joinedBotCurrentModelValue = computed(() => {
   return current ? `${current.provider}::${current.model}` : ''
 })
 
+const joinedBotModelDisplayOptions = computed<StudioSelectOption[]>(() =>
+  joinedBotModelOptions.value.length > 0
+    ? joinedBotModelOptions.value
+    : [{
+        value: '',
+        label: activeJoinedSession.value?.historyLoading ? '正在加载模型…' : '暂无可用模型',
+        disabled: true,
+      }],
+)
+
+const mainReasoningEffort = computed<ReasoningEffort>(() =>
+  normalizeReasoningEffort(store.maisBotModelConfig?.reasoningEffort),
+)
+
+const joinedBotReasoningEffort = computed<ReasoningEffort>(() =>
+  normalizeReasoningEffort(activeJoinedSession.value?.models?.current.reasoningEffort),
+)
+
+function ensureJoinedBotModels(): void {
+  const bot = activeJoinedBot.value
+  if (bot && joinedBotModelOptions.value.length === 0) {
+    void store.refreshSessionModels(bot.serverId, bot.sessionId)
+  }
+}
+
+function insertCoordinatorMention(bot: JoinedBotItem): void {
+  plusMenuOpen.value = false
+  const prefix = draftText.value && !/\s$/.test(draftText.value) ? ' ' : ''
+  draftText.value = `${draftText.value}${prefix}@${bot.displayName} `
+  void nextTick(() => composerEl.value?.focus())
+}
+
+function insertQuickStartPrompt(prompt: string): void {
+  plusMenuOpen.value = false
+  draftText.value = prompt
+  void nextTick(() => composerEl.value?.focus())
+}
+
 function statusText(status: SessionStatusCategory): string {
   switch (status) {
     case 'running': return '思考中'
@@ -213,11 +280,13 @@ function toolStatus(call: ToolCallEntry): ToolCallEntry['status'] {
 
 function isThoughtActive(message: {
   readonly isStreaming?: boolean
+  readonly isThoughtStreaming?: boolean
   readonly text?: string
   readonly toolCalls?: ReadonlyArray<ToolCallEntry>
 }): boolean {
   if (message.toolCalls?.some(tc => toolStatus(tc) === 'running')) return true
-  return Boolean(message.isStreaming && !message.text)
+  if (message.isThoughtStreaming !== undefined) return message.isThoughtStreaming
+  return Boolean(message.isStreaming && !message.text?.trim())
 }
 
 async function selectBot(key: 'main' | string): Promise<void> {
@@ -294,6 +363,11 @@ function resizeTextarea(): void {
   const el = composerEl.value
   if (!el) return
   el.style.height = 'auto'
+  if (!draftText.value) {
+    el.style.height = ''
+    isMultiline.value = false
+    return
+  }
   const h = Math.min(el.scrollHeight, 168)
   el.style.height = `${h}px`
   isMultiline.value = h > 36 || draftText.value.includes('\n')
@@ -404,7 +478,15 @@ async function submitMessage(): Promise<void> {
 }
 
 function handleComposerKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+  if (event.key !== 'Enter' || event.isComposing) return
+  if (isMobileViewport.value) {
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault()
+      void submitMessage()
+    }
+    return
+  }
+  if (!event.shiftKey) {
     event.preventDefault()
     void submitMessage()
   }
@@ -445,18 +527,67 @@ async function removeJoinedBot(bot: JoinedBotItem): Promise<void> {
 async function changeMainModel(nextValue: string): Promise<void> {
   modelError.value = ''
   try {
-    await store.updateMaisBotModelConfig({ action: 'select', model: nextValue || null })
+    await store.updateMaisBotModelConfig({
+      action: 'select',
+      model: nextValue || null,
+      reasoningEffort: mainReasoningEffort.value,
+    })
+  } catch (err) {
+    modelError.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function changeMainReasoningEffort(effort: ReasoningEffort): Promise<void> {
+  if (mainModelDisabled.value) return
+  const cfg = store.maisBotModelConfig
+  const connectedTarget = (
+    mainModelSelector.value.selected
+    || cfg?.currentModel
+    || cfg?.defaultModel
+    || cfg?.serverDefaultModel
+    || cfg?.models.find(m => m.available && m.selectable)?.id
+    || null
+  )
+  modelError.value = ''
+  try {
+    await store.updateMaisBotModelConfig({
+      action: 'select',
+      model: cfg?.sessionConnected ? connectedTarget : (mainModelSelector.value.selected || null),
+      reasoningEffort: effort,
+    })
   } catch (err) {
     modelError.value = err instanceof Error ? err.message : String(err)
   }
 }
 
 async function changeJoinedBotModel(nextValue: string): Promise<void> {
-  const [provider, model] = nextValue.split('::')
+  const sep = nextValue.indexOf('::')
+  if (sep <= 0) return
+  const provider = nextValue.slice(0, sep)
+  const model = nextValue.slice(sep + 2)
   if (!provider || !model) return
   modelError.value = ''
   try {
-    await store.selectModel(provider, model)
+    await store.selectModel(provider, model, activeJoinedSession.value?.key, joinedBotReasoningEffort.value)
+  } catch (err) {
+    modelError.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function changeJoinedBotReasoningEffort(effort: ReasoningEffort): Promise<void> {
+  const current = activeJoinedSession.value?.models?.current
+  let provider = current?.provider ?? ''
+  let model = current?.model ?? ''
+  if (!provider || !model) {
+    const first = joinedBotModelOptions.value[0]?.value ?? ''
+    const sep = first.indexOf('::')
+    if (sep <= 0) return
+    provider = first.slice(0, sep)
+    model = first.slice(sep + 2)
+  }
+  modelError.value = ''
+  try {
+    await store.selectModel(provider, model, activeJoinedSession.value?.key, effort)
   } catch (err) {
     modelError.value = err instanceof Error ? err.message : String(err)
   }
@@ -506,11 +637,49 @@ watch([detailsOpen, selectedBotKey], ([open, key]) => {
   if (open && key === 'main' && store.currentUser) void store.refreshMaisBotModelConfig()
 })
 
+const swipeHandlers = createMobilePaneSwipeHandlers({
+  side: 'left',
+  isEnabled: () => isMobileViewport.value && !detailsOpen.value,
+  isOpen: () => rosterOpenMobile.value,
+  onOpen: () => { rosterOpenMobile.value = true },
+  onClose: () => { rosterOpenMobile.value = false },
+})
+
 onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mobileMediaQuery = window.matchMedia('(max-width: 767px)')
+    syncMobileViewport()
+    mobileMediaQuery.addEventListener('change', syncMobileViewport)
+  }
   document.addEventListener('pointerdown', handleOutsidePointerDown)
 })
 
+const replicaRef = ref<HTMLElement | null>(null)
+const sidebarEl = ref<HTMLElement | null>(null)
+
+const {
+  minWidth: sidebarMinWidth,
+  resizing: resizingSidebar,
+  sidebarWidth,
+  sidebarStyle: sidebarResizeStyle,
+  maxWidth: maxSidebarWidth,
+  startResize: startSidebarResize,
+  stopResize: stopSidebarResize,
+  resetWidth: resetSidebarWidth,
+  onResizerKeydown: onSidebarResizerKeydown,
+} = useResizableSidebar({
+  storageKey: 'dsh_bot_sidebar_width',
+  defaultWidth: 280,
+  minWidth: 220,
+  containerEl: replicaRef,
+  sidebarEl,
+  isDisabled: () => isMobileViewport.value,
+  cssVar: '--dsb-side-width',
+})
+
 onBeforeUnmount(() => {
+  stopSidebarResize()
+  mobileMediaQuery?.removeEventListener('change', syncMobileViewport)
   document.removeEventListener('pointerdown', handleOutsidePointerDown)
   accessAbort?.abort()
   clearAttachments()
@@ -518,7 +687,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section aria-label="纯 Bot 对话工作区" class="dsb-replica">
+  <section
+    ref="replicaRef"
+    aria-label="纯 Bot 对话工作区"
+    class="dsb-replica"
+    :class="{ 'is-drawer-open': rosterOpenMobile }"
+    @touchstart.passive="swipeHandlers.onTouchstart"
+    @touchmove.passive="swipeHandlers.onTouchmove"
+    @touchcancel="swipeHandlers.onTouchcancel"
+    @touchend="swipeHandlers.onTouchend"
+  >
     <!-- Mobile scrim -->
     <div
       v-if="rosterOpenMobile"
@@ -527,14 +705,69 @@ onBeforeUnmount(() => {
       @click="rosterOpenMobile = false"
     />
 
-    <!-- DS Bot Left Sidebar (280px, .dsb-side + .bt-side) -->
+    <!-- DS Bot Left Sidebar (resizable up to 50% width on desktop, glass overlay drawer on mobile) -->
     <aside
+      ref="sidebarEl"
       aria-label="已加入的会话 列表"
       class="dsb-side bt-side"
       :class="{ 'is-open': rosterOpenMobile, 'is-desktop-hidden': !desktopRosterOpen }"
+      :style="sidebarResizeStyle"
     >
-      <!-- .bt-side-top -->
-      <div class="bt-side-top">
+      <div
+        v-if="desktopRosterOpen"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整左侧栏宽度"
+        title="拖动调整宽度（最大半屏），双击恢复默认"
+        :aria-valuemin="sidebarMinWidth"
+        :aria-valuemax="maxSidebarWidth()"
+        :aria-valuenow="sidebarWidth"
+        tabindex="0"
+        class="sidebar-resizer hidden md:block"
+        :class="{ 'is-dragging': resizingSidebar }"
+        @pointerdown="startSidebarResize"
+        @dblclick="resetSidebarWidth"
+        @keydown="onSidebarResizerKeydown"
+      />
+      <!-- Mobile Drawer Top Bar (cc-sandbox MOBILE-02: left close, center title, right action capsule) -->
+      <div class="dsb-side-mobile-head md:hidden">
+        <div class="mobile-topbar__side">
+          <button
+            type="button"
+            class="mobile-header-disc"
+            aria-label="收起 Bot 列表"
+            @click="rosterOpenMobile = false"
+          >
+            <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">chevron_left</span>
+          </button>
+        </div>
+        <div class="mobile-topbar__center">
+          <span class="mobile-topbar__title">Bot 列表</span>
+        </div>
+        <div class="mobile-topbar__side mobile-topbar__side--right">
+          <div class="mobile-header-capsule">
+            <button
+              type="button"
+              class="mobile-header-disc"
+              aria-label="搜索 Bot"
+              @click="toggleSearch"
+            >
+              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">search</span>
+            </button>
+            <button
+              type="button"
+              class="mobile-header-disc"
+              aria-label="去工作台加入更多 Bot"
+              @click="rosterOpenMobile = false; emit('openWorkspace')"
+            >
+              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">add</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Desktop .bt-side-top -->
+      <div class="bt-side-top hidden md:flex">
         <button
           type="button"
           class="bt-round"
@@ -680,9 +913,73 @@ onBeforeUnmount(() => {
     </aside>
 
     <!-- Center DS Bot Conversation Canvas (.dsb-main) -->
-    <div class="dsb-main">
-      <!-- Floating Header Pill (.dsb-head > .bt-head > .bt-pill) -->
-      <div class="dsb-head">
+    <div class="dsb-main dot-canvas" :style="mainThemeStyle" :inert="isMobileViewport && rosterOpenMobile">
+      <!-- Unified cc-sandbox Mobile Top Bar (md:hidden, 52px + safe-area-top) -->
+      <header class="mobile-topbar mobile-topbar--overlay md:hidden">
+        <div class="mobile-topbar__side">
+          <button
+            type="button"
+            class="mobile-header-disc"
+            aria-label="展开 Bot 列表"
+            @click="rosterOpenMobile = true"
+          >
+            <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M3.5 6.5H14.5M3.5 11.5H10.5" />
+            </svg>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="mobile-topbar__center"
+          :aria-expanded="detailsOpen"
+          @click="detailsOpen = !detailsOpen"
+        >
+          <span class="mobile-topbar__title">{{ currentBotName }}</span>
+          <span class="mobile-topbar__sub">
+            <template v-if="selectedBotKey === 'main'">总管 · {{ store.onlineNodesCount }}/{{ store.nodes.length }} 在线</template>
+            <template v-else-if="activeJoinedBot">
+              {{ activeJoinedBot.serverName }} · {{ activeJoinedBot.online ? statusText(activeJoinedSession?.statusCategory ?? activeJoinedBot.statusCategory) : '离线' }}
+            </template>
+          </span>
+        </button>
+
+        <div class="mobile-topbar__side mobile-topbar__side--right">
+          <div v-if="selectedBotKey !== 'main'" class="mobile-header-capsule">
+            <button
+              type="button"
+              class="mobile-header-disc"
+              aria-label="返回主 Bot"
+              title="返回主 Bot"
+              @click="selectBot('main')"
+            >
+              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">arrow_back</span>
+            </button>
+            <button
+              type="button"
+              class="mobile-header-disc"
+              aria-label="Bot 详情与模型"
+              :aria-expanded="detailsOpen"
+              @click="detailsOpen = !detailsOpen"
+            >
+              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">more_horiz</span>
+            </button>
+          </div>
+          <button
+            v-else
+            type="button"
+            class="mobile-header-disc"
+            aria-label="Bot 详情与模型"
+            :aria-expanded="detailsOpen"
+            @click="detailsOpen = !detailsOpen"
+          >
+            <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">more_horiz</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Desktop Floating Header Pill (.dsb-head > .bt-head > .bt-pill) -->
+      <div class="dsb-head hidden md:flex">
         <div class="bt-head">
           <button
             v-if="selectedBotKey !== 'main'"
@@ -736,7 +1033,7 @@ onBeforeUnmount(() => {
 
       <!-- Both native and legacy main Bot use the same transcript and composer. -->
       <div v-else class="dsb-chat">
-        <div ref="scrollContainerEl" class="dsb-scroll">
+        <div ref="scrollContainerEl" class="dsb-scroll mobile-scroll-hidden">
           <div class="dsb-column">
             <div class="dsb-flow">
               <div v-if="openingTimeLabel" class="bt-time-sep">{{ openingTimeLabel }}</div>
@@ -775,9 +1072,9 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
 
-                  <div v-else-if="m.text || m.badge" class="bt-astack">
+                  <div v-else-if="m.text.trim() || m.badge" class="bt-astack">
                     <div v-if="m.badge" class="bt-claim">{{ m.badge }}</div>
-                    <div v-if="m.text" class="bt-msg">
+                    <div v-if="m.text.trim()" class="bt-msg">
                       <div class="bt-msg-line">
                         <div class="bt-bubble">
                           <div class="bt-md" v-html="renderSafeMarkdown(m.text)" />
@@ -846,7 +1143,7 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
 
-                  <template v-for="m in (activeJoinedSession?.messages ?? [])" :key="m.id">
+                  <template v-for="m in joinedDisplayMessages" :key="m.id">
                     <div v-if="m.role === 'user'" class="bt-urow">
                       <div class="bt-ubody">
                         <div v-if="m.attachments?.length" class="dsb-uatt-row">
@@ -865,7 +1162,7 @@ onBeforeUnmount(() => {
                       </div>
                     </div>
 
-                    <div v-else class="bt-astack">
+                    <div v-else-if="m.role === 'assistant' && (m.reasoning || m.toolCalls.length > 0 || m.text.trim())" class="bt-astack">
                       <!-- Unified quiet DS-Bot style Thought + Tools fold -->
                       <div v-if="m.reasoning || (m.toolCalls && m.toolCalls.length > 0)" class="dsb-thought-block">
                         <button
@@ -918,10 +1215,10 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
 
-                      <div v-if="m.text" class="bt-msg">
+                      <div v-for="(part, partIdx) in m.textParts" :key="`${m.id}-txt-${partIdx}`" class="bt-msg">
                         <div class="bt-msg-line">
                           <div class="bt-bubble">
-                            <div class="bt-md" v-html="renderSafeMarkdown(m.text)" />
+                            <div class="bt-md" v-html="renderSafeMarkdown(part)" />
                           </div>
                         </div>
                       </div>
@@ -998,9 +1295,9 @@ onBeforeUnmount(() => {
             </div>
 
             <p v-if="selectedBotKey === 'main' && nativeMainChat && (store.nativeChat.syncNotice || store.nativeChat.actionNotice)" role="status" class="mb-1.5 text-xs text-amber-300">
-        {{ store.nativeChat.actionNotice || store.nativeChat.syncNotice }}
-        <button v-if="store.nativeChat.syncNotice" type="button" class="mobile-tap px-2 text-studio-accent" @click="store.nativeChat.retryConnection()">重新连接</button>
-      </p>
+              {{ store.nativeChat.actionNotice || store.nativeChat.syncNotice }}
+              <button v-if="store.nativeChat.syncNotice" type="button" class="mobile-tap px-2 text-studio-accent" @click="store.nativeChat.retryConnection()">重新连接</button>
+            </p>
             <p v-if="removeError || attachmentError || (selectedBotKey === 'main' && legacyMainChat && (modelError || store.maisBotModelError))" class="dsb-composer-error">
               {{ removeError || attachmentError || modelError || store.maisBotModelError }}
             </p>
@@ -1021,25 +1318,51 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="dsb-composer-row">
-                <div v-if="selectedBotKey !== 'main'" data-bot-plus-menu class="dsb-composer-tools relative">
+                <div data-bot-plus-menu class="dsb-composer-tools relative hidden md:flex">
                   <button
                     type="button"
                     class="dsb-plus-btn"
-                    aria-label="添加附件"
+                    :aria-label="selectedBotKey === 'main' ? '插入 @ 提及或快速指令' : '添加附件'"
                     :disabled="!canSendToCurrent"
                     @click="plusMenuOpen = !plusMenuOpen"
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">add</span>
                   </button>
-                  <div v-if="plusMenuOpen" class="dsb-cmenu">
-                    <button type="button" class="dsb-cmenu-row" @click="plusMenuOpen = false; imageInputEl?.click()">
-                      <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">image</span>
-                      <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">上传图片</span></span>
-                    </button>
-                    <button type="button" class="dsb-cmenu-row" @click="plusMenuOpen = false; fileInputEl?.click()">
-                      <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">attach_file</span>
-                      <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">上传文件</span></span>
-                    </button>
+                  <div v-if="plusMenuOpen && !isMobileViewport" class="dsb-cmenu">
+                    <template v-if="selectedBotKey === 'main'">
+                      <div v-if="joinedBots.length > 0" class="px-2 py-1 text-[11px] font-medium text-studio-muted">@ 提及团队 Bot</div>
+                      <button
+                        v-for="bot in joinedBots"
+                        :key="`desk-mention-${bot.key}`"
+                        type="button"
+                        class="dsb-cmenu-row"
+                        @click="insertCoordinatorMention(bot)"
+                      >
+                        <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">alternate_email</span>
+                        <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">{{ bot.displayName }}</span></span>
+                      </button>
+                      <div class="px-2 py-1 text-[11px] font-medium text-studio-muted">快速指令</div>
+                      <button
+                        v-for="item in mainQuickStarts"
+                        :key="`desk-qs-${item}`"
+                        type="button"
+                        class="dsb-cmenu-row"
+                        @click="insertQuickStartPrompt(item)"
+                      >
+                        <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">bolt</span>
+                        <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">{{ item }}</span></span>
+                      </button>
+                    </template>
+                    <template v-else>
+                      <button type="button" class="dsb-cmenu-row" @click="plusMenuOpen = false; imageInputEl?.click()">
+                        <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">image</span>
+                        <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">上传图片</span></span>
+                      </button>
+                      <button type="button" class="dsb-cmenu-row" @click="plusMenuOpen = false; fileInputEl?.click()">
+                        <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">attach_file</span>
+                        <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">上传文件</span></span>
+                      </button>
+                    </template>
                   </div>
                   <input ref="imageInputEl" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple class="hidden" @change="handlePickedFiles(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
                   <input ref="fileInputEl" type="file" multiple class="hidden" @change="handlePickedFiles(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
@@ -1056,15 +1379,16 @@ onBeforeUnmount(() => {
                   />
                 </div>
 
-                <div class="dsb-composer-trailing">
+                <div class="dsb-composer-trailing hidden md:flex">
                   <StudioSelect
                     v-if="selectedBotKey === 'main' && legacyMainChat && (store.currentUser || store.maisBotModelConfig)"
+                    key="desktop-main-model"
                     aria-label="Mais Bot 模型选择"
                     variant="icon"
                     icon="auto_awesome"
                     placement="top"
                     align="right"
-                    menu-min-width-class="min-w-[15rem] max-w-[19rem]"
+                    menu-min-width-class="min-w-[17rem] max-w-[20rem]"
                     trigger-class="dsb-model-btn"
                     :title="mainModelButtonTitle"
                     :model-value="mainModelSelector.selected"
@@ -1073,40 +1397,65 @@ onBeforeUnmount(() => {
                     :active-indicator="Boolean(mainModelSelector.selected)"
                     @update:model-value="changeMainModel"
                   >
+                    <template #slider="{ openModels, selectedLabel }">
+                      <ReasoningEffortSlider
+                        :model-value="mainReasoningEffort"
+                        :model-label="selectedLabel"
+                        interactive-model
+                        :disabled="mainModelDisabled"
+                        @open-models="openModels"
+                        @update:model-value="changeMainReasoningEffort"
+                      />
+                    </template>
+                    <template #menu-actions>
+                      <button
+                        v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
+                        type="button"
+                        aria-label="刷新 Mais Bot 模型"
+                        title="刷新 Mais Bot 模型"
+                        class="mobile-tap inline-flex size-6 shrink-0 items-center justify-center rounded-md text-studio-muted hover:bg-studio-bg/60 hover:text-studio-ink"
+                        @mousedown.prevent
+                        @click.stop="store.refreshMaisBotModelConfig()"
+                      >
+                        <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
+                      </button>
+                    </template>
                     <template #menu-header>
-                      <div class="mb-1 flex items-center justify-between gap-2 border-b border-studio-border/60 px-2 pb-1.5 pt-0.5 text-[11px] text-studio-muted">
-                        <span class="truncate font-medium text-studio-ink/90">Mais Bot 模型</span>
-                        <button
-                          v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
-                          type="button"
-                          aria-label="刷新 Mais Bot 模型"
-                          title="刷新 Mais Bot 模型"
-                          class="mobile-tap inline-flex size-6 shrink-0 items-center justify-center rounded-md text-studio-muted hover:bg-studio-bg/60 hover:text-studio-ink"
-                          @mousedown.prevent
-                          @click.stop="store.refreshMaisBotModelConfig()"
-                        >
-                          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
-                        </button>
-                      </div>
                       <p v-if="mainModelStatus" role="status" class="px-2 pb-1 text-[11px] text-studio-muted">
                         {{ mainModelStatus }}
                       </p>
                     </template>
                   </StudioSelect>
                   <StudioSelect
-                    v-else-if="activeJoinedBot && joinedBotModelOptions.length > 0"
+                    v-else-if="activeJoinedBot"
+                    key="desktop-joined-model"
                     aria-label="Bot 模型选择"
                     variant="icon"
                     icon="auto_awesome"
                     placement="top"
                     align="right"
-                    menu-min-width-class="min-w-[15rem] max-w-[19rem]"
+                    menu-min-width-class="min-w-[17rem] max-w-[20rem]"
                     trigger-class="dsb-model-btn"
+                    :accent-color="activeJoinedBot.botColor"
                     :model-value="joinedBotCurrentModelValue"
-                    :options="joinedBotModelOptions"
+                    :options="joinedBotModelDisplayOptions"
+                    :options-disabled="joinedBotModelOptions.length === 0"
                     :active-indicator="Boolean(joinedBotCurrentModelValue)"
+                    @click="ensureJoinedBotModels"
                     @update:model-value="changeJoinedBotModel"
-                  />
+                  >
+                    <template #slider="{ openModels, selectedLabel }">
+                      <ReasoningEffortSlider
+                        :model-value="joinedBotReasoningEffort"
+                        :model-label="selectedLabel"
+                        interactive-model
+                        :disabled="joinedBotModelOptions.length === 0 || isCurrentRunning"
+                        :accent-color="activeJoinedBot.botColor"
+                        @open-models="openModels"
+                        @update:model-value="changeJoinedBotReasoningEffort"
+                      />
+                    </template>
+                  </StudioSelect>
                   <button
                     v-if="isCurrentRunning && !draftText.trim() && attachments.length === 0"
                     type="button"
@@ -1129,14 +1478,201 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
               </div>
+
+              <!-- Mobile 2-tier composer bottom toolbar (+ on left, icon model picker + send on right) -->
+              <div class="dsb-composer-mobile-bar flex md:hidden items-center justify-between gap-2">
+                <div class="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="dsb-plus-btn dsb-plus-btn--mobile"
+                    :aria-label="selectedBotKey === 'main' ? '插入 @ 提及或快速指令' : '添加附件'"
+                    :disabled="!canSendToCurrent"
+                    @click="plusMenuOpen = true"
+                  >
+                    <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">add</span>
+                  </button>
+                </div>
+
+                <div class="ml-auto flex shrink-0 items-center gap-2">
+                  <StudioSelect
+                    v-if="selectedBotKey === 'main' && legacyMainChat && (store.currentUser || store.maisBotModelConfig)"
+                    key="mobile-main-model"
+                    aria-label="Mais Bot 模型选择"
+                    variant="icon"
+                    icon="auto_awesome"
+                    trigger-class="dsb-model-btn dsb-model-btn--mobile"
+                    :title="mainModelButtonTitle"
+                    :model-value="mainModelSelector.selected"
+                    :options="mainModelSelector.options"
+                    :options-disabled="mainModelDisabled"
+                    :active-indicator="Boolean(mainModelSelector.selected)"
+                    @update:model-value="changeMainModel"
+                  >
+                    <template #slider="{ openModels, selectedLabel }">
+                      <ReasoningEffortSlider
+                        :model-value="mainReasoningEffort"
+                        :model-label="selectedLabel"
+                        interactive-model
+                        :disabled="mainModelDisabled"
+                        @open-models="openModels"
+                        @update:model-value="changeMainReasoningEffort"
+                      />
+                    </template>
+                    <template #menu-actions>
+                      <button
+                        v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
+                        type="button"
+                        aria-label="刷新 Mais Bot 模型"
+                        class="mobile-header-disc"
+                        @click.stop="store.refreshMaisBotModelConfig()"
+                      >
+                        <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
+                      </button>
+                    </template>
+                    <template #menu-header>
+                      <p v-if="mainModelStatus" role="status" class="px-2 pb-1.5 text-xs text-studio-muted">
+                        {{ mainModelStatus }}
+                      </p>
+                    </template>
+                  </StudioSelect>
+                  <StudioSelect
+                    v-else-if="activeJoinedBot"
+                    key="mobile-joined-model"
+                    aria-label="Bot 模型选择"
+                    variant="icon"
+                    icon="auto_awesome"
+                    trigger-class="dsb-model-btn dsb-model-btn--mobile"
+                    :accent-color="activeJoinedBot.botColor"
+                    :model-value="joinedBotCurrentModelValue"
+                    :options="joinedBotModelDisplayOptions"
+                    :options-disabled="joinedBotModelOptions.length === 0"
+                    :active-indicator="Boolean(joinedBotCurrentModelValue)"
+                    @click="ensureJoinedBotModels"
+                    @update:model-value="changeJoinedBotModel"
+                  >
+                    <template #slider="{ openModels, selectedLabel }">
+                      <ReasoningEffortSlider
+                        :model-value="joinedBotReasoningEffort"
+                        :model-label="selectedLabel"
+                        interactive-model
+                        :disabled="joinedBotModelOptions.length === 0 || isCurrentRunning"
+                        :accent-color="activeJoinedBot.botColor"
+                        @open-models="openModels"
+                        @update:model-value="changeJoinedBotReasoningEffort"
+                      />
+                    </template>
+                  </StudioSelect>
+                  <button
+                    v-if="isCurrentRunning && !draftText.trim() && attachments.length === 0"
+                    type="button"
+                    class="dsb-stop dsb-send--mobile"
+                    aria-label="停止响应"
+                    @click="submitMessage"
+                  >
+                    <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">stop</span>
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="dsb-send dsb-send--mobile"
+                    aria-label="发送消息"
+                    :disabled="!canSendToCurrent || (!draftText.trim() && attachments.length === 0)"
+                    @click="submitMessage"
+                  >
+                    <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">arrow_upward</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- DS Bot Right Details Drawer (details.zh.png replica, .bt-panel) -->
-    <aside v-if="detailsOpen" aria-label="Bot 详情" class="bt-panel">
+    <!-- Mobile Plus Bottom Sheet (Main Bot: @ mentions & quick starts; Sub Bot: image/file upload) -->
+    <Teleport to="body">
+      <div
+        v-if="plusMenuOpen && isMobileViewport"
+        class="mobile-sheet-scrim"
+        @click.self="plusMenuOpen = false"
+      >
+        <div role="dialog" aria-modal="true" :aria-label="selectedBotKey === 'main' ? '快速操作' : '添加附件'" class="mobile-bottom-sheet">
+          <div class="mobile-sheet-handle" aria-hidden="true" />
+          <div class="flex items-center justify-between px-4 py-2">
+            <span class="text-sm font-semibold text-studio-ink">{{ selectedBotKey === 'main' ? '提及或快速指令' : '添加内容' }}</span>
+            <button type="button" aria-label="关闭添加菜单" class="mobile-header-disc" @click="plusMenuOpen = false">
+              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">close</span>
+            </button>
+          </div>
+          <div v-if="selectedBotKey === 'main'" class="mobile-scroll-hidden max-h-[60dvh] overflow-y-auto px-4 pb-4 pt-1 flex flex-col gap-3">
+            <div v-if="joinedBots.length > 0" class="flex flex-col gap-1">
+              <div class="px-1 text-[11px] font-medium text-studio-muted">@ 提及已加入 Bot</div>
+              <button
+                v-for="bot in joinedBots"
+                :key="`mob-mention-${bot.key}`"
+                type="button"
+                class="flex min-h-[46px] items-center justify-between gap-3 rounded-xl border border-studio-border/60 bg-studio-bg/50 px-3 py-2 text-left text-sm text-studio-ink active:opacity-80"
+                @click="insertCoordinatorMention(bot)"
+              >
+                <span class="flex min-w-0 items-center gap-2.5">
+                  <BotIcon
+                    :size="20"
+                    :status="bot.online ? bot.statusCategory : 'idle'"
+                    :shape="bot.botShape"
+                    :color="effectiveBotColor(bot.botColor, bot.online)"
+                  />
+                  <span class="truncate font-medium">@{{ bot.displayName }}</span>
+                </span>
+                <span class="shrink-0 text-xs text-studio-muted">{{ bot.serverName }}</span>
+              </button>
+            </div>
+            <div class="flex flex-col gap-1">
+              <div class="px-1 text-[11px] font-medium text-studio-muted">快速指令</div>
+              <button
+                v-for="item in mainQuickStarts"
+                :key="`mob-qs-${item}`"
+                type="button"
+                class="flex min-h-[46px] items-center gap-2.5 rounded-xl border border-studio-border/60 bg-studio-bg/50 px-3 py-2 text-left text-sm text-studio-ink active:opacity-80"
+                @click="insertQuickStartPrompt(item)"
+              >
+                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm text-studio-accent">bolt</span>
+                <span class="min-w-0 flex-1 truncate">{{ item }}</span>
+              </button>
+            </div>
+          </div>
+          <div v-else class="grid grid-cols-2 gap-3 px-4 pb-4 pt-1">
+            <button
+              type="button"
+              class="flex min-h-[84px] flex-col items-center justify-center gap-2 rounded-2xl border border-studio-border/80 bg-studio-bg/60 p-3 text-xs font-medium text-studio-ink active:opacity-80"
+              @click="plusMenuOpen = false; imageInputEl?.click()"
+            >
+              <span aria-hidden="true" class="material-symbols-outlined text-2xl text-studio-accent">image</span>
+              <span>上传图片</span>
+            </button>
+            <button
+              type="button"
+              class="flex min-h-[84px] flex-col items-center justify-center gap-2 rounded-2xl border border-studio-border/80 bg-studio-bg/60 p-3 text-xs font-medium text-studio-ink active:opacity-80"
+              @click="plusMenuOpen = false; fileInputEl?.click()"
+            >
+              <span aria-hidden="true" class="material-symbols-outlined text-2xl text-studio-accent">attach_file</span>
+              <span>添加文件</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Mobile details backdrop scrim -->
+    <div
+      v-if="detailsOpen"
+      class="dsb-details-scrim md:hidden"
+      aria-hidden="true"
+      @click="detailsOpen = false"
+    />
+
+    <!-- DS Bot Right Details Drawer (desktop) / Bottom Sheet (mobile) -->
+    <aside v-if="detailsOpen" aria-label="Bot 详情" class="bt-panel" :style="mainThemeStyle">
+      <div class="mobile-sheet-handle md:hidden" aria-hidden="true" />
       <div class="bt-panel-top">
         <button
           v-if="activeJoinedBot"
@@ -1204,6 +1740,14 @@ onBeforeUnmount(() => {
                 :disabled="store.maisBotModelSaving || store.maisBotModelLoading || isCurrentRunning || mainModelSelector.disabled"
                 @update:model-value="changeMainModel"
               />
+              <div class="mt-3 border-t border-studio-border/60 pt-2.5">
+                <ReasoningEffortSlider
+                  :model-value="mainReasoningEffort"
+                  :disabled="mainModelDisabled"
+                  compact
+                  @update:model-value="changeMainReasoningEffort"
+                />
+              </div>
               <div v-if="maisBotSelectedModelProvider" class="bt-panel-card-sub">
                 {{ maisBotSelectedModelProvider }}
               </div>
@@ -1237,10 +1781,21 @@ onBeforeUnmount(() => {
             <div class="bt-panel-card">
               <StudioSelect
                 aria-label="Bot 详情模型选择"
+                :accent-color="activeJoinedBot.botColor"
                 :model-value="joinedBotCurrentModelValue"
                 :options="joinedBotModelOptions"
                 @update:model-value="changeJoinedBotModel"
               />
+              <div class="mt-3 border-t border-studio-border/60 pt-2.5">
+                <ReasoningEffortSlider
+                  :model-value="joinedBotReasoningEffort"
+                  :accent-color="activeJoinedBot.botColor"
+                  :disabled="joinedBotModelOptions.length === 0 || isCurrentRunning"
+                  compact
+                  @update:model-value="changeJoinedBotReasoningEffort"
+                />
+              </div>
+              <p v-if="modelError" class="dsb-composer-error" style="margin: 6px 0 0;">{{ modelError }}</p>
             </div>
           </div>
 
@@ -1292,9 +1847,12 @@ onBeforeUnmount(() => {
   --bt-ink: #f2f2f2;
   --bt-ink-2: rgba(242, 242, 242, 0.64);
   --bt-ink-3: rgba(242, 242, 242, 0.42);
-  --bt-user: #f2f2f2;
-  --bt-user-ink: #141414;
-  --bt-accent: #4d6bfe;
+  --bt-user: rgb(44, 44, 46);
+  --bt-user-border: rgba(255, 255, 255, 0.14);
+  --bt-user-ink: rgb(249, 250, 251);
+  --bt-code-bg: rgb(27, 27, 28);
+  --bt-inline-code-bg: rgb(41, 41, 41);
+  --bt-accent: var(--color-studio-accent, #6567ce);
   --bt-accent-ink: #ffffff;
   --bt-line: rgba(255, 255, 255, 0.08);
   --bt-line-2: rgba(255, 255, 255, 0.14);
@@ -1315,7 +1873,7 @@ onBeforeUnmount(() => {
   flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
-  background: var(--bt-main);
+  background: transparent;
   color: var(--bt-ink);
 }
 
@@ -1327,9 +1885,12 @@ onBeforeUnmount(() => {
   --bt-ink: #141414;
   --bt-ink-2: rgba(20, 20, 20, 0.62);
   --bt-ink-3: rgba(20, 20, 20, 0.40);
-  --bt-user: #070707;
-  --bt-user-ink: #fcfcfc;
-  --bt-accent: #4d6bfe;
+  --bt-user: rgb(237, 243, 254);
+  --bt-user-border: rgba(65, 118, 230, 0.14);
+  --bt-user-ink: rgb(15, 17, 21);
+  --bt-code-bg: rgb(249, 250, 251);
+  --bt-inline-code-bg: rgb(241, 243, 245);
+  --bt-accent: var(--color-studio-accent, #6567ce);
   --bt-accent-ink: #ffffff;
   --bt-line: rgba(20, 20, 20, 0.08);
   --bt-line-2: rgba(20, 20, 20, 0.14);
@@ -1377,9 +1938,15 @@ onBeforeUnmount(() => {
 
 @media (min-width: 768px) {
   .dsb-side {
-    position: static;
+    position: relative;
     transform: none;
     flex: none;
+    width: clamp(220px, var(--dsb-side-width, 280px), 50%);
+    min-width: 220px;
+    max-width: 50%;
+    background: color-mix(in srgb, var(--bt-sidebar) 84%, transparent);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
   }
 
   .dsb-side.is-desktop-hidden {
@@ -1717,7 +2284,6 @@ onBeforeUnmount(() => {
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
-  background: var(--bt-main);
 }
 
 .dsb-head {
@@ -1737,7 +2303,7 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0 0 auto;
   height: 68px;
-  background: linear-gradient(to bottom, var(--bt-main) 30%, transparent);
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--bt-main) 78%, transparent) 24%, transparent);
   pointer-events: none;
   z-index: -1;
 }
@@ -1922,7 +2488,7 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
-/* DS Bot User Bubble */
+/* DSH Native User Bubble */
 .bt-urow {
   display: flex;
   justify-content: flex-end;
@@ -1930,12 +2496,13 @@ onBeforeUnmount(() => {
 }
 
 .bt-ubody {
-  max-width: min(80%, 640px);
+  max-width: min(525px, 82%);
   box-sizing: border-box;
   background: var(--bt-user);
   color: var(--bt-user-ink);
-  border-radius: 12px;
-  padding: 8px 13px;
+  border: 0.5px solid var(--bt-user-border);
+  border-radius: 20px;
+  padding: 10px 16px;
   font-size: 14px;
   line-height: 22px;
   white-space: pre-wrap;
@@ -1955,7 +2522,8 @@ onBeforeUnmount(() => {
   display: inline-block;
   padding: 1px 6px;
   border-radius: 6px;
-  background: rgba(128, 128, 128, 0.22);
+  background: var(--bt-hover);
+  border: 0.5px solid var(--bt-line);
   font-size: 12px;
   font-weight: 500;
 }
@@ -1969,30 +2537,46 @@ onBeforeUnmount(() => {
 .dsb-uimg {
   max-width: 220px;
   max-height: 200px;
-  border-radius: 8px;
+  border-radius: 10px;
   object-fit: cover;
 }
 
 .dsb-ufile-pill {
   padding: 2px 8px;
   border-radius: 6px;
-  background: rgba(128, 128, 128, 0.22);
+  background: var(--bt-hover);
+  border: 0.5px solid var(--bt-line);
   font-size: 12px;
 }
 
-/* DS Bot Assistant Stack */
+/* DSH Native Unboxed Assistant Flow */
+.dsb-flow > .bt-urow + .bt-astack {
+  margin-top: 14px;
+}
+
+.dsb-flow > .bt-astack + .bt-urow {
+  margin-top: 22px;
+}
+
 .bt-astack {
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 5px;
+  gap: 12px;
   margin-top: 4px;
 }
 
 .bt-claim {
-  font-size: 11.5px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--bt-ink-3);
+}
+
+.bt-claim:has(+ .bt-msg) {
+  width: 100%;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--bt-line);
 }
 
 .bt-msg {
@@ -2008,40 +2592,97 @@ onBeforeUnmount(() => {
   max-width: min(82%, calc(100% - 48px));
   background: var(--bt-bubble);
   color: var(--bt-ink);
-  border-radius: 12px;
-  padding: 8px 13px;
+  border: 0.5px solid var(--bt-line);
+  border-radius: 16px;
+  padding: 10px 16px;
   font-size: 14px;
-  line-height: 22px;
+  line-height: 24px;
   box-sizing: border-box;
   overflow-wrap: anywhere;
+}
+
+.bt-astack .bt-bubble {
+  width: 100%;
+  max-width: 100%;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
 }
 
 .bt-bubble .bt-md :deep(p) {
   margin: 0;
 }
 
-.bt-bubble .bt-md :deep(p + p) {
-  margin-top: 8px;
+.bt-bubble .bt-md > :deep(* + *) {
+  margin-top: 12px;
+}
+
+.bt-bubble .bt-md :deep(h1) {
+  font-size: 1.25em;
+  line-height: 1.4;
+  font-weight: 600;
+}
+
+.bt-bubble .bt-md :deep(h2) {
+  font-size: 1.14em;
+  line-height: 1.4;
+  font-weight: 600;
+}
+
+.bt-bubble .bt-md :deep(h3) {
+  font-size: 1.04em;
+  line-height: 1.45;
+  font-weight: 600;
 }
 
 .bt-bubble .bt-md :deep(ul),
 .bt-bubble .bt-md :deep(ol) {
-  margin: 6px 0;
-  padding-left: 20px;
+  margin: 0;
+  padding-left: 22px;
+}
+
+.bt-bubble .bt-md :deep(ul) {
+  list-style-type: disc;
+}
+
+.bt-bubble .bt-md :deep(ol) {
+  list-style-type: decimal;
 }
 
 .bt-bubble .bt-md :deep(li + li) {
-  margin-top: 4px;
+  margin-top: 6px;
+}
+
+.bt-bubble .bt-md :deep(blockquote) {
+  margin: 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--bt-line-2);
+  color: var(--bt-ink-2);
 }
 
 .bt-bubble .bt-md :deep(pre) {
-  margin: 8px 0 0;
-  padding: 10px 12px;
+  margin: 0;
+  padding: 12px 14px;
   border-radius: 10px;
-  background: rgba(128, 128, 128, 0.12);
+  background: var(--bt-code-bg);
+  border: 0.5px solid var(--bt-line);
   overflow-x: auto;
   font-size: 13px;
   line-height: 20px;
+}
+
+.bt-bubble .bt-md :deep(code) {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bt-inline-code-bg);
+  font-size: 0.9em;
+}
+
+.bt-bubble .bt-md :deep(pre code) {
+  padding: 0;
+  background: transparent;
+  font-size: inherit;
 }
 
 .bt-bubble .bt-md :deep(a) {
@@ -2049,12 +2690,18 @@ onBeforeUnmount(() => {
   text-decoration: none;
 }
 
-/* Quiet DS-Bot Thought & Tools Fold */
+/* Quiet DSH Thought & Tools Fold */
 .dsb-thought-block {
-  max-width: min(82%, calc(100% - 48px));
+  width: 100%;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.dsb-thought-block:has(+ .bt-msg) {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--bt-line);
 }
 
 .dsb-thought-toggle {
@@ -2449,7 +3096,7 @@ onBeforeUnmount(() => {
   background: var(--bt-card);
   border: 1px solid var(--bt-line-2);
   box-shadow: 0 2px 10px -2px rgba(0, 0, 0, 0.08);
-  padding: 7px 8px 7px 10px;
+  padding: 8px;
   transition: border-color 0.14s ease, border-radius 0.12s ease;
 }
 
@@ -2573,13 +3220,22 @@ onBeforeUnmount(() => {
 }
 
 .dsb-composer-input {
+  display: flex;
+  align-items: center;
   flex: 1 1 0;
   min-width: 0;
-  padding: 0 6px;
+  min-height: 30px;
+  padding: 0 8px;
+}
+
+.dsb-composer-input:first-child {
+  padding-left: 10px;
 }
 
 .dsb-composer-input textarea {
+  display: block;
   width: 100%;
+  min-height: 24px;
   max-height: 168px;
   margin: 0;
   padding: 3px 0;
@@ -2826,5 +3482,125 @@ onBeforeUnmount(() => {
 .bt-soft-danger {
   color: var(--bt-danger);
   border-color: color-mix(in srgb, var(--bt-danger) 32%, transparent);
+}
+
+/* Mobile-only overrides matching cc-sandbox WorkBuddy Mobile (MOBILE-01 ~ MOBILE-04) */
+.dsb-side-mobile-head {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .bt-side-top,
+  .dsb-head,
+  .dsb-composer-tools,
+  .dsb-composer-trailing {
+    display: none;
+  }
+
+  .dsb-side {
+    width: min(84vw, 320px);
+    padding: env(safe-area-inset-top, 0px) 12px max(12px, env(safe-area-inset-bottom, 0px));
+    border-right: 0;
+    background: color-mix(in srgb, var(--bt-sidebar) 94%, transparent);
+    -webkit-backdrop-filter: blur(14px);
+    backdrop-filter: blur(14px);
+    box-shadow: 12px 0 32px rgba(0, 0, 0, 0.35);
+  }
+
+  .dsb-side-mobile-head {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    height: 52px;
+    flex: none;
+  }
+
+  .dsb-search-input {
+    height: 40px;
+    font-size: 16px;
+    border-radius: 12px;
+    padding: 0 12px;
+  }
+
+  .bt-row {
+    min-height: 48px;
+    padding: 8px 10px;
+  }
+
+  .dsb-foot-pill {
+    min-height: 44px;
+    border-radius: 999px;
+  }
+
+  .dsb-scroll {
+    padding: calc(62px + env(safe-area-inset-top, 0px)) 14px 16px;
+  }
+
+  .dsb-composer-root {
+    padding: 4px 12px 10px;
+  }
+
+  .dsb-composer-shell {
+    border-radius: 22px;
+    padding: 10px 10px 8px 12px;
+  }
+
+  .dsb-composer-input {
+    padding: 0 2px;
+  }
+
+  .dsb-composer-input:first-child {
+    padding-left: 2px;
+  }
+
+  .dsb-composer-input textarea {
+    font-size: 16px;
+    line-height: 22px;
+    min-height: 24px;
+    max-height: 132px;
+    padding: 2px 0;
+  }
+
+  .dsb-plus-btn--mobile,
+  .dsb-send--mobile,
+  :deep(.dsb-model-btn--mobile) {
+    width: 36px;
+    height: 36px;
+  }
+
+  .dsb-composer-mobile-bar {
+    margin-top: 6px;
+  }
+
+  .dsb-details-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 48;
+    background: rgba(0, 0, 0, 0.56);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+  }
+
+  .bt-panel {
+    inset: auto 0 0 0;
+    z-index: 50;
+    width: 100%;
+    max-height: 82dvh;
+    border-left: 0;
+    border-top: 1px solid var(--bt-line-2);
+    border-radius: 20px 20px 0 0;
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+    box-shadow: 0 -16px 40px rgba(0, 0, 0, 0.42);
+  }
+
+  .bt-panel-top {
+    height: 40px;
+  }
+
+  .bt-round,
+  .bt-soft-full {
+    min-height: 40px;
+  }
 }
 </style>

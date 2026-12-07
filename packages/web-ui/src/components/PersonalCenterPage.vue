@@ -20,13 +20,55 @@ const userRoleOptions: ReadonlyArray<StudioSelectOption> = [
   { value: 'admin', label: '管理员' },
 ]
 
-const emit = defineEmits<{ close: [] }>()
+const props = withDefaults(defineProps<{
+  mobileSubOpen?: boolean
+}>(), {
+  mobileSubOpen: false,
+})
+
+const emit = defineEmits<{
+  close: []
+  'update:mobileSubOpen': [open: boolean]
+}>()
 
 const store = useHubStore()
 const { settings, resetTypography, resetEditingTheme, resetAllAppearance } = useAppearanceSettings()
 
 type CenterSection = 'appearance' | 'mais-bot' | 'servers' | 'add-node' | 'connection' | 'security' | 'users'
 const activeSection = ref<CenterSection>('appearance')
+const localMobileSubOpen = ref(false)
+const mobileDetailOpen = computed({
+  get: () => props.mobileSubOpen || localMobileSubOpen.value,
+  set: (val: boolean) => {
+    localMobileSubOpen.value = val
+    emit('update:mobileSubOpen', val)
+  },
+})
+
+function openMobileSection(id: CenterSection): void {
+  activeSection.value = id
+  mobileDetailOpen.value = true
+}
+
+const onlineNodesPercent = computed(() => {
+  if (store.nodes.length === 0) return 0
+  return Math.round((store.onlineNodesCount / store.nodes.length) * 100)
+})
+
+function sectionSummary(id: CenterSection): string {
+  switch (id) {
+    case 'appearance':
+      return settings.value.displayMode === 'light' ? '浅色' : settings.value.displayMode === 'dark' ? '深色' : '跟随系统'
+    case 'servers':
+      return `${store.onlineNodesCount}/${store.nodes.length} 在线`
+    case 'mais-bot':
+      return store.maisBotModelConfig?.selectedModel || store.maisBotModelConfig?.currentModel || '默认'
+    case 'users':
+      return `${store.usersList.length} 人`
+    default:
+      return ''
+  }
+}
 
 const navItems = computed(() => {
   const items: Array<{ id: CenterSection; label: string; icon: string }> = [
@@ -149,9 +191,9 @@ async function handleLogout(): Promise<void> {
 </script>
 
 <template>
-  <div class="workspace-viewport flex flex-col bg-studio-bg text-studio-ink overflow-hidden md:flex-row">
-    <!-- Left Settings Navigation Sidebar -->
-    <aside class="w-full md:w-60 shrink-0 bg-studio-panel border-b md:border-b-0 md:border-r border-studio-border flex flex-col justify-between">
+  <div class="workspace-viewport flex flex-col dot-canvas text-studio-ink overflow-hidden md:flex-row">
+    <!-- Left Settings Navigation Sidebar (Desktop) -->
+    <aside class="hidden md:flex w-60 shrink-0 bg-studio-panel/80 backdrop-blur-xl border-r border-studio-border flex-col justify-between">
       <div>
         <div class="h-14 px-4 border-b border-studio-border bg-studio-header flex items-center justify-between gap-2 transition-colors">
           <button
@@ -165,7 +207,7 @@ async function handleLogout(): Promise<void> {
           <span class="text-xs font-semibold text-studio-muted">个人中心</span>
         </div>
 
-        <nav class="p-2.5 flex md:flex-col gap-1 overflow-x-auto">
+        <nav class="p-2.5 flex flex-col gap-1 overflow-x-auto">
           <button
             v-for="item in navItems"
             :key="item.id"
@@ -183,7 +225,7 @@ async function handleLogout(): Promise<void> {
       </div>
 
       <!-- Current User Footer -->
-      <div v-if="store.currentUser" class="hidden md:flex flex-col gap-2 p-3 border-t border-studio-border">
+      <div v-if="store.currentUser" class="flex flex-col gap-2 p-3 border-t border-studio-border">
         <div class="flex items-center justify-between gap-2 px-1">
           <div class="min-w-0">
             <div class="text-xs font-medium text-studio-ink truncate">{{ store.currentUser.displayName }}</div>
@@ -203,26 +245,108 @@ async function handleLogout(): Promise<void> {
       </div>
     </aside>
 
-    <!-- Right Content Pane -->
-    <div class="flex-1 flex flex-col min-w-0 min-h-0">
-      <header class="h-14 px-6 border-b border-studio-border bg-studio-header flex items-center justify-between shrink-0 transition-colors">
+    <!-- Mobile Root Index: cc-sandbox MobileAccountSummary + Grouped Menu -->
+    <div v-if="!mobileDetailOpen" class="flex flex-1 flex-col min-h-0 md:hidden">
+      <header class="mobile-topbar">
+        <div class="mobile-topbar__side" />
+        <div class="mobile-topbar__center">
+          <span class="mobile-topbar__title">我的</span>
+        </div>
+        <div class="mobile-topbar__side mobile-topbar__side--right" />
+      </header>
+
+      <div class="mobile-scroll-hidden flex-1 overflow-y-auto overscroll-contain px-4 pb-6 pt-2 flex flex-col gap-4">
+        <!-- MobileAccountSummary-style Card -->
+        <section aria-label="账户概览" class="rounded-2xl border border-studio-border bg-studio-panel/85 p-4 flex flex-col gap-3.5">
+          <div class="flex items-center gap-3">
+            <div class="flex size-12 shrink-0 items-center justify-center rounded-full bg-studio-accent-soft border border-studio-accent/30 text-base font-semibold text-studio-accent">
+              {{ (store.currentUser?.displayName || store.currentUser?.username || 'M').slice(0, 1).toUpperCase() }}
+            </div>
+            <div class="min-w-0 flex-1">
+              <div class="truncate text-base font-semibold text-studio-ink">
+                {{ store.currentUser?.displayName || '本地访问' }}
+              </div>
+              <div class="truncate font-mono text-xs text-studio-muted">
+                {{ store.currentUser ? `@${store.currentUser.username}` : (store.hubConnected ? '已连接 Hub' : '未连接') }}
+              </div>
+            </div>
+            <span
+              class="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium"
+              :class="store.hubConnected ? 'bg-studio-accent-soft text-studio-accent' : 'bg-studio-bg text-studio-muted border border-studio-border'"
+            >
+              {{ store.currentUser?.role === 'admin' ? '管理员' : (store.hubConnected ? '在线' : '离线') }}
+            </span>
+          </div>
+
+          <div class="flex flex-col gap-1.5">
+            <div class="flex items-center justify-between text-xs text-studio-muted">
+              <span>在线服务器节点 ({{ store.onlineNodesCount }}/{{ store.nodes.length }})</span>
+              <strong class="font-mono text-studio-ink">{{ onlineNodesPercent }}%</strong>
+            </div>
+            <div class="h-1.5 w-full overflow-hidden rounded-full bg-studio-bg">
+              <div class="h-full rounded-full bg-studio-accent transition-all" :style="{ width: `${onlineNodesPercent}%` }" />
+            </div>
+          </div>
+        </section>
+
+        <!-- Grouped Settings List -->
+        <section aria-label="设置项" class="rounded-2xl border border-studio-border bg-studio-panel/80 divide-y divide-studio-border/60 overflow-hidden">
+          <button
+            v-for="item in navItems"
+            :key="item.id"
+            type="button"
+            class="flex w-full min-h-[52px] items-center justify-between gap-3 px-4 py-3 text-left active:bg-studio-bg/60"
+            @click="openMobileSection(item.id)"
+          >
+            <span class="flex min-w-0 items-center gap-3">
+              <span aria-hidden="true" class="material-symbols-outlined text-studio-accent">{{ item.icon }}</span>
+              <span class="truncate text-sm font-medium text-studio-ink">{{ item.label }}</span>
+            </span>
+            <span class="flex shrink-0 items-center gap-1 text-xs text-studio-muted">
+              <span v-if="sectionSummary(item.id)">{{ sectionSummary(item.id) }}</span>
+              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">chevron_right</span>
+            </span>
+          </button>
+        </section>
+
+        <button
+          v-if="store.currentUser"
+          type="button"
+          class="min-h-[48px] w-full rounded-2xl border border-rose-500/35 bg-rose-500/10 text-sm font-medium text-rose-300 active:opacity-80"
+          @click="handleLogout"
+        >
+          退出登录
+        </button>
+      </div>
+    </div>
+
+    <!-- Right Content Pane (Desktop always visible, Mobile when a section is pushed) -->
+    <div class="flex-1 flex-col min-w-0 min-h-0" :class="mobileDetailOpen ? 'flex' : 'hidden md:flex'">
+      <header class="mobile-topbar border-b border-studio-border/60 bg-studio-header md:hidden">
+        <div class="mobile-topbar__side">
+          <button
+            type="button"
+            aria-label="返回我的"
+            class="mobile-header-disc"
+            @click="mobileDetailOpen = false"
+          >
+            <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">chevron_left</span>
+          </button>
+        </div>
+        <div class="mobile-topbar__center">
+          <span class="mobile-topbar__title">{{ activeNav.label }}</span>
+        </div>
+        <div class="mobile-topbar__side mobile-topbar__side--right" />
+      </header>
+
+      <header class="hidden md:flex h-14 px-6 border-b border-studio-border bg-studio-header items-center justify-between shrink-0 transition-colors">
         <div class="flex items-center gap-2 text-sm font-semibold text-studio-ink">
           <span class="material-symbols-outlined text-studio-accent">{{ activeNav.icon }}</span>
           <span>{{ activeNav.label }}</span>
         </div>
-        <div v-if="store.currentUser" class="flex items-center gap-2 md:hidden">
-          <span class="text-xs text-studio-muted">{{ store.currentUser.displayName }}</span>
-          <button
-            type="button"
-            class="studio-header-btn border border-rose-500/35 text-rose-300"
-            @click="handleLogout"
-          >
-            退出
-          </button>
-        </div>
       </header>
 
-      <main class="flex-1 overflow-y-auto px-5 py-6 md:px-10 md:py-8">
+      <main class="mobile-scroll-hidden mobile-safe-bottom flex-1 overflow-y-auto px-4 py-5 md:px-10 md:py-8">
         <!-- Appearance Settings -->
         <div v-if="activeSection === 'appearance'" class="max-w-3xl mx-auto flex flex-col gap-8">
           <!-- Section 1: 主题模式 -->

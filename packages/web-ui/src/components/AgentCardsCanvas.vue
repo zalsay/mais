@@ -3,10 +3,10 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { NodeStatus } from '@dsh-hub/protocol'
 import { useHubStore } from '../stores/hubStore.js'
 import type { HubSessionView, SessionStatusCategory } from '../types.js'
-import type { SessionTitleGroup } from '../utils/sessionGroups.js'
+import { isWorkspaceVisibleSession, type SessionTitleGroup } from '../utils/sessionGroups.js'
 import BotIcon from './BotIcon.vue'
 import StatusDot from './StatusDot.vue'
-import { effectiveBotColor, nodeAvatarBoxStyle } from '../utils/botCatalog.js'
+import { effectiveBotColor, nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
 import { buildJoinedBotsList, type JoinedBotItem } from '../utils/botWorkspace.js'
 
 const props = defineProps<{
@@ -15,6 +15,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   newSession: [serverId: string]
+  openCoordinator: [trigger: HTMLElement]
 }>()
 
 const store = useHubStore()
@@ -68,10 +69,11 @@ const joinedBotCards = computed<JoinedBotCanvasCard[]>(() => {
     store.nodeAppearance,
   )
     .filter((bot) => {
+      const session = sessionByKey.get(bot.key)
+      if (session && !isWorkspaceVisibleSession(session)) return false
       if (store.serverFilter !== 'all' && bot.serverId !== store.serverFilter) return false
       if (store.statusFilter !== 'all' && bot.statusCategory !== store.statusFilter) return false
       if (!q) return true
-      const session = sessionByKey.get(bot.key)
       return (
         bot.displayName.toLowerCase().includes(q)
         || bot.serverName.toLowerCase().includes(q)
@@ -126,6 +128,7 @@ interface ServerSessionGroup {
 
 const startingServerId = ref<string | null>(null)
 const startError = ref<{ serverId: string; message: string } | null>(null)
+const joinedBotsExpanded = ref(true)
 
 async function startConversation(group: ServerSessionGroup): Promise<void> {
   if (group.nodeStatus !== 'online' || startingServerId.value) return
@@ -151,7 +154,7 @@ async function startConversation(group: ServerSessionGroup): Promise<void> {
 
 const sessionCountByServer = computed(() => {
   const counts = new Map<string, number>()
-  for (const s of store.sessions) {
+  for (const s of store.workspaceSessions) {
     counts.set(s.serverId, (counts.get(s.serverId) ?? 0) + 1)
   }
   return counts
@@ -405,9 +408,53 @@ watch(
 <template>
   <section
     ref="containerEl"
-    class="relative flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-3 py-4 md:gap-6 md:px-6 md:py-6 lg:px-12 lg:py-8 mobile-safe-bottom"
+    class="mobile-scroll-hidden relative flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-3 pb-4 pt-0 md:gap-6 md:px-6 md:py-6 lg:px-12 lg:py-8 mobile-safe-bottom"
     @scroll="drawConnections"
   >
+    <!-- Unified Mobile Top Bar (cc-sandbox MOBILE-01) -->
+    <header class="mobile-topbar -mx-3 md:hidden">
+      <div class="mobile-topbar__side">
+        <button
+          type="button"
+          class="mobile-header-disc"
+          aria-label="打开 Mais Bot 调度"
+          @click="emit('openCoordinator', $event.currentTarget as HTMLElement)"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">smart_toy</span>
+        </button>
+      </div>
+      <div class="mobile-topbar__center">
+        <span class="mobile-topbar__title">工作台</span>
+        <span class="mobile-topbar__sub">{{ store.onlineNodesCount }}/{{ store.nodes.length }} 台节点在线</span>
+      </div>
+      <div class="mobile-topbar__side mobile-topbar__side--right">
+        <div class="mobile-header-capsule">
+          <button
+            type="button"
+            class="mobile-header-disc"
+            :aria-label="searchOpen ? '关闭搜索' : '搜索会话'"
+            @click="toggleSearch"
+          >
+            <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">search</span>
+          </button>
+          <button
+            v-if="serverGroups.length > 0"
+            type="button"
+            class="mobile-header-disc"
+            :aria-label="allCollapsed ? '展开服务器' : '收起服务器'"
+            @click="toggleAllGroups"
+          >
+            <span
+              aria-hidden="true"
+              class="material-symbols-outlined ui-icon-sm transition-transform duration-150"
+              :class="allCollapsed ? '-rotate-90' : ''"
+            >
+              expand_more
+            </span>
+          </button>
+        </div>
+      </div>
+    </header>
     <div v-if="membershipNotice" class="studio-dropdown-panel sticky top-0 z-40 flex items-center justify-between gap-3 px-3 py-2 text-xs"
       :role="membershipNotice.error ? 'alert' : 'status'"
       :class="membershipNotice.error ? 'text-rose-400' : 'text-studio-accent'">
@@ -486,10 +533,10 @@ watch(
     </svg>
 
     <!-- Canvas Top Title & Filter Bar -->
-    <div class="relative z-10 mx-auto grid w-full max-w-5xl shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 md:grid-cols-[auto_minmax(0,1fr)_auto] md:gap-4">
-      <h2 class="col-start-1 row-start-1 inline-flex min-h-7 items-center whitespace-nowrap text-lg leading-none font-semibold text-studio-ink">所有会话</h2>
+    <div class="relative z-10 mx-auto grid w-full max-w-5xl shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2.5 md:grid-cols-[auto_minmax(0,1fr)_auto] md:gap-4">
+      <h2 class="hidden md:inline-flex col-start-1 row-start-1 min-h-7 items-center whitespace-nowrap text-lg leading-none font-semibold text-studio-ink">所有会话</h2>
 
-      <div class="col-start-2 row-start-1 flex items-center justify-self-end gap-2 md:col-start-3">
+      <div class="hidden md:flex col-start-2 row-start-1 items-center justify-self-end gap-2 md:col-start-3">
         <button
           ref="searchButton"
           type="button"
@@ -533,7 +580,7 @@ watch(
       />
 
       <div
-        class="col-span-2 flex min-w-0 flex-wrap items-center gap-2 md:col-start-2 md:col-end-3 md:row-start-1 md:justify-end"
+        class="mobile-scroll-hidden col-span-2 flex min-w-0 flex-nowrap overflow-x-auto items-center gap-2 pb-0.5 md:pb-0 md:flex-wrap md:col-start-2 md:col-end-3 md:row-start-1 md:justify-end"
         :class="searchOpen ? 'max-md:row-start-3' : 'max-md:row-start-2'"
       >
         <button
@@ -588,54 +635,56 @@ watch(
     <!-- DSH Services Status Strip -->
     <div
       v-if="store.nodes.length > 0"
-      class="relative z-10 mx-auto w-full max-w-5xl shrink-0 rounded-xl border border-studio-border/80 bg-studio-panel/60 px-3.5 py-2.5 flex flex-wrap items-center gap-2"
+      class="mobile-scroll-hidden relative z-10 mx-auto w-full max-w-5xl shrink-0 rounded-xl border border-studio-border/80 bg-studio-panel/60 px-3 py-2 flex flex-nowrap overflow-x-auto md:flex-wrap md:px-3.5 md:py-2.5 items-center gap-2 transition-all"
     >
-      <div class="flex items-center gap-1.5 text-xs font-medium text-studio-muted pr-1 shrink-0">
-        <span aria-hidden="true" class="material-symbols-outlined text-studio-accent">dns</span>
-        <span>DSH 服务</span>
+      <button
+        type="button"
+        class="inline-flex h-7 max-md:min-h-9 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border px-2 text-xs font-medium transition-colors"
+        :class="store.serverFilter !== 'all'
+          ? 'border-studio-accent/60 bg-studio-accent-soft text-studio-ink cursor-pointer'
+          : 'border-transparent text-studio-muted cursor-default'"
+        :aria-label="store.serverFilter !== 'all' ? '显示全部服务' : `在线服务 ${store.onlineNodesCount}/${store.nodes.length}`"
+        :title="store.serverFilter !== 'all' ? '点击显示全部服务' : `在线服务 ${store.onlineNodesCount}/${store.nodes.length}`"
+        @click="store.serverFilter !== 'all' ? (store.serverFilter = 'all') : undefined"
+      >
+        <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm text-studio-accent">dns</span>
         <span class="font-mono text-[11px] text-studio-ink">{{ store.onlineNodesCount }}/{{ store.nodes.length }}</span>
-      </div>
+      </button>
 
       <button
         v-for="node in store.nodes"
         :key="node.serverId"
         type="button"
-        class="inline-flex h-7 max-md:min-h-9 items-center gap-1.5 rounded-full border px-2.5 text-xs leading-none transition-colors"
+        class="inline-flex h-7 max-md:min-h-9 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border px-2.5 text-xs leading-none transition-colors"
         :class="store.serverFilter === node.serverId
           ? 'border-studio-accent/60 bg-studio-accent-soft text-studio-ink'
           : 'border-studio-border bg-studio-bg/80 text-studio-muted hover:border-studio-accent/40 hover:text-studio-ink'"
-        :title="node.lastError || `${node.displayName} (${node.serverId}) · ${node.transport === 'reverse' ? '反向隧道' : '直连'}`"
+        :style="store.serverFilter === node.serverId ? serverThemeStyle(store.nodeAppearance(node.serverId).botColor) : undefined"
+        :title="node.lastError || `${node.displayName} (${node.serverId}) · ${nodeStatusLabel(node.status)}`"
         @click="toggleServerFilter(node.serverId)"
       >
-        <span class="w-2 h-2 rounded-full shrink-0" :class="nodeStatusDotClass(node.status)" />
         <BotIcon
           :size="15"
           :shape="store.nodeAppearance(node.serverId).botShape"
           :color="store.nodeAppearance(node.serverId).botColor"
           :class="!store.nodeAppearance(node.serverId).botColor ? 'text-studio-accent' : undefined"
         />
-        <span class="font-medium text-studio-ink truncate max-w-36">{{ node.displayName }}</span>
+        <span class="font-medium text-studio-ink truncate max-w-28 md:max-w-36">{{ node.displayName }}</span>
         <span
-          class="text-[11px]"
-          :class="node.status === 'online' ? 'text-studio-accent' : node.status === 'connecting' ? 'text-amber-300' : 'text-rose-300'"
+          class="material-symbols-outlined ui-icon-sm shrink-0"
+          :class="node.status === 'online'
+            ? 'text-emerald-400'
+            : node.status === 'connecting'
+              ? 'text-amber-300 animate-spin'
+              : 'text-rose-400'"
+          :aria-label="nodeStatusLabel(node.status)"
+          :title="nodeStatusLabel(node.status)"
         >
-          {{ nodeStatusLabel(node.status) }}
+          {{ node.status === 'online' ? 'wifi' : node.status === 'connecting' ? 'sync' : 'wifi_off' }}
         </span>
-        <span v-if="node.status === 'online' && node.rttMs !== undefined" class="font-mono text-[10px] text-studio-muted">
-          {{ node.rttMs }}ms
-        </span>
-        <span class="font-mono text-[10px] text-studio-muted">
+        <span class="font-mono text-[10px] text-studio-muted shrink-0">
           · {{ sessionCountByServer.get(node.serverId) ?? 0 }}
         </span>
-      </button>
-
-      <button
-        v-if="store.serverFilter !== 'all'"
-        type="button"
-        class="ml-auto inline-flex h-7 items-center rounded-full border border-studio-border px-2.5 text-[11px] text-studio-muted hover:text-studio-ink hover:border-studio-accent/40 transition-colors"
-        @click="store.serverFilter = 'all'"
-      >
-        显示全部服务
       </button>
     </div>
 
@@ -645,17 +694,29 @@ watch(
       aria-label="已加入 Mais Bot 的会话"
       class="relative z-10 mx-auto flex w-full max-w-5xl flex-col gap-3"
     >
-      <div class="flex items-center justify-between gap-2 px-1">
-        <div class="flex items-center gap-2 text-xs font-medium text-studio-ink">
-          <span class="material-symbols-outlined text-studio-accent ui-icon-sm">smart_toy</span>
-          <span>已加入 Mais Bot 的会话</span>
-          <span class="font-mono text-[11px] text-studio-muted px-2 py-0.5 rounded-full bg-studio-panel/75 border border-studio-border/60">
+      <div class="w-full flex items-center justify-between gap-2 px-3 py-2 md:px-4 rounded-xl border border-studio-border/80 bg-studio-panel/75 hover:border-studio-accent/45 transition-colors">
+        <button
+          type="button"
+          class="flex min-w-0 flex-1 items-center gap-2 text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-studio-accent/70"
+          :aria-expanded="joinedBotsExpanded"
+          @click="joinedBotsExpanded = !joinedBotsExpanded"
+        >
+          <span
+            aria-hidden="true"
+            class="material-symbols-outlined text-studio-muted transition-transform duration-150 shrink-0"
+            :class="!joinedBotsExpanded ? '-rotate-90' : ''"
+          >
+            expand_more
+          </span>
+          <span class="material-symbols-outlined text-studio-accent ui-icon-sm shrink-0">smart_toy</span>
+          <span class="text-xs font-medium text-studio-ink truncate">已加入 Mais Bot 的会话</span>
+          <span class="font-mono text-[11px] text-studio-muted px-2 py-0.5 rounded-full bg-studio-bg/60 border border-studio-border/60 shrink-0">
             {{ joinedBotCards.length }}
           </span>
-        </div>
+        </button>
       </div>
 
-      <div class="grid grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fit,minmax(min(100%,15.5rem),1fr))] md:gap-5">
+      <div v-if="joinedBotsExpanded" class="grid grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fit,minmax(min(100%,15.5rem),1fr))] md:gap-5">
         <article
           v-for="{ bot, session } in joinedBotCards"
           :key="`joined::${bot.key}`"

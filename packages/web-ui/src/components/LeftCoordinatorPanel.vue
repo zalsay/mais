@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { CoordinatorExecutionStatus, MaisScheduleOutcome, MaisScheduleStatus, MaisTask, MaisTaskStatus } from '@dsh-hub/protocol'
+import type { CoordinatorExecutionStatus, MaisScheduleOutcome, MaisScheduleStatus, MaisTask, MaisTaskStatus, ReasoningEffort } from '@dsh-hub/protocol'
+import { normalizeReasoningEffort } from '../utils/reasoningEffort.js'
 import CoordinatorRunList from './CoordinatorRunList.vue'
 import BotIcon from './BotIcon.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
+import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import MaisNativeChatEntry from './MaisNativeChatEntry.vue'
 import StudioSelect from './StudioSelect.vue'
 import { formatCoordinatorThinkingLabel } from '../utils/botWorkspace.js'
@@ -12,6 +14,7 @@ import type { MaisBotJoinedSession } from '../api/hubClient.js'
 import { useHubStore } from '../stores/hubStore.js'
 import type { HubSessionView, SessionStatusCategory } from '../types.js'
 import { nodeAvatarBoxStyle } from '../utils/botCatalog.js'
+import { useResizableSidebar } from '../utils/resizableSidebar.js'
 
 const props = withDefaults(defineProps<{ mobileOpen: boolean; desktopOpen?: boolean; expanded: boolean }>(), {
   desktopOpen: true,
@@ -101,7 +104,7 @@ interface MentionAgentOption {
   readonly online: boolean
   readonly canSend: boolean
   readonly joined: boolean
-  readonly source: 'config' | 'web' | 'session' | 'node'
+  readonly source: 'config' | 'web'
   readonly updatedAt: number
 }
 
@@ -152,51 +155,7 @@ const joinedAgents = computed<MentionAgentOption[]>(() => {
     .sort((a, b) => b.updatedAt - a.updatedAt || Number(b.online) - Number(a.online) || Number(b.canSend) - Number(a.canSend))
 })
 
-const selectableMentionAgents = computed<MentionAgentOption[]>(() => {
-  const joinedKeys = new Set(joinedAgents.value.map(item => item.key))
-  const coveredServers = new Set([
-    ...joinedAgents.value.map(item => item.serverId),
-    ...store.sessions.map(s => s.serverId),
-  ])
-  const recentOthers: MentionAgentOption[] = store.sessions
-    .filter(s => !joinedKeys.has(s.key))
-    .map((s): MentionAgentOption => {
-      const liveNode = store.nodes.find(n => n.serverId === s.serverId)
-      const online = liveNode ? liveNode.status === 'online' : true
-      return {
-        key: s.key,
-        serverId: s.serverId,
-        sessionId: s.sessionId,
-        label: s.title || s.sessionId,
-        displayName: s.title || `Session ${s.sessionId.slice(0, 8)}`,
-        serverName: s.serverName,
-        modelLabel: s.modelLabel,
-        statusCategory: s.statusCategory,
-        online,
-        canSend: true,
-        joined: false,
-        source: 'session',
-        updatedAt: s.updatedAt,
-      }
-    })
-    .sort((a, b) => b.updatedAt - a.updatedAt || Number(b.online) - Number(a.online))
-  const emptyOnlineNodes: MentionAgentOption[] = store.nodes
-    .filter(node => node.status === 'online' && !coveredServers.has(node.serverId))
-    .map((node): MentionAgentOption => ({
-      key: `node::${node.serverId}`,
-      serverId: node.serverId,
-      label: node.displayName,
-      displayName: node.displayName,
-      serverName: node.displayName,
-      statusCategory: 'idle',
-      online: true,
-      canSend: true,
-      joined: false,
-      source: 'node',
-      updatedAt: node.lastSeenAt ?? 0,
-    }))
-  return [...joinedAgents.value, ...recentOthers, ...emptyOnlineNodes]
-})
+const selectableMentionAgents = computed<MentionAgentOption[]>(() => joinedAgents.value)
 
 const selectedAgent = computed<MentionAgentOption | undefined>(() => (
   selectedAgentKey.value
@@ -217,12 +176,44 @@ const modelSelectorStatus = computed(() =>
 )
 const modelButtonTitle = computed(() => maisBotModelButtonTitle(modelSelector.value, modelSelectorStatus.value))
 
+const modelReasoningEffort = computed<ReasoningEffort>(() =>
+  normalizeReasoningEffort(modelConfig.value?.reasoningEffort),
+)
+
 async function changeMaisBotModel(nextValue: string): Promise<void> {
   const requested = nextValue || null
   if (modelSelectorDisabled.value) return
   modelSelectError.value = ''
   try {
-    await store.updateMaisBotModelConfig({ action: 'select', model: requested })
+    await store.updateMaisBotModelConfig({
+      action: 'select',
+      model: requested,
+      reasoningEffort: modelReasoningEffort.value,
+    })
+  } catch (error) {
+    modelSelectError.value = error instanceof Error ? error.message : String(error)
+  }
+}
+
+async function changeMaisBotReasoningEffort(effort: ReasoningEffort): Promise<void> {
+  if (modelSelectorDisabled.value) return
+  const cfg = modelConfig.value
+  const connectedTarget = (
+    modelSelector.value.selected
+    || cfg?.currentModel
+    || cfg?.defaultModel
+    || cfg?.serverDefaultModel
+    || cfg?.models.find(m => m.available && m.selectable)?.id
+    || null
+  )
+  const requested = cfg?.sessionConnected ? connectedTarget : (modelSelector.value.selected || null)
+  modelSelectError.value = ''
+  try {
+    await store.updateMaisBotModelConfig({
+      action: 'select',
+      model: requested,
+      reasoningEffort: effort,
+    })
   } catch (error) {
     modelSelectError.value = error instanceof Error ? error.message : String(error)
   }
@@ -357,7 +348,28 @@ onMounted(() => {
   if (store.hubConnected) void store.refreshMaisBotSessions()
 })
 
+const sidebarEl = ref<HTMLElement | null>(null)
+const {
+  minWidth: sidebarMinWidth,
+  resizing: resizingSidebar,
+  sidebarWidth,
+  sidebarStyle: coordinatorSidebarStyle,
+  maxWidth: maxSidebarWidth,
+  startResize: startSidebarResize,
+  stopResize: stopSidebarResize,
+  resetWidth: resetSidebarWidth,
+  onResizerKeydown: onSidebarResizerKeydown,
+} = useResizableSidebar({
+  storageKey: 'dsh_workspace_sidebar_width',
+  defaultWidth: 340,
+  minWidth: 240,
+  sidebarEl,
+  isDisabled: () => props.expanded || (typeof window !== 'undefined' && window.innerWidth < 768),
+  cssVar: '--coord-side-width',
+})
+
 onBeforeUnmount(() => {
+  stopSidebarResize()
   document.removeEventListener('pointerdown', handleOutsidePointerDown)
 })
 
@@ -456,16 +468,48 @@ defineExpose({
 <template>
   <aside
     id="coordinator-panel"
+    ref="sidebarEl"
     :role="mobileOpen && !expanded ? 'dialog' : undefined"
     :aria-modal="(mobileOpen && !expanded) || undefined"
     aria-label="Mais Bot 对话区"
-    class="min-h-0 min-w-0 flex-col card-surface"
+    class="min-h-0 min-w-0 flex-col"
     :class="expanded
-      ? 'flex flex-1'
-      : ['shrink-0 border-studio-border md:static md:z-10 md:h-auto md:max-h-none md:w-80 md:rounded-none md:border-0 md:border-r md:shadow-none lg:w-96',
+      ? 'flex flex-1 dot-canvas'
+      : ['coordinator-sidebar card-surface shrink-0 border-studio-border md:z-10 md:h-auto md:max-h-none md:rounded-none md:border-0 md:border-r md:shadow-none',
         desktopOpen ? 'md:flex' : 'md:hidden',
-        mobileOpen ? 'absolute inset-x-0 bottom-0 z-40 flex h-[min(78%,40rem)] rounded-t-2xl border-t shadow-xl' : 'hidden']"
+        mobileOpen ? 'mobile-safe-bottom absolute inset-x-0 bottom-0 z-40 flex h-[min(84dvh,42rem)] rounded-t-[20px] border-t shadow-2xl' : 'hidden']"
+    :style="!expanded ? coordinatorSidebarStyle : undefined"
   >
+    <div
+      v-if="!expanded && desktopOpen"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="拖动调整工作台左侧栏宽度"
+      title="拖动调整宽度（最大半屏），双击恢复默认"
+      :aria-valuemin="sidebarMinWidth"
+      :aria-valuemax="maxSidebarWidth()"
+      :aria-valuenow="sidebarWidth"
+      tabindex="0"
+      class="sidebar-resizer hidden md:block"
+      :class="{ 'is-dragging': resizingSidebar }"
+      @pointerdown="startSidebarResize"
+      @dblclick="resetSidebarWidth"
+      @keydown="onSidebarResizerKeydown"
+    />
+    <div v-if="mobileOpen && !expanded" class="md:hidden shrink-0 px-4 pt-2 pb-2 border-b border-studio-border/60">
+      <div class="mobile-sheet-handle mb-2" aria-hidden="true" />
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-sm font-semibold text-studio-ink">Mais Bot 调度</span>
+        <button
+          type="button"
+          aria-label="关闭 Mais Bot 调度"
+          class="mobile-header-disc"
+          @click="emit('close')"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">close</span>
+        </button>
+      </div>
+    </div>
     <nav v-if="expanded" aria-label="Mais Bot 视图" class="flex shrink-0 items-center gap-1 border-b border-studio-border px-3 py-1 md:px-6">
       <button v-for="item in views" :key="item.id" type="button" :aria-pressed="view === item.id"
         class="mobile-tap min-h-10 shrink-0 rounded-md px-2.5 text-xs hover:text-studio-ink md:px-3"
@@ -564,13 +608,16 @@ defineExpose({
           </span>
           <span>{{ msg.text }}</span>
         </div>
-        <div v-else class="flex flex-col gap-2 text-sm text-studio-ink leading-relaxed">
+        <div
+          v-else-if="msg.text.trim() || msg.badge || msg.sessionTarget || (msg.mentions?.length ?? 0) > 0"
+          class="flex flex-col gap-2 text-sm text-studio-ink leading-relaxed"
+        >
           <div class="flex items-center gap-1.5 text-xs text-studio-muted">
             <BotIcon class="text-studio-accent" :size="19" />
             <span class="font-semibold text-studio-ink">Mais Bot</span>
             <span v-if="msg.badge">· {{ msg.badge }}</span>
           </div>
-          <p class="whitespace-pre-wrap">
+          <p v-if="msg.text.trim() || (msg.mentions?.length ?? 0) > 0" class="whitespace-pre-wrap">
             {{ msg.text }}
             <span
               v-for="mention in msg.mentions ?? []"
@@ -636,11 +683,11 @@ defineExpose({
       <div
         v-if="mentionMenuOpen"
         role="listbox"
-        aria-label="选择会话或已加入 Mais Bot 的 Agent"
+        aria-label="选择已加入 Mais Bot 的 Agent"
         class="studio-dropdown-panel absolute bottom-full left-3 right-3 z-30 mb-2 overflow-hidden"
       >
         <div class="flex items-center justify-between gap-2 border-b border-studio-border/80 px-3 py-2 text-[11px] text-studio-muted">
-          <span class="font-medium text-studio-ink">选择 Agent / 会话（最近优先）</span>
+          <span class="font-medium text-studio-ink">选择已加入 Mais Bot 的 Agent</span>
           <button
             type="button"
             class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-studio-muted hover:text-studio-ink disabled:opacity-40"
@@ -652,13 +699,13 @@ defineExpose({
           </button>
         </div>
         <div v-if="store.maisBotSessionsLoading && selectableMentionAgents.length === 0" class="px-3 py-3 text-xs text-studio-muted">
-          正在读取可选会话…
+          正在读取已加入的 Agent…
         </div>
         <div v-else-if="selectableMentionAgents.length === 0" class="px-3 py-3 text-xs leading-relaxed text-studio-muted">
-          暂无可选会话，请先在节点上创建或连接会话。
+          暂无已加入 Mais Bot 的 Agent，请在工作台会话卡片中点击「加入到 Mais Bot」。
         </div>
         <div v-else-if="filteredJoinedAgents.length === 0" class="px-3 py-3 text-xs text-studio-muted">
-          没有匹配的会话
+          没有匹配的 Agent
         </div>
         <div v-else class="max-h-60 overflow-y-auto p-1">
           <button
@@ -698,11 +745,9 @@ defineExpose({
               class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
               :class="!agent.online
                 ? 'bg-rose-500/15 text-rose-300'
-                : agent.joined
-                  ? (agent.canSend ? 'bg-studio-accent-soft text-studio-accent' : 'bg-amber-500/15 text-amber-300')
-                  : 'bg-studio-bg/70 text-studio-muted border border-studio-border/80'"
+                : (agent.canSend ? 'bg-studio-accent-soft text-studio-accent' : 'bg-amber-500/15 text-amber-300')"
             >
-              {{ !agent.online ? '离线' : agent.source === 'node' ? '发起对话' : agent.joined ? (agent.canSend ? '已加入 · 可发送' : '已加入 · 只读') : '最近会话' }}
+              {{ !agent.online ? '离线' : (agent.canSend ? '已加入 · 可发送' : '已加入 · 只读') }}
             </span>
           </button>
         </div>
@@ -786,7 +831,7 @@ defineExpose({
           icon="auto_awesome"
           placement="top"
           align="right"
-          menu-min-width-class="min-w-[15rem] max-w-[19rem]"
+          menu-min-width-class="min-w-[17rem] max-w-[20rem]"
           :title="modelButtonTitle"
           :model-value="modelSelector.selected"
           :options="modelSelector.options"
@@ -794,21 +839,30 @@ defineExpose({
           :active-indicator="Boolean(modelSelector.selected)"
           @update:model-value="changeMaisBotModel"
         >
+          <template #slider="{ openModels, selectedLabel }">
+            <ReasoningEffortSlider
+              :model-value="modelReasoningEffort"
+              :model-label="selectedLabel"
+              interactive-model
+              :disabled="modelSelectorDisabled"
+              @open-models="openModels"
+              @update:model-value="changeMaisBotReasoningEffort"
+            />
+          </template>
+          <template #menu-actions>
+            <button
+              v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
+              type="button"
+              aria-label="刷新 Mais Bot 模型"
+              title="刷新 Mais Bot 模型"
+              class="mobile-tap inline-flex size-6 shrink-0 items-center justify-center rounded-md text-studio-muted hover:bg-studio-bg/60 hover:text-studio-ink"
+              @mousedown.prevent
+              @click.stop="store.refreshMaisBotModelConfig()"
+            >
+              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
+            </button>
+          </template>
           <template #menu-header>
-            <div class="mb-1 flex items-center justify-between gap-2 border-b border-studio-border/60 px-2 pb-1.5 pt-0.5 text-[11px] text-studio-muted">
-              <span class="truncate font-medium text-studio-ink/90">Mais Bot 模型</span>
-              <button
-                v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
-                type="button"
-                aria-label="刷新 Mais Bot 模型"
-                title="刷新 Mais Bot 模型"
-                class="mobile-tap inline-flex size-6 shrink-0 items-center justify-center rounded-md text-studio-muted hover:bg-studio-bg/60 hover:text-studio-ink"
-                @mousedown.prevent
-                @click.stop="store.refreshMaisBotModelConfig()"
-              >
-                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
-              </button>
-            </div>
             <p v-if="modelSelectorStatus" role="status" class="px-2 pb-1 text-[11px] text-studio-muted">
               {{ modelSelectorStatus }}
             </p>
@@ -826,3 +880,14 @@ defineExpose({
     </form>
   </aside>
 </template>
+
+<style scoped>
+@media (min-width: 768px) {
+  .coordinator-sidebar {
+    position: relative;
+    width: clamp(240px, var(--coord-side-width, 340px), 50%);
+    min-width: 240px;
+    max-width: 50%;
+  }
+}
+</style>

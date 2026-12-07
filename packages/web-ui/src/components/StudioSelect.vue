@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useSlots, watch } from 'vue'
+import { serverThemeStyle } from '../utils/botCatalog.js'
 
 export interface StudioSelectOption {
   readonly value: string
@@ -13,10 +14,11 @@ const props = withDefaults(defineProps<{
   modelValue: string
   options: ReadonlyArray<StudioSelectOption>
   placeholder?: string
+  modelsTitle?: string
   disabled?: boolean
   ariaLabel?: string
   title?: string
-  variant?: 'field' | 'compact' | 'ghost' | 'icon'
+  variant?: 'field' | 'compact' | 'ghost' | 'icon' | 'pill'
   icon?: string
   triggerClass?: string
   activeIndicator?: boolean
@@ -24,8 +26,10 @@ const props = withDefaults(defineProps<{
   placement?: 'auto' | 'top' | 'bottom'
   align?: 'stretch' | 'left' | 'right'
   menuMinWidthClass?: string
+  accentColor?: string | null
 }>(), {
   placeholder: '请选择',
+  modelsTitle: '选择模型',
   disabled: false,
   variant: 'field',
   icon: 'auto_awesome',
@@ -33,6 +37,7 @@ const props = withDefaults(defineProps<{
   placement: 'auto',
   align: 'stretch',
   menuMinWidthClass: 'min-w-[11rem]',
+  accentColor: undefined,
 })
 
 const emit = defineEmits<{
@@ -40,12 +45,30 @@ const emit = defineEmits<{
   change: [value: string]
 }>()
 
+const slots = useSlots()
+const hasSliderView = computed(() => Boolean(slots.slider))
+const panelThemeStyle = computed(() => serverThemeStyle(props.accentColor))
+
 const rootRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<HTMLButtonElement | null>(null)
 const listRef = ref<HTMLElement | null>(null)
 const open = ref(false)
+const panelView = ref<'slider' | 'models'>('models')
+const isMobile = ref(false)
 const resolvedPlacement = ref<'top' | 'bottom'>('bottom')
 const highlightedIndex = ref(-1)
+let mobileMedia: MediaQueryList | undefined
+
+const syncIsMobile = () => {
+  isMobile.value = mobileMedia?.matches ?? false
+}
+
+onMounted(() => {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+  mobileMedia = window.matchMedia('(max-width: 767px)')
+  syncIsMobile()
+  mobileMedia.addEventListener('change', syncIsMobile)
+})
 
 const selectedOption = computed(() =>
   props.options.find(opt => opt.value === props.modelValue),
@@ -107,8 +130,9 @@ function scrollHighlightedIntoView(): void {
 }
 
 function openMenu(): void {
-  if (props.disabled || props.options.length === 0) return
+  if (props.disabled || (!hasSliderView.value && props.options.length === 0)) return
   resolvedPlacement.value = resolveMenuPlacement()
+  panelView.value = hasSliderView.value ? 'slider' : 'models'
   const currentIdx = props.optionsDisabled
     ? -1
     : props.options.findIndex(opt => opt.value === props.modelValue && !opt.disabled)
@@ -116,6 +140,21 @@ function openMenu(): void {
   open.value = true
   triggerRef.value?.focus()
   void nextTick(scrollHighlightedIntoView)
+}
+
+function openModelsView(): void {
+  panelView.value = 'models'
+  const currentIdx = props.optionsDisabled
+    ? -1
+    : props.options.findIndex(opt => opt.value === props.modelValue && !opt.disabled)
+  highlightedIndex.value = currentIdx >= 0 ? currentIdx : firstEnabledIndex()
+  void nextTick(scrollHighlightedIntoView)
+}
+
+function backToSliderView(): void {
+  if (hasSliderView.value) {
+    panelView.value = 'slider'
+  }
 }
 
 function closeMenu(restoreFocus = false): void {
@@ -131,7 +170,11 @@ function toggleMenu(): void {
 
 function selectOption(option: StudioSelectOption): void {
   if (option.disabled || props.optionsDisabled) return
-  closeMenu(true)
+  if (hasSliderView.value) {
+    panelView.value = 'slider'
+  } else {
+    closeMenu(true)
+  }
   if (option.value !== props.modelValue) {
     emit('update:modelValue', option.value)
     emit('change', option.value)
@@ -150,7 +193,11 @@ function onTriggerKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
-    closeMenu(true)
+    if (hasSliderView.value && panelView.value === 'models') {
+      backToSliderView()
+    } else {
+      closeMenu(true)
+    }
     return
   }
   if (event.key === 'Tab') {
@@ -189,7 +236,12 @@ function onTriggerKeydown(event: KeyboardEvent): void {
 
 function onDocumentPointerDown(event: PointerEvent): void {
   if (!open.value) return
-  if (event.target instanceof Node && rootRef.value?.contains(event.target)) return
+  if (
+    event.target instanceof Node
+    && (rootRef.value?.contains(event.target) || listRef.value?.contains(event.target))
+  ) {
+    return
+  }
   closeMenu()
 }
 
@@ -210,6 +262,7 @@ onBeforeUnmount(() => {
   if (typeof document !== 'undefined') {
     document.removeEventListener('pointerdown', onDocumentPointerDown)
   }
+  mobileMedia?.removeEventListener('change', syncIsMobile)
 })
 
 const triggerClasses = computed(() => {
@@ -232,6 +285,13 @@ const triggerClasses = computed(() => {
       open.value
         ? 'border-studio-accent/55 bg-studio-accent-soft text-studio-ink'
         : 'border-transparent bg-transparent text-studio-muted hover:text-studio-ink hover:bg-studio-accent-soft',
+    ]
+  }
+  if (props.variant === 'pill') {
+    return [
+      base,
+      'h-8 px-2.5 rounded-full text-xs font-medium border-transparent bg-transparent text-studio-muted hover:text-studio-ink hover:bg-studio-panel/75',
+      props.triggerClass,
     ]
   }
   if (props.variant === 'compact') {
@@ -260,7 +320,7 @@ const menuPositionClasses = computed(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="relative min-w-0" :class="variant === 'field' ? 'w-full' : 'inline-block max-w-full'">
+  <div ref="rootRef" class="relative min-w-0" :class="variant === 'field' ? 'w-full' : 'inline-flex items-center max-w-full'">
     <button
       ref="triggerRef"
       type="button"
@@ -277,6 +337,19 @@ const menuPositionClasses = computed(() => {
       <template v-if="variant === 'icon'">
         <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">{{ icon }}</span>
       </template>
+      <template v-else-if="variant === 'pill'">
+        <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm shrink-0 text-studio-accent">{{ icon }}</span>
+        <span class="min-w-0 truncate text-left text-studio-ink/90">
+          {{ displayLabel }}
+        </span>
+        <span
+          aria-hidden="true"
+          class="material-symbols-outlined ui-icon-sm shrink-0 text-studio-muted transition-transform duration-150"
+          :class="open ? 'rotate-180 text-studio-accent' : undefined"
+        >
+          expand_more
+        </span>
+      </template>
       <template v-else>
         <span class="min-w-0 truncate text-left" :class="!selectedOption ? 'text-studio-muted' : undefined">
           {{ displayLabel }}
@@ -291,55 +364,219 @@ const menuPositionClasses = computed(() => {
       </template>
     </button>
 
+    <!-- Desktop floating dropdown -->
     <div
-      v-if="open"
+      v-if="open && !isMobile"
       ref="listRef"
       role="listbox"
       :aria-label="ariaLabel || title || placeholder"
-      class="studio-dropdown-panel absolute z-50 max-h-64 overflow-y-auto overscroll-contain p-1.5"
-      :class="menuPositionClasses"
+      class="studio-dropdown-panel absolute z-50 flex max-h-80 flex-col overflow-hidden"
+      :class="[
+        menuPositionClasses,
+        hasSliderView ? 'studio-dropdown-panel--model min-w-[270px]' : undefined,
+      ]"
+      :style="panelThemeStyle"
     >
-      <slot name="menu-header" />
-      <template v-for="bucket in groupedOptions" :key="bucket.group ?? '__default__'">
+      <div v-if="hasSliderView && panelView === 'slider'" class="p-4">
+        <slot
+          name="slider"
+          :open-models="openModelsView"
+          :selected-label="selectedOption?.label || placeholder"
+        />
+      </div>
+
+      <template v-else>
         <div
-          v-if="bucket.group"
-          class="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-studio-muted"
+          v-if="hasSliderView"
+          class="flex shrink-0 items-center justify-between gap-2 px-3 pt-2.5 pb-1"
         >
-          {{ bucket.group }}
-        </div>
-        <button
-          v-for="{ option, index } in bucket.items"
-          :key="option.value"
-          type="button"
-          role="option"
-          :data-option-index="index"
-          :aria-selected="option.value === modelValue"
-          :disabled="option.disabled || optionsDisabled"
-          class="flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
-          :class="option.value === modelValue
-            ? 'bg-studio-accent-soft text-studio-accent font-medium'
-            : index === highlightedIndex
-              ? 'bg-studio-bg/70 text-studio-ink'
-              : 'text-studio-ink hover:bg-studio-bg/60'"
-          @mouseenter="highlightedIndex = index"
-          @mousedown.prevent
-          @click="selectOption(option)"
-        >
-          <span class="min-w-0 flex-1">
-            <span class="block truncate">{{ option.label }}</span>
-            <span v-if="option.description" class="mt-0.5 block truncate text-[11px] text-studio-muted">
-              {{ option.description }}
-            </span>
-          </span>
-          <span
-            v-if="option.value === modelValue"
-            aria-hidden="true"
-            class="material-symbols-outlined ui-icon-sm shrink-0 text-studio-accent"
+          <button
+            type="button"
+            class="inline-flex items-center gap-0.5 rounded-lg px-1 py-0.5 text-xs font-medium text-studio-muted transition-colors hover:text-studio-ink"
+            @mousedown.prevent
+            @click.stop="backToSliderView"
           >
-            check
-          </span>
-        </button>
+            <span aria-hidden="true" class="material-symbols-outlined text-[15px]">chevron_left</span>
+            <span>{{ modelsTitle }}</span>
+          </button>
+          <slot name="menu-actions" />
+        </div>
+        <div v-if="$slots['menu-header']" class="shrink-0 px-2 pt-1">
+          <slot name="menu-header" />
+        </div>
+        <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5">
+          <template v-for="bucket in groupedOptions" :key="bucket.group ?? '__default__'">
+            <div
+              v-if="bucket.group"
+              class="px-3 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-studio-muted"
+            >
+              {{ bucket.group }}
+            </div>
+            <button
+              v-for="{ option, index } in bucket.items"
+              :key="option.value"
+              type="button"
+              role="option"
+              :data-option-index="index"
+              :aria-selected="option.value === modelValue"
+              :disabled="option.disabled || optionsDisabled"
+              class="flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-left transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+              :class="[
+                hasSliderView ? 'text-[13.5px]' : 'text-xs',
+                option.value === modelValue
+                  ? 'font-medium text-studio-ink'
+                  : index === highlightedIndex
+                    ? 'bg-[color-mix(in_srgb,var(--bt-ink,var(--color-studio-ink))_8%,transparent)] text-studio-ink'
+                    : 'text-studio-ink/90 hover:bg-[color-mix(in_srgb,var(--bt-ink,var(--color-studio-ink))_8%,transparent)]',
+              ]"
+              @mouseenter="highlightedIndex = index"
+              @mousedown.prevent
+              @click="selectOption(option)"
+            >
+              <span class="min-w-0 flex-1">
+                <span class="block truncate">{{ option.label }}</span>
+                <span v-if="option.description" class="mt-0.5 block truncate text-[11px] text-studio-muted">
+                  {{ option.description }}
+                </span>
+              </span>
+              <span
+                v-if="option.value === modelValue"
+                aria-hidden="true"
+                class="material-symbols-outlined ui-icon-sm shrink-0 text-studio-accent"
+              >
+                check
+              </span>
+            </button>
+          </template>
+        </div>
+        <div v-if="$slots['menu-footer']" class="shrink-0 border-t border-studio-border/60 px-2.5 py-2">
+          <slot name="menu-footer" />
+        </div>
       </template>
     </div>
+
+    <!-- Mobile cc-sandbox bottom sheet picker -->
+    <Teleport to="body">
+      <div
+        v-if="open && isMobile"
+        class="mobile-sheet-scrim"
+        @click.self="closeMenu(true)"
+      >
+        <div
+          ref="listRef"
+          role="listbox"
+          aria-modal="true"
+          :aria-label="ariaLabel || title || placeholder"
+          class="mobile-bottom-sheet"
+          :style="panelThemeStyle"
+        >
+          <div class="mobile-sheet-handle" aria-hidden="true" />
+
+          <div v-if="hasSliderView && panelView === 'slider'" class="relative px-5 pt-2 pb-5">
+            <button
+              type="button"
+              aria-label="关闭选项列表"
+              class="mobile-header-disc studio-sheet-close"
+              @click="closeMenu(true)"
+            >
+              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">close</span>
+            </button>
+            <slot
+              name="slider"
+              :open-models="openModelsView"
+              :selected-label="selectedOption?.label || placeholder"
+            />
+          </div>
+
+          <template v-else>
+            <div class="flex items-center justify-between gap-3 px-4 py-2">
+              <div class="flex min-w-0 items-center gap-2">
+                <button
+                  v-if="hasSliderView"
+                  type="button"
+                  aria-label="返回思考深度"
+                  class="mobile-header-disc"
+                  @click="backToSliderView"
+                >
+                  <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">chevron_left</span>
+                </button>
+                <div class="min-w-0">
+                  <div class="truncate text-sm font-semibold text-studio-ink">
+                    {{ hasSliderView ? modelsTitle : (ariaLabel || placeholder) }}
+                  </div>
+                  <div v-if="!hasSliderView && selectedOption" class="truncate text-[11px] text-studio-muted">
+                    当前：{{ selectedOption.label }}
+                  </div>
+                </div>
+              </div>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <slot name="menu-actions" />
+                <button
+                  type="button"
+                  aria-label="关闭选项列表"
+                  class="mobile-header-disc"
+                  @click="closeMenu(true)"
+                >
+                  <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">close</span>
+                </button>
+              </div>
+            </div>
+            <div v-if="$slots['menu-header']" class="px-3">
+              <slot name="menu-header" />
+            </div>
+            <div class="mobile-scroll-hidden flex-1 overflow-y-auto overscroll-contain px-3 pb-3">
+              <template v-for="bucket in groupedOptions" :key="bucket.group ?? '__default__'">
+                <div
+                  v-if="bucket.group"
+                  class="px-3 pt-2.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-studio-muted"
+                >
+                  {{ bucket.group }}
+                </div>
+                <button
+                  v-for="{ option, index } in bucket.items"
+                  :key="option.value"
+                  type="button"
+                  role="option"
+                  :data-option-index="index"
+                  :aria-selected="option.value === modelValue"
+                  :disabled="option.disabled || optionsDisabled"
+                  class="flex w-full min-h-[48px] items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left text-sm transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                  :class="option.value === modelValue
+                    ? 'font-medium text-studio-ink bg-[color-mix(in_srgb,var(--bt-ink,var(--color-studio-ink))_8%,transparent)]'
+                    : 'text-studio-ink/90 active:bg-[color-mix(in_srgb,var(--bt-ink,var(--color-studio-ink))_8%,transparent)]'"
+                  @click="selectOption(option)"
+                >
+                  <span class="min-w-0 flex-1">
+                    <span class="block truncate">{{ option.label }}</span>
+                    <span v-if="option.description" class="mt-0.5 block truncate text-xs text-studio-muted">
+                      {{ option.description }}
+                    </span>
+                  </span>
+                  <span
+                    v-if="option.value === modelValue"
+                    aria-hidden="true"
+                    class="material-symbols-outlined ui-icon-sm shrink-0 text-studio-accent"
+                  >
+                    check
+                  </span>
+                </button>
+              </template>
+            </div>
+            <div v-if="$slots['menu-footer']" class="shrink-0 border-t border-studio-border/60 px-4 pt-2.5 pb-2">
+              <slot name="menu-footer" />
+            </div>
+          </template>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
+
+<style scoped>
+.studio-sheet-close {
+  position: absolute;
+  top: 4px;
+  right: 16px;
+  z-index: 2;
+}
+</style>

@@ -3,6 +3,7 @@ import { resolve } from 'node:path'
 import { createPinia, disposePinia } from 'pinia'
 import { expect, it, vi } from 'vitest'
 import type { MaisBotModelConfig } from '@dsh-hub/protocol'
+import { DEFAULT_REASONING_EFFORT, normalizeReasoningEffort, REASONING_EFFORT_LEVELS } from '../src/utils/reasoningEffort.js'
 import { maisBotModelSelector } from '../src/utils/maisBotModel.js'
 import { useHubStore } from '../src/stores/hubStore.js'
 
@@ -65,4 +66,49 @@ it('distinguishes a pending choice from the confirmed model in both Mais Bot sel
   expect(maisBotModelSelector({ ...config, sessionConnected: true, canSelect: false })).toMatchObject({
     selected: '', pending: false, disabled: true,
   })
+})
+
+it('includes the low-to-xhigh reasoning effort slider (default medium) in both PC and mobile model pickers', async () => {
+  expect(REASONING_EFFORT_LEVELS).toEqual(['low', 'medium', 'high', 'xhigh'])
+  expect(DEFAULT_REASONING_EFFORT).toBe('medium')
+  expect(normalizeReasoningEffort(undefined)).toBe('medium')
+  expect(normalizeReasoningEffort('unknown')).toBe('medium')
+  expect(normalizeReasoningEffort('xhigh')).toBe('xhigh')
+
+  const [sliderSource, studioSelectSource, leftPanelSource, botViewSource, composerSource, sessionViewSource] = await Promise.all([
+    readFile(resolve(process.cwd(), 'packages/web-ui/src/components/ReasoningEffortSlider.vue'), 'utf8'),
+    readFile(resolve(process.cwd(), 'packages/web-ui/src/components/StudioSelect.vue'), 'utf8'),
+    readFile(resolve(process.cwd(), 'packages/web-ui/src/components/LeftCoordinatorPanel.vue'), 'utf8'),
+    readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8'),
+    readFile(resolve(process.cwd(), 'packages/web-ui/src/components/DshComposer.vue'), 'utf8'),
+    readFile(resolve(process.cwd(), 'packages/web-ui/src/components/SessionChatView.vue'), 'utf8'),
+  ])
+
+  expect(sliderSource).toContain('type="range"')
+  expect(sliderSource).toContain('min="0"')
+  expect(sliderSource).toContain('max="3"')
+  expect(sliderSource).toContain('REASONING_EFFORT_LEVELS')
+  expect(sliderSource).toContain('思考深度')
+  expect(sliderSource).toContain('re-track-dot')
+  expect(sliderSource).toContain('re-thumb')
+  expect(sliderSource).toContain('serverThemeStyle')
+
+  // StudioSelect renders the two-view slider slot in both desktop dropdown and mobile bottom sheet.
+  expect(studioSelectSource.match(/name="slider"/g)?.length).toBe(2)
+  expect(studioSelectSource).toContain('panelThemeStyle')
+
+  // PC + Mobile model selectors in BotWorkspaceView, LeftCoordinatorPanel, and DshComposer wire the slider + parameter + server theme sync.
+  expect(leftPanelSource).toContain('<ReasoningEffortSlider')
+  expect(leftPanelSource).toContain('reasoningEffort:')
+  expect(composerSource).toContain('<ReasoningEffortSlider')
+  expect(composerSource).toContain('currentReasoningEffort')
+  expect(composerSource).toContain(':accent-color="accentColor"')
+  expect(sessionViewSource).toContain('serverThemeStyle(sessionBotColor.value)')
+  expect(sessionViewSource).toContain(':accent-color="sessionBotColor"')
+  expect(botViewSource.match(/<ReasoningEffortSlider/g)?.length).toBeGreaterThanOrEqual(6)
+  expect(botViewSource).toContain('serverThemeStyle')
+  expect(botViewSource).toContain(':accent-color="activeJoinedBot.botColor"')
+  expect(botViewSource).toContain('reasoningEffort: effort')
+  expect(botViewSource).toContain('mainReasoningEffort')
+  expect(botViewSource).toContain('joinedBotReasoningEffort')
 })

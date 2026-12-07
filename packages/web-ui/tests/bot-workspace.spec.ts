@@ -1,11 +1,13 @@
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { createPinia, disposePinia } from 'pinia'
+import { describe, expect, it, vi } from 'vitest'
 import type { HubNodeInfo } from '@dsh-hub/protocol'
 import type { MaisBotJoinedSession } from '../src/api/hubClient.js'
 import type { HubSessionView } from '../src/types.js'
-import { buildJoinedBotsList, formatCoordinatorThinkingLabel } from '../src/utils/botWorkspace.js'
+import { buildBotDisplayMessages, buildJoinedBotsList, formatCoordinatorThinkingLabel } from '../src/utils/botWorkspace.js'
 import { effectiveBotColor } from '../src/utils/botCatalog.js'
+import { useHubStore } from '../src/stores/hubStore.js'
 
 function makeSession(overrides: Partial<HubSessionView> & { serverId: string; sessionId: string }): HubSessionView {
   return {
@@ -128,10 +130,17 @@ describe('buildJoinedBotsList', () => {
     expect(botView).not.toContain('bt-row-preview')
     expect(canvas).toContain(':shape="group.botShape"')
     expect(botView).toContain('effectiveBotColor')
+    expect(botView).toContain('botAccentStyle')
+    expect(botView).toContain('mainThemeStyle')
     expect(botView).toContain('botStatusDotStyle')
     expect(botView).toContain('dsb-thought-label')
     expect(botView).toContain('is-shimmer')
     expect(botView).not.toContain('正在回复…')
+    expect(botView).toMatch(/\.dsb-composer-input\s*\{\s*display:\s*flex;\s*align-items:\s*center;/)
+    expect(botView).toMatch(/\.dsb-composer-input textarea\s*\{\s*display:\s*block;/)
+    expect(botView).toContain('m.text.trim()')
+    expect(botView).toContain('border-radius: 20px;')
+    expect(botView).toMatch(/\.bt-astack \.bt-bubble\s*\{[\s\S]*background:\s*transparent;/)
     expect(canvas).toContain('aria-label="已加入 Mais Bot 的会话"')
   })
 
@@ -152,5 +161,240 @@ describe('buildJoinedBotsList', () => {
     expect(formatCoordinatorThinkingLabel([running], new Set(['n1::s1']))).toBe('正在协调 代码分析')
     expect(formatCoordinatorThinkingLabel([running], new Set())).toBe('Mais Bot 正在思考…')
     expect(formatCoordinatorThinkingLabel([], new Set(), '已请求取消')).toBe('已请求取消')
+  })
+
+  it('updates session models.current and modelLabel after selectModel resolves', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://ui.example.test').pathname
+      if (path === '/api/nodes') {
+        return Response.json({
+          nodes: [{ serverId: 'n1', displayName: 'MacBook', transport: 'reverse', status: 'online' }],
+        })
+      }
+      if (path === '/api/sessions') {
+        return Response.json({
+          items: [{
+            serverId: 'n1',
+            serverName: 'MacBook',
+            sessionId: 'joined-1',
+            updatedAt: 5000,
+            running: false,
+            blank: false,
+          }],
+          errors: [],
+        })
+      }
+      if (path === '/api/nodes/n1/rpc') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (body.method === 'session.history') {
+          return Response.json({ result: { ok: true, value: { events: [], hasMore: false } } })
+        }
+        if (body.method === 'session.models') {
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                current: { provider: 'deepseek', model: 'deepseek-chat' },
+                routable: true,
+                groups: [{
+                  id: 'deepseek',
+                  name: 'DeepSeek',
+                  models: [
+                    { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                    { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                  ],
+                }],
+              },
+            },
+          })
+        }
+        if (body.method === 'agentPreset.list') {
+          return Response.json({ result: { ok: true, value: { presets: [] } } })
+        }
+        if (body.method === 'session.selectModel') {
+          return Response.json({ result: { ok: true, value: {} } })
+        }
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      await store.refreshAll()
+      await store.openSession('n1', 'joined-1')
+      expect(store.activeSession?.models?.current).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
+
+      await store.selectModel('deepseek', 'deepseek-reasoner', 'n1::joined-1')
+      expect(store.activeSession?.models?.current).toEqual({
+        provider: 'deepseek',
+        model: 'deepseek-reasoner',
+      })
+      expect(store.activeSession?.modelLabel).toBe('deepseek-reasoner')
+    } finally {
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('includes reasoningEffort in session.selectModel requests (default medium, supports low-xhigh)', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    const rpcCalls: Array<{ method?: string; payload?: Record<string, unknown> }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://ui.example.test').pathname
+      if (path === '/api/nodes') {
+        return Response.json({
+          nodes: [{ serverId: 'n1', displayName: 'MacBook', transport: 'reverse', status: 'online' }],
+        })
+      }
+      if (path === '/api/sessions') {
+        return Response.json({
+          items: [{
+            serverId: 'n1',
+            serverName: 'MacBook',
+            sessionId: 'joined-1',
+            updatedAt: 5000,
+            running: false,
+            blank: false,
+          }],
+          errors: [],
+        })
+      }
+      if (path === '/api/nodes/n1/rpc') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string; payload?: Record<string, unknown> }
+        rpcCalls.push(body)
+        if (body.method === 'session.history') {
+          return Response.json({ result: { ok: true, value: { events: [], hasMore: false } } })
+        }
+        if (body.method === 'session.models') {
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                current: { provider: 'deepseek', model: 'deepseek-chat' },
+                routable: true,
+                groups: [{
+                  id: 'deepseek',
+                  name: 'DeepSeek',
+                  models: [
+                    { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                    { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                  ],
+                }],
+              },
+            },
+          })
+        }
+        if (body.method === 'agentPreset.list') {
+          return Response.json({ result: { ok: true, value: { presets: [] } } })
+        }
+        if (body.method === 'session.selectModel') {
+          return Response.json({ result: { ok: true, value: {} } })
+        }
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      await store.refreshAll()
+      await store.openSession('n1', 'joined-1')
+
+      await store.selectModel('deepseek', 'deepseek-reasoner', 'n1::joined-1')
+      await store.selectModel('deepseek', 'deepseek-reasoner', 'n1::joined-1', 'xhigh')
+
+      const selectPayloads = rpcCalls
+        .filter(c => c.method === 'session.selectModel')
+        .map(c => c.payload)
+      expect(selectPayloads).toEqual([
+        { sessionId: 'joined-1', provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' },
+        { sessionId: 'joined-1', provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'xhigh' },
+      ])
+      expect(store.activeSession?.models?.current.reasoningEffort).toBe('xhigh')
+    } finally {
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('merges consecutive assistant nodes into a single unified thought block per reply', () => {
+    const tool = (id: string, status: 'running' | 'completed' = 'completed') => ({
+      callId: id,
+      name: `tool-${id}`,
+      argumentsRaw: '{}',
+      status,
+    })
+    const display = buildBotDisplayMessages([
+      { id: 'u1', seq: 1, role: 'user', time: 1000, text: 'hello' },
+      {
+        id: 'a1',
+        seq: 2,
+        role: 'assistant',
+        time: 1001,
+        text: '   ',
+        reasoning: '第一步分析',
+        toolCalls: Array.from({ length: 18 }, (_, i) => tool(`c-${i}`)),
+        isStreaming: false,
+      },
+      {
+        id: 'a2',
+        seq: 3,
+        role: 'assistant',
+        time: 1002,
+        text: '最终回复内容',
+        reasoning: '补充检查',
+        toolCalls: [tool('c-18')],
+        isStreaming: false,
+      },
+      { id: 'u2', seq: 4, role: 'user', time: 1003, text: 'next' },
+      {
+        id: 'a3',
+        seq: 5,
+        role: 'assistant',
+        time: 1004,
+        text: '阶段说明',
+        reasoning: '第一阶段',
+        toolCalls: [tool('d-1')],
+        isStreaming: false,
+      },
+      {
+        id: 'a4',
+        seq: 6,
+        role: 'assistant',
+        time: 1005,
+        text: '',
+        reasoning: '继续思考中',
+        toolCalls: [tool('d-2', 'running')],
+        isStreaming: true,
+      },
+    ])
+
+    expect(display).toHaveLength(4)
+    expect(display[0]?.role).toBe('user')
+    expect(display[1]).toMatchObject({
+      id: 'a1',
+      role: 'assistant',
+      reasoning: '第一步分析\n\n补充检查',
+      textParts: ['最终回复内容'],
+      isStreaming: false,
+      isThoughtStreaming: false,
+    })
+    if (display[1]?.role === 'assistant') {
+      expect(display[1].toolCalls).toHaveLength(19)
+    }
+    expect(display[2]?.role).toBe('user')
+    expect(display[3]).toMatchObject({
+      id: 'a3',
+      role: 'assistant',
+      reasoning: '第一阶段\n\n继续思考中',
+      textParts: ['阶段说明'],
+      isStreaming: true,
+      isThoughtStreaming: true,
+    })
+    if (display[3]?.role === 'assistant') {
+      expect(display[3].toolCalls).toHaveLength(2)
+    }
   })
 })

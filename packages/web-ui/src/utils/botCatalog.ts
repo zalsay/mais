@@ -16,9 +16,8 @@ export interface BotColorPreset {
 }
 
 /**
- * Default pill robot and 20 character silhouettes adapted from DS Bot.
- * Copyright 2026 Fei2411 and the DS Bot contributors (Apache-2.0).
- * See docs/licenses/ds-bot-notice.txt for the source and modifications.
+ * Default pill robot + 20 active DS-Bot character silhouettes ported from
+ * `/Volumes/RC500/dev/DS-Bot/ds-bot/src/client/characters.js` and `locales/zh.js`.
  */
 export const BOT_SHAPES: ReadonlyArray<BotCharacterSpec> = [
   { id: 'bot', label: '默认机器人' },
@@ -225,6 +224,23 @@ export function botStatusDotStyle(botColor?: string | null): Record<string, stri
     return { backgroundColor: resolved.hex }
   }
   return undefined
+}
+
+export function botAccentStyle(botColor?: string | null): Record<string, string> | undefined {
+  const resolved = resolveBotColor(botColor)
+  return resolved.hex ? { '--bt-accent': resolved.hex } : undefined
+}
+
+export function serverThemeStyle(botColor?: string | null): Record<string, string> | undefined {
+  const resolved = resolveBotColor(botColor)
+  if (!resolved.hex) return undefined
+  return {
+    '--bt-accent': resolved.hex,
+    '--color-studio-accent': resolved.hex,
+    '--color-studio-accent-soft': hexToRgba(resolved.hex, 0.16),
+    '--studio-aura-1': hexToRgba(resolved.hex, 0.18),
+    '--studio-aura-2': hexToRgba(resolved.hex, 0.12),
+  }
 }
 
 export function nodeAvatarBoxStyle(botColor?: string | null): Record<string, string> | undefined {

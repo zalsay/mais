@@ -19,7 +19,7 @@ defineExpose({
 </script>
 
 <template>
-  <header class="workspace-header relative z-20 flex shrink-0 items-center justify-between gap-2 border-b border-studio-border bg-studio-header px-3 md:gap-4 md:px-4 transition-colors">
+  <header class="workspace-header relative z-20 hidden md:flex shrink-0 items-center justify-between gap-2 border-b border-studio-border bg-studio-header px-3 md:gap-4 md:px-4 transition-colors">
     <div class="flex min-w-0 items-center gap-2 md:gap-3">
       <PersonalAgentAvatar :mood="store.avatarMood" :size="38" />
       <div class="min-w-0">
@@ -48,8 +48,8 @@ defineExpose({
           <span>Bot 对话</span>
           <span
             v-if="store.maisBotSessions.length > 0"
-            class="rounded-full px-1.5 py-0.2 font-mono text-[10px] leading-tight"
-            :class="viewMode === 'bot' ? 'bg-black/20 text-studio-on-accent' : 'bg-studio-accent-soft text-studio-accent'"
+            class="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1 font-mono text-[10px] leading-none tabular-nums"
+            :class="viewMode === 'bot' ? 'bg-black/25 text-studio-on-accent' : 'bg-studio-accent-soft text-studio-accent'"
           >
             {{ store.maisBotSessions.length }}
           </span>

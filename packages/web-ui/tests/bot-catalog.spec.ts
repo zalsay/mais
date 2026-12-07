@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   BOT_COLOR_PRESETS,
   BOT_SHAPES,
+  botAccentStyle,
   botStatusDotStyle,
   nodeAvatarBoxStyle,
   nodeSwatchCss,
   resolveBotColor,
   resolveBotShape,
+  serverThemeStyle,
 } from '../src/utils/botCatalog.js'
 
 describe('botCatalog server shapes and colors', () => {
@@ -41,5 +43,16 @@ describe('botCatalog server shapes and colors', () => {
     expect(botStatusDotStyle('green')).toEqual({ backgroundColor: '#10B981' })
     expect(botStatusDotStyle('#ff8a2e')).toEqual({ backgroundColor: '#FF8A2E' })
     expect(botStatusDotStyle('aurora')?.background).toContain('linear-gradient')
+    expect(botAccentStyle(undefined)).toBeUndefined()
+    expect(botAccentStyle('green')).toEqual({ '--bt-accent': '#10B981' })
+    expect(botAccentStyle('#ff8a2e')).toEqual({ '--bt-accent': '#FF8A2E' })
+    expect(botAccentStyle('aurora')).toEqual({ '--bt-accent': '#00B8D4' })
+    expect(serverThemeStyle('green')).toEqual({
+      '--bt-accent': '#10B981',
+      '--color-studio-accent': '#10B981',
+      '--color-studio-accent-soft': 'rgba(16, 185, 129, 0.16)',
+      '--studio-aura-1': 'rgba(16, 185, 129, 0.18)',
+      '--studio-aura-2': 'rgba(16, 185, 129, 0.12)',
+    })
   })
 })

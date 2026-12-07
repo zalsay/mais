@@ -25,3 +25,10 @@ it('removes the LeftCoordinatorPanel header banner, places the expand control in
   expect(app).toContain('@toggle-coordinator-expanded="toggleCoordinatorExpanded"')
   expect(app).toMatch(/<main v-show="!coordinatorExpanded"/)
 })
+
+it('only allows mentioning agents that have joined Mais Bot', async () => {
+  const panel = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/LeftCoordinatorPanel.vue'), 'utf8')
+  expect(panel).toContain('const selectableMentionAgents = computed<MentionAgentOption[]>(() => joinedAgents.value)')
+  expect(panel).not.toContain('最近会话')
+  expect(panel).not.toContain('emptyOnlineNodes')
+})

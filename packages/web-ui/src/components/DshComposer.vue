@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { ReasoningEffort } from '@dsh-hub/protocol'
+import { normalizeReasoningEffort } from '../utils/reasoningEffort.js'
 import type { SessionModelsSnapshot } from '../types.js'
+import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
 
 export interface ComposerMenuItem {
@@ -37,9 +40,11 @@ const props = withDefaults(defineProps<{
   agentPreset?: string
   hasQueue?: boolean
   menuItems?: ReadonlyArray<ComposerMenuItem>
+  accentColor?: string | null
 }>(), {
   hasQueue: false,
   menuItems: () => [],
+  accentColor: undefined,
 })
 
 const emit = defineEmits<{
@@ -47,7 +52,7 @@ const emit = defineEmits<{
   'update:sendMode': [mode: 'queue' | 'steer']
   submit: [mode: 'queue' | 'steer', attachments: PendingAttachmentPayload[]]
   cancel: []
-  selectModel: [provider: string, model: string]
+  selectModel: [provider: string, model: string, reasoningEffort: ReasoningEffort]
   selectPreset: [presetId: string]
 }>()
 
@@ -369,10 +374,27 @@ const modelOptions = computed<StudioSelectOption[]>(() =>
   ),
 )
 
+const currentReasoningEffort = computed<ReasoningEffort>(() =>
+  normalizeReasoningEffort(props.models?.current.reasoningEffort),
+)
+
 function onModelSelect(value: string): void {
   const sep = value.indexOf('::')
   if (sep <= 0) return
-  emit('selectModel', value.slice(0, sep), value.slice(sep + 2))
+  emit('selectModel', value.slice(0, sep), value.slice(sep + 2), currentReasoningEffort.value)
+}
+
+function onEffortChange(effort: ReasoningEffort): void {
+  const cur = props.models?.current
+  if (cur?.provider && cur?.model) {
+    emit('selectModel', cur.provider, cur.model, effort)
+    return
+  }
+  const first = modelOptions.value[0]?.value
+  if (!first) return
+  const sep = first.indexOf('::')
+  if (sep <= 0) return
+  emit('selectModel', first.slice(0, sep), first.slice(sep + 2), effort)
 }
 
 function onPresetSelect(value: string): void {
@@ -636,11 +658,24 @@ defineExpose({ focus: focusInput })
             variant="ghost"
             placement="top"
             align="right"
-            menu-min-width-class="min-w-[15rem]"
+            menu-min-width-class="min-w-[17rem]"
+            :accent-color="accentColor"
             title="切换模型"
             aria-label="切换模型"
             @update:model-value="onModelSelect"
-          />
+          >
+            <template #slider="{ openModels, selectedLabel }">
+              <ReasoningEffortSlider
+                :model-value="currentReasoningEffort"
+                :model-label="selectedLabel"
+                interactive-model
+                :disabled="running"
+                :accent-color="accentColor"
+                @open-models="openModels"
+                @update:model-value="onEffortChange"
+              />
+            </template>
+          </StudioSelect>
 
           <button
             v-if="running && !isEmpty"
@@ -815,5 +850,23 @@ defineExpose({ focus: focusInput })
 .dsh-composer-primary:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+@media (max-width: 767px) {
+  .dsh-composer-add {
+    width: 34px;
+    height: 34px;
+  }
+
+  .dsh-composer-primary {
+    width: 36px;
+    height: 36px;
+  }
+
+  .dsh-composer-add > svg,
+  .dsh-composer-primary > svg {
+    width: 18px;
+    height: 18px;
+  }
 }
 </style>

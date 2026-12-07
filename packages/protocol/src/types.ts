@@ -207,6 +207,18 @@ export interface CoordinatorTurnState {
   readonly children: readonly (MaisTaskRun & { readonly thread: string; readonly updatedAt: number })[]
 }
 
+export const REASONING_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const
+export type ReasoningEffort = (typeof REASONING_EFFORT_LEVELS)[number]
+export const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'medium'
+
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === 'string' && (REASONING_EFFORT_LEVELS as readonly string[]).includes(value)
+}
+
+export function normalizeReasoningEffort(value: unknown): ReasoningEffort {
+  return isReasoningEffort(value) ? value : DEFAULT_REASONING_EFFORT
+}
+
 export interface MaisBotModel {
   /** Exact ACP option value, not a provider endpoint. */
   readonly id: string
@@ -227,6 +239,7 @@ export interface MaisBotModelConfig {
   readonly selectedModel: string | null
   readonly serverDefaultModel: string | null
   readonly currentModel: string | null
+  readonly reasoningEffort?: ReasoningEffort
   readonly sessionExists: boolean
   /** The persisted main session is currently attached to this Hub process. */
   readonly sessionConnected: boolean
@@ -237,7 +250,7 @@ export interface MaisBotModelConfig {
 
 export type MaisBotModelUpdate =
   | { readonly action: 'preferences'; readonly models: readonly MaisBotModelPreference[]; readonly defaultModel: string | null }
-  | { readonly action: 'select'; readonly model: string | null }
+  | { readonly action: 'select'; readonly model: string | null; readonly reasoningEffort?: ReasoningEffort }
 
 export interface CoordinatorStatus {
   readonly main?: { readonly sessionId: string; readonly connected: boolean }

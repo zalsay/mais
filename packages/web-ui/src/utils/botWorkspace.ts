@@ -1,6 +1,6 @@
 import type { HubNodeInfo } from '@dsh-hub/protocol'
 import type { MaisBotJoinedSession } from '../api/hubClient.js'
-import type { HubSessionView, SessionStatusCategory } from '../types.js'
+import type { ChatTimelineNode, HubSessionView, SessionStatusCategory, ToolCallEntry } from '../types.js'
 
 export interface JoinedBotItem {
   readonly key: string
@@ -95,4 +95,94 @@ export function formatCoordinatorThinkingLabel(
     .map(s => s.title?.trim() || s.serverName)
   if (workers.length > 0) return `正在协调 ${workers.join('、')}`
   return 'Mais Bot 正在思考…'
+}
+
+export interface BotDisplayAssistantNode {
+  readonly id: string
+  readonly seq: number
+  readonly role: 'assistant'
+  readonly time: number
+  readonly text: string
+  readonly textParts: readonly string[]
+  readonly reasoning: string
+  readonly toolCalls: readonly ToolCallEntry[]
+  readonly isStreaming: boolean
+  readonly isThoughtStreaming: boolean
+}
+
+export type BotDisplayNonAssistantNode = Omit<ChatTimelineNode, 'role'> & {
+  readonly role: 'user' | 'system-notice'
+}
+
+export type BotDisplayMessage = BotDisplayNonAssistantNode | BotDisplayAssistantNode
+
+function hasVisibleAssistantContent(node: ChatTimelineNode): boolean {
+  return Boolean(node.reasoning?.trim() || (node.toolCalls && node.toolCalls.length > 0) || node.text.trim())
+}
+
+function mergeToolCallLists(group: ReadonlyArray<ChatTimelineNode>): ToolCallEntry[] {
+  const merged: ToolCallEntry[] = []
+  for (const node of group) {
+    for (const call of node.toolCalls ?? []) {
+      const idx = merged.findIndex(existing => existing.callId === call.callId)
+      if (idx >= 0) {
+        const prev = merged[idx]!
+        merged[idx] = {
+          ...prev,
+          ...call,
+          name: call.name === 'tool' ? prev.name : call.name,
+        }
+      } else {
+        merged.push(call)
+      }
+    }
+  }
+  return merged
+}
+
+/**
+ * Merge consecutive assistant timeline nodes (no intervening user or system-notice
+ * entry) into a single display item so multi-step reasoning and tool calls within one
+ * bot reply collapse into one unified thought process block.
+ */
+export function buildBotDisplayMessages(messages: ReadonlyArray<ChatTimelineNode>): BotDisplayMessage[] {
+  const result: BotDisplayMessage[] = []
+  let assistantRun: ChatTimelineNode[] = []
+
+  const flushRun = () => {
+    if (assistantRun.length === 0) return
+    const visible = assistantRun.filter(hasVisibleAssistantContent)
+    assistantRun = []
+    if (visible.length === 0) return
+    const first = visible[0]!
+    const last = visible[visible.length - 1]!
+    const textParts = visible.map(n => n.text).filter(t => t.trim().length > 0)
+    const reasoningParts = visible
+      .map(n => n.reasoning ?? '')
+      .filter(r => r.trim().length > 0)
+    const toolCalls = mergeToolCallLists(visible)
+    result.push({
+      id: first.id,
+      seq: first.seq,
+      role: 'assistant',
+      time: first.time,
+      text: textParts.join('\n\n'),
+      textParts,
+      reasoning: reasoningParts.join('\n\n'),
+      toolCalls,
+      isStreaming: Boolean(last.isStreaming),
+      isThoughtStreaming: Boolean(last.isStreaming && !last.text.trim()),
+    })
+  }
+
+  for (const m of messages) {
+    if (m.role === 'assistant') {
+      assistantRun.push(m)
+      continue
+    }
+    flushRun()
+    result.push(m as BotDisplayNonAssistantNode)
+  }
+  flushRun()
+  return result
 }

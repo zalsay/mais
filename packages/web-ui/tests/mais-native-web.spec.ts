@@ -96,6 +96,48 @@ describe('Mais native Web access', () => {
     } finally { disposePinia(pinia) }
   })
 
+  it('sends to the native prompt endpoint and displays every durable reply from the same session', async () => {
+    vi.stubGlobal('location', new URL('https://mais.test/'))
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    const pinia = createPinia()
+    try {
+      const history = { messages: [{ id: 'original', seq: 1, role: 'assistant', text: '已有上下文', time: 1 }], running: false, hasMore: false }
+      let stream!: ReadableStreamDefaultController<Uint8Array>
+      const events = new ReadableStream<Uint8Array>({ start: controller => { stream = controller } })
+      const emit = (frame: unknown) => stream.enqueue(new TextEncoder().encode(JSON.stringify(frame) + '\n'))
+      const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+        switch (new URL(url, 'https://mais.test').pathname) {
+          case '/api/mais-bot/native-web': return Response.json({ url: nativePath })
+          case '/api/mais-bot/chat': return Response.json(history)
+          case '/api/mais-bot/chat/events':
+            init?.signal?.addEventListener('abort', () => stream.close(), { once: true })
+            return new Response(events, { headers: { 'content-type': 'application/x-ndjson' } })
+          case '/api/mais-bot/chat/prompt': return Response.json({ accepted: true }, { status: 202 })
+          default: throw new Error(`Unexpected request: ${url}`)
+        }
+      })
+      vi.stubGlobal('fetch', fetch)
+      const store = useHubStore(pinia)
+      store.currentUser = user('alice')
+      await store.refreshMaisNativeWeb()
+      emit({ type: 'snapshot', ...history })
+      await vi.waitFor(() => expect(store.nativeChat.connected).toBe(true))
+      await store.sendNativeMainMessage('hi')
+      const prompt = fetch.mock.calls.find(([url]) => String(url).endsWith('/chat/prompt'))
+      expect(prompt?.[1]?.method).toBe('POST')
+      expect(JSON.parse(String(prompt?.[1]?.body))).toEqual({ text: 'hi', requestId: expect.any(String) })
+      expect(fetch.mock.calls.some(([url]) => String(url).includes('/api/coordinator/turn'))).toBe(false)
+      emit({ type: 'state', running: true })
+      emit({ type: 'message', message: { id: 'reply-1', seq: 2, time: 2, role: 'assistant', text: '收到' } })
+      emit({ type: 'message', message: { id: 'reply-2', seq: 3, time: 3, role: 'assistant', text: '处理完成' } })
+      emit({ type: 'state', running: false })
+      await vi.waitFor(() => {
+        expect(store.mainChatMessages.map(message => message.text)).toEqual(['已有上下文', '收到', '处理完成'])
+        expect(store.nativeChat.running).toBe(false)
+      })
+    } finally { disposePinia(pinia) }
+  })
+
   it('keeps the original composer and transcript without an iframe or DSH navigation in either surface', async () => {
     const component = (file: string) => readFile(new URL(`../src/components/${file}`, import.meta.url), 'utf8')
     const [left, workspace, entry] = await Promise.all([
