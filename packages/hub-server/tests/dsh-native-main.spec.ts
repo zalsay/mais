@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { CoordinatorJournal } from '../src/coordinator-journal.js'
 import { resolveHubConfig, startHubServer, UserStore } from '../src/index.js'
 
 it('keeps the original native DSH session and sends a distinct request ID for each turn', async () => {
@@ -63,17 +64,31 @@ it('keeps the original native DSH session and sends a distinct request ID for ea
     const port = (http.address() as { port: number }).port
     const usersFile = join(work, 'users.yaml')
     const users = new UserStore(usersFile)
-    users.createUser({ username: 'alice', password: 'test-password', role: 'admin' })
+    const alice = users.createUser({ username: 'alice', password: 'test-password', role: 'admin' })
+    const stateFile = join(work, 'coordinator.sqlite')
+    const journal = await CoordinatorJournal.open(stateFile)
+    try {
+      journal.saveBotModelPreferences(JSON.stringify([alice.username, alice.createdAt]), {
+        defaultModel: 'old-personal-default', selectedModel: null, models: [],
+      })
+    } finally { journal.close() }
     const config = resolveHubConfig({ host: '127.0.0.1', port: 0, usersFile, coordinator: {
       transport: 'dsh-native', cwd: work, dshNative: { baseUrl: `http://127.0.0.1:${port}` },
-      stateFile: join(work, 'coordinator.sqlite'), workers: [{ serverId: 'native-worker', cwd: work }],
+      model: 'old-hub-default', stateFile, workers: [{ serverId: 'native-worker', cwd: work }],
     } })
     hub = await startHubServer(config)
     const login = await fetch(`${hub.url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'alice', password: 'test-password' }) })
     let { token } = await login.json() as { token: string }
     const modelConfig = await fetch(`${hub.url}/api/mais-bot/model-config`, { headers: { authorization: `Bearer ${token}` } })
     expect(modelConfig.status).toBe(200)
-    expect((await modelConfig.json() as { models: Array<{ id: string; provider?: string }> }).models).toContainEqual(expect.objectContaining({ id: 'fixture-model', provider: 'fixture' }))
+    expect(await modelConfig.json()).toMatchObject({
+      defaultModel: null, serverDefaultModel: 'fixture-model', canSave: false, models: [{ id: 'fixture-model', provider: 'fixture' }],
+    })
+    const legacyDefault = await fetch(`${hub.url}/api/mais-bot/model-config`, {
+      method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'preferences', defaultModel: 'fixture-model', models: [] }),
+    })
+    expect(legacyDefault.status).toBe(409)
     const postTurn = (text: string, requestId: string) => fetch(`${hub!.url}/api/coordinator/turn`, {
       method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ text, requestId }), signal: AbortSignal.timeout(3000),
@@ -87,6 +102,7 @@ it('keeps the original native DSH session and sends a distinct request ID for ea
     const getConfig = async () => (await fetch(`${hub!.url}/api/mais-bot/model-config`, { headers: { authorization: `Bearer ${token}` } })).json()
     const select = (model: string) => fetch(`${hub!.url}/api/mais-bot/model-config`, { method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'select', model }) })
     expect(await turn('first native turn', 'turn-first')).toContain('native-1/fixture-model')
+    expect(requests.some(request => request.method === 'session/selectModel')).toBe(false)
     expect(await getConfig()).toMatchObject({ currentModel: 'fixture-model' })
     catalogModel = 'new-from-native-settings'
     expect(await getConfig()).toMatchObject({ serverDefaultModel: catalogModel, models: [{ id: catalogModel, available: true }], canSelect: true })

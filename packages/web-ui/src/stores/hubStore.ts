@@ -1977,7 +1977,8 @@ export const useHubStore = defineStore('hub', () => {
     coordinatorRemoteMessages,
     mainChatMessages,
     nativeChat,
-    sendNativeMainMessage: (text: string) => nativeChat.submit(text, newCoordinatorRequestId()),
+    sendNativeMainMessage: (text: string, mode: 'queue' | 'steer' = 'queue') =>
+      nativeChat.submit(text, newCoordinatorRequestId(), mode),
     coordinatorBusy,
     coordinatorTasks,
     coordinatorTasksLoading,

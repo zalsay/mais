@@ -113,6 +113,7 @@ describe('Mais native Web access', () => {
             init?.signal?.addEventListener('abort', () => stream.close(), { once: true })
             return new Response(events, { headers: { 'content-type': 'application/x-ndjson' } })
           case '/api/mais-bot/chat/prompt': return Response.json({ accepted: true }, { status: 202 })
+          case '/api/mais-bot/chat/queue': return Response.json({ accepted: true }, { status: 202 })
           default: throw new Error(`Unexpected request: ${url}`)
         }
       })
@@ -125,9 +126,17 @@ describe('Mais native Web access', () => {
       await store.sendNativeMainMessage('hi')
       const prompt = fetch.mock.calls.find(([url]) => String(url).endsWith('/chat/prompt'))
       expect(prompt?.[1]?.method).toBe('POST')
-      expect(JSON.parse(String(prompt?.[1]?.body))).toEqual({ text: 'hi', requestId: expect.any(String) })
+      expect(JSON.parse(String(prompt?.[1]?.body))).toEqual({ text: 'hi', requestId: expect.any(String), mode: 'queue' })
       expect(fetch.mock.calls.some(([url]) => String(url).includes('/api/coordinator/turn'))).toBe(false)
       emit({ type: 'state', running: true })
+      emit({ type: 'queue', queue: [{ id: 'q-1', placement: 'queued', text: '排队第一条' }] })
+      await vi.waitFor(() => {
+        expect(store.nativeChat.queue).toEqual([{ id: 'q-1', placement: 'queued', text: '排队第一条' }])
+      })
+      await store.nativeChat.updateQueueItem('q-1', { kind: 'steer' })
+      const queueCall = fetch.mock.calls.find(([url]) => String(url).endsWith('/chat/queue'))
+      expect(queueCall?.[1]?.method).toBe('POST')
+      expect(JSON.parse(String(queueCall?.[1]?.body))).toEqual({ itemId: 'q-1', action: { kind: 'steer' } })
       emit({ type: 'message', message: { id: 'reply-1', seq: 2, time: 2, role: 'assistant', text: '收到' } })
       emit({ type: 'message', message: { id: 'reply-2', seq: 3, time: 3, role: 'assistant', text: '处理完成' } })
       emit({ type: 'state', running: false })
@@ -138,10 +147,73 @@ describe('Mais native Web access', () => {
     } finally { disposePinia(pinia) }
   })
 
+  it('hydrates and resolves Main Bot Ask-User questions and approval prompts via /chat/respond', async () => {
+    vi.stubGlobal('location', new URL('https://mais.test/'))
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    const pinia = createPinia()
+    try {
+      const pendingQuestion = {
+        id: 'evt-q-live',
+        eventId: 'evt-q-live',
+        questions: [{
+          id: 'next',
+          header: '下一步',
+          question: 'EP 进度这件事，你想怎么继续？',
+          options: [{ label: '方案 A', description: '说明 A' }],
+        }],
+      }
+      const history = { messages: [], running: true, hasMore: false, pendingQuestion }
+      let stream!: ReadableStreamDefaultController<Uint8Array>
+      const events = new ReadableStream<Uint8Array>({ start: controller => { stream = controller } })
+      const emit = (frame: unknown) => stream.enqueue(new TextEncoder().encode(JSON.stringify(frame) + '\n'))
+      const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+        switch (new URL(url, 'https://mais.test').pathname) {
+          case '/api/mais-bot/native-web': return Response.json({ url: nativePath })
+          case '/api/mais-bot/chat': return Response.json(history)
+          case '/api/mais-bot/chat/events':
+            init?.signal?.addEventListener('abort', () => stream.close(), { once: true })
+            return new Response(events, { headers: { 'content-type': 'application/x-ndjson' } })
+          case '/api/mais-bot/chat/respond': return Response.json({ accepted: true }, { status: 202 })
+          default: throw new Error(`Unexpected request: ${url}`)
+        }
+      })
+      vi.stubGlobal('fetch', fetch)
+      const store = useHubStore(pinia)
+      store.currentUser = user('alice')
+      await store.refreshMaisNativeWeb()
+      emit({ type: 'snapshot', ...history })
+      await vi.waitFor(() => {
+        expect(store.nativeChat.connected).toBe(true)
+        expect(store.nativeChat.pendingQuestion).toEqual(pendingQuestion)
+      })
+
+      await store.nativeChat.respondQuestion([{ id: 'next', selected: ['方案 A'] }])
+      const qRespond = fetch.mock.calls.find(([url]) => String(url).endsWith('/chat/respond'))
+      expect(qRespond?.[1]?.method).toBe('POST')
+      expect(JSON.parse(String(qRespond?.[1]?.body))).toEqual({
+        kind: 'question',
+        eventId: 'evt-q-live',
+        answers: [{ id: 'next', selected: ['方案 A'] }],
+      })
+      expect(store.nativeChat.pendingQuestion).toBeUndefined()
+
+      // Live approval requested + approved
+      const approval = { id: 'evt-appr-live', eventId: 'evt-appr-live', toolName: 'bash', reason: 'Run checks' }
+      emit({ type: 'approval/requested', approval })
+      await vi.waitFor(() => expect(store.nativeChat.pendingApproval).toEqual(approval))
+      await store.nativeChat.respondApproval('allowed-once')
+      expect(store.nativeChat.pendingApproval).toBeUndefined()
+    } finally { disposePinia(pinia) }
+  })
+
   it('keeps the original composer and transcript without an iframe or DSH navigation in either surface', async () => {
     const component = (file: string) => readFile(new URL(`../src/components/${file}`, import.meta.url), 'utf8')
-    const [left, workspace, entry] = await Promise.all([
-      component('LeftCoordinatorPanel.vue'), component('BotWorkspaceView.vue'), component('MaisNativeChatEntry.vue'),
+    const [left, workspace, entry, cards, queueDock] = await Promise.all([
+      component('LeftCoordinatorPanel.vue'),
+      component('BotWorkspaceView.vue'),
+      component('MaisNativeChatEntry.vue'),
+      component('MaisInteractionCards.vue'),
+      component('MaisQueueDock.vue'),
     ])
     expect(left).toContain('v-else-if="!mainChatAvailable"')
     expect(left).toContain('v-if="!mainChatAvailable && !selectedAgent"')
@@ -151,8 +223,16 @@ describe('Mais native Web access', () => {
       expect(source).toContain('store.sendNativeMainMessage')
       expect(source).toContain('store.mainChatMessages')
       expect(source).toContain('store.nativeChat.loadOlder()')
+      expect(source).toContain('MaisInteractionCards')
+      expect(source).toContain('MaisQueueDock')
+      expect(source).toContain('store.nativeChat.pendingQuestion')
       expect(source).not.toContain('<iframe')
     }
+    expect(queueDock).toContain('排队中')
+    expect(queueDock).toContain('编辑排队消息')
+    expect(queueDock).toContain('立即插队发送')
+    expect(cards).toContain('想向你确认')
+    expect(cards).toContain('需要授权')
     expect(entry).not.toContain('target="_blank"')
     expect(entry).not.toContain('<iframe')
   })

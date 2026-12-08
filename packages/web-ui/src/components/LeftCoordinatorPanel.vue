@@ -5,10 +5,13 @@ import { normalizeReasoningEffort } from '../utils/reasoningEffort.js'
 import CoordinatorRunList from './CoordinatorRunList.vue'
 import BotIcon from './BotIcon.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
+import MaisInteractionCards from './MaisInteractionCards.vue'
+import MaisQueueDock from './MaisQueueDock.vue'
 import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import MaisNativeChatEntry from './MaisNativeChatEntry.vue'
 import StudioSelect from './StudioSelect.vue'
 import { formatCoordinatorThinkingLabel } from '../utils/botWorkspace.js'
+import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
 import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
 import type { MaisBotJoinedSession } from '../api/hubClient.js'
 import { useHubStore } from '../stores/hubStore.js'
@@ -27,6 +30,11 @@ const nativeMainChat = computed(() => store.maisNativeWeb.kind === 'native')
 const mainChatAvailable = computed(() => legacyMainChat.value || nativeMainChat.value)
 let pagingMainHistory = false
 const inputText = ref('')
+const mainSendMode = ref<'queue' | 'steer'>('queue')
+const copiedUserId = ref('')
+const editingUserId = ref<string | null>(null)
+const editingUserDraft = ref('')
+let copyUserResetTimer: ReturnType<typeof setTimeout> | undefined
 const taskReference = ref<MaisTask>()
 const view = ref<'chat' | 'tasks' | 'runs' | 'schedules'>('chat')
 const views = [
@@ -385,8 +393,11 @@ const runningWorkCards = computed(() =>
 )
 
 const coordinatorThinkingActive = computed(() =>
-  nativeMainChat.value ? store.nativeChat.running || store.nativeChat.submitting :
-    store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
+  nativeMainChat.value
+    ? (store.nativeChat.running || store.nativeChat.submitting)
+      && !store.nativeChat.pendingQuestion
+      && !store.nativeChat.pendingApproval
+    : store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
 )
 
 const coordinatorThinkingLabel = computed(() =>
@@ -417,6 +428,37 @@ const submitDisabled = computed(() => {
   return nativeMainChat.value ? !store.nativeChat.canSubmit : !legacyMainChat.value || store.coordinatorBusy || store.maisBotModelSaving
 })
 
+function copyUserMessage(id: string, text: string): void {
+  if (!text) return
+  void navigator.clipboard?.writeText(text).then(() => {
+    copiedUserId.value = id
+    if (copyUserResetTimer !== undefined) clearTimeout(copyUserResetTimer)
+    copyUserResetTimer = setTimeout(() => {
+      if (copiedUserId.value === id) copiedUserId.value = ''
+    }, 1500)
+  }).catch(() => undefined)
+}
+
+function startEditUserMessage(id: string, text: string): void {
+  editingUserId.value = id
+  editingUserDraft.value = text
+}
+
+function cancelEditUserMessage(): void {
+  editingUserId.value = null
+  editingUserDraft.value = ''
+}
+
+function submitEditUserMessage(): void {
+  const val = editingUserDraft.value.trim()
+  if (!val) return
+  const mainDisabled = nativeMainChat.value ? !store.nativeChat.canSubmit : !legacyMainChat.value || store.coordinatorBusy || store.maisBotModelSaving
+  if (mainDisabled) return
+  cancelEditUserMessage()
+  if (nativeMainChat.value) void store.sendNativeMainMessage(val)
+  else void store.sendCoordinatorDispatch(val)
+}
+
 function submitDispatch(): void {
   const val = inputText.value.trim()
   if (!val) return
@@ -433,7 +475,7 @@ function submitDispatch(): void {
   if (nativeMainChat.value) {
     inputText.value = ''
     taskReference.value = undefined
-    void store.sendNativeMainMessage(val)
+    void store.sendNativeMainMessage(val, store.nativeChat.running ? mainSendMode.value : 'queue')
     return
   }
   const taskId = taskReference.value?.taskId
@@ -597,16 +639,66 @@ defineExpose({
       <template v-for="msg in store.mainChatMessages" :key="msg.id">
         <div
           v-if="msg.role === 'user'"
-          class="self-end max-w-[85%] bg-studio-bg border border-studio-border rounded-xl px-3.5 py-2.5 text-sm text-studio-ink whitespace-pre-wrap"
+          class="self-end flex max-w-[85%] flex-col items-end gap-1"
         >
-          <span
-            v-for="mention in msg.mentions ?? []"
-            :key="mention"
-            class="inline-flex items-center gap-1 px-1.5 py-0.5 mr-1.5 rounded bg-studio-accent-soft text-studio-accent text-xs font-medium align-baseline"
+          <div
+            v-if="editingUserId === msg.id"
+            class="w-full min-w-[220px] rounded-xl border border-studio-accent bg-studio-panel p-2.5 flex flex-col gap-2"
           >
-            {{ mention }}
-          </span>
-          <span>{{ msg.text }}</span>
+            <textarea
+              v-model="editingUserDraft"
+              rows="2"
+              aria-label="编辑并重发消息"
+              class="w-full resize-y border-0 bg-transparent text-sm text-studio-ink focus:outline-none"
+              @keydown.esc.prevent="cancelEditUserMessage"
+              @keydown.enter.exact.prevent="!$event.isComposing && submitEditUserMessage()"
+            />
+            <div class="flex justify-end gap-1.5 text-xs">
+              <button type="button" class="rounded-full px-2.5 py-1 text-studio-muted hover:bg-studio-bg/60" @click="cancelEditUserMessage">取消</button>
+              <button
+                type="button"
+                class="rounded-full bg-studio-accent px-3 py-1 font-medium text-white disabled:opacity-40"
+                :disabled="!editingUserDraft.trim()"
+                @click="submitEditUserMessage"
+              >
+                发送
+              </button>
+            </div>
+          </div>
+          <template v-else>
+            <div class="w-full bg-studio-bg border border-studio-border rounded-xl px-3.5 py-2.5 text-sm text-studio-ink whitespace-pre-wrap">
+              <span
+                v-for="mention in msg.mentions ?? []"
+                :key="mention"
+                class="inline-flex items-center gap-1 px-1.5 py-0.5 mr-1.5 rounded bg-studio-accent-soft text-studio-accent text-xs font-medium align-baseline"
+              >
+                {{ mention }}
+              </span>
+              <span>{{ msg.text }}</span>
+            </div>
+            <div v-if="msg.text.trim()" class="flex items-center gap-0.5 text-studio-muted">
+              <button
+                type="button"
+                class="inline-flex size-7 items-center justify-center rounded-md hover:bg-studio-panel hover:text-studio-ink transition-colors"
+                :aria-label="copiedUserId === msg.id ? '已复制' : '复制消息'"
+                :title="copiedUserId === msg.id ? '已复制' : '复制'"
+                @click="copyUserMessage(msg.id, msg.text)"
+              >
+                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">
+                  {{ copiedUserId === msg.id ? 'check' : 'content_copy' }}
+                </span>
+              </button>
+              <button
+                type="button"
+                class="inline-flex size-7 items-center justify-center rounded-md hover:bg-studio-panel hover:text-studio-ink transition-colors"
+                aria-label="编辑重发"
+                title="编辑重发"
+                @click="startEditUserMessage(msg.id, msg.text)"
+              >
+                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">edit</span>
+              </button>
+            </div>
+          </template>
         </div>
         <div
           v-else-if="msg.text.trim() || msg.badge || msg.sessionTarget || (msg.mentions?.length ?? 0) > 0"
@@ -617,16 +709,16 @@ defineExpose({
             <span class="font-semibold text-studio-ink">Mais Bot</span>
             <span v-if="msg.badge">· {{ msg.badge }}</span>
           </div>
-          <p v-if="msg.text.trim() || (msg.mentions?.length ?? 0) > 0" class="whitespace-pre-wrap">
-            {{ msg.text }}
+          <div v-if="msg.text.trim()" class="dsh-markdown" v-html="renderSafeMarkdown(msg.text)" @click="handleMarkdownClick" />
+          <div v-if="(msg.mentions?.length ?? 0) > 0" class="flex flex-wrap gap-1">
             <span
               v-for="mention in msg.mentions ?? []"
               :key="mention"
-              class="inline-flex items-center gap-1 px-1.5 py-0.5 mx-0.5 rounded bg-studio-accent-soft text-studio-accent text-xs font-medium"
+              class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-studio-accent-soft text-studio-accent text-xs font-medium"
             >
               {{ mention }}
             </span>
-          </p>
+          </div>
           <div v-if="msg.sessionTarget">
             <button
               type="button"
@@ -639,6 +731,18 @@ defineExpose({
           </div>
         </div>
       </template>
+
+      <MaisInteractionCards
+        v-if="nativeMainChat && (store.nativeChat.pendingApproval || store.nativeChat.pendingQuestion)"
+        bot-name="Mais Bot"
+        :pending-approval="store.nativeChat.pendingApproval"
+        :pending-question="store.nativeChat.pendingQuestion"
+        :busy="store.nativeChat.responding"
+        allow-cancel-question
+        @respond-approval="store.nativeChat.respondApproval"
+        @respond-question="store.nativeChat.respondQuestion"
+        @cancel-question="store.nativeChat.respondQuestion({ cancelled: true })"
+      />
 
       <div v-if="coordinatorThinkingActive" class="flex items-center justify-between gap-2 pt-1">
         <MaisBotThinkingPill :label="coordinatorThinkingLabel" />
@@ -794,6 +898,15 @@ defineExpose({
         {{ store.nativeChat.actionNotice || store.nativeChat.syncNotice }}
         <button v-if="store.nativeChat.syncNotice" type="button" class="mobile-tap px-2 text-studio-accent" @click="store.nativeChat.retryConnection()">重新连接</button>
       </p>
+      <MaisQueueDock
+        v-if="nativeMainChat && !selectedAgent && store.nativeChat.queue.length > 0"
+        :items="store.nativeChat.queue"
+        :busy-item-id="store.nativeChat.updatingQueueId"
+        @edit="(itemId, text) => store.nativeChat.updateQueueItem(itemId, { kind: 'edit', text })"
+        @steer="itemId => store.nativeChat.updateQueueItem(itemId, { kind: 'steer' })"
+        @remove="itemId => store.nativeChat.updateQueueItem(itemId, { kind: 'remove' })"
+      />
+
       <button v-if="!mainChatAvailable && !selectedAgent" type="button"
         class="mobile-tap rounded-lg px-2 py-1.5 text-xs font-semibold text-studio-accent hover:bg-studio-accent-soft"
         :aria-expanded="mentionMenuOpen" @click="toggleMentionMenu" @keydown="handleComposerKeydown">@ 选择 Agent</button>
@@ -868,6 +981,17 @@ defineExpose({
             </p>
           </template>
         </StudioSelect>
+        <button
+          v-if="nativeMainChat && !selectedAgent && store.nativeChat.running"
+          type="button"
+          class="mobile-tap shrink-0 rounded-full border border-studio-border px-2 py-0.5 text-[11px] font-medium transition-colors"
+          :class="mainSendMode === 'steer' ? 'bg-studio-accent-soft text-studio-accent border-studio-accent/40' : 'text-studio-muted hover:text-studio-ink'"
+          title="切换排队发送或中途插话"
+          @mousedown.prevent
+          @click="mainSendMode = mainSendMode === 'queue' ? 'steer' : 'queue'"
+        >
+          {{ mainSendMode === 'steer' ? '插话' : '排队' }}
+        </button>
         <button
           type="submit"
           :aria-label="selectedAgent ? `发送给 @${selectedAgent.displayName}` : '发送给 Mais Bot'"

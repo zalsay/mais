@@ -110,6 +110,7 @@ export class Coordinator {
     openMain: (owner: string, tools: CoordinatorTools, signal: AbortSignal, restore?: string, model?: string) => Promise<CoordinatorMain>
     models?: readonly MaisBotModel[]
     defaultModel?: string
+    nativeDefault?: boolean
     mainSessionForOwner?: (owner: string) => string | undefined
     listBots?: (owner: string) => MaisBotSummary[]
     loadModelCatalog?: (owner: string) => Promise<ModelCatalog | undefined>
@@ -183,9 +184,9 @@ export class Coordinator {
     return {
       nativeSettingsUrl: this.deps.nativeSettingsUrl ?? null,
       models,
-      defaultModel: prefs?.defaultModel ?? null,
+      defaultModel: native ? null : prefs?.defaultModel ?? null,
       selectedModel: prefs?.selectedModel ?? null,
-      serverDefaultModel: this.deps.defaultModel ?? native?.defaultModel ?? null,
+      serverDefaultModel: (native ? native.defaultModel : this.deps.defaultModel) ?? null,
       currentModel: live?.current ?? null,
       sessionExists,
       sessionConnected,
@@ -193,7 +194,7 @@ export class Coordinator {
       // Save the preference now; runTurn applies it while restoring the same session.
       canSelect: Boolean(journal && (!sessionConnected || (main?.setModel && (native || live?.canSet)))
         && models.some(model => model.available && model.selectable)),
-      canSave: Boolean(journal),
+      canSave: Boolean(journal && !native),
       busy: Boolean(state?.turn || this.modelChanges.has(owner)),
     }
   }
@@ -207,6 +208,7 @@ export class Coordinator {
     if (config.busy) throw new CoordinatorError(409, 'Mais Bot 正在处理消息或切换模型，请稍后重试。')
     const previous = journal.botModelPreferences(owner)
     if (update.action === 'preferences') {
+      if (native) throw new CoordinatorError(409, '原生主 Agent 的默认模型由专用 DSH 配置管理。')
       const known = new Set(config.models.map(model => model.id))
       const overrides = new Map(update.models.map(model => [model.id, model]))
       if (overrides.size !== update.models.length || update.models.some(model => !known.has(model.id)) ||
@@ -282,7 +284,7 @@ export class Coordinator {
       if (!conversation.main) {
         const prior = conversation.mainSessionId
         const prefs = journal?.botModelPreferences(owner)
-        const model = prefs?.selectedModel ?? (prior ? undefined : prefs?.defaultModel ?? undefined)
+        const model = prefs?.selectedModel ?? (prior || this.deps.nativeDefault ? undefined : prefs?.defaultModel ?? undefined)
         if (!prior && model && this.deps.models && !this.deps.models.some(item => item.id === model)) {
           throw new CoordinatorContextError('主 Agent 所选模型已不在服务端目录，请在个人中心更新设置。')
         }

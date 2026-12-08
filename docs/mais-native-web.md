@@ -40,6 +40,10 @@ Mais 工作台仍管理节点、远程 Agent、任务和派单。已配置账号
 5. 原生会话的 Bot 工具：Hub 暴露按账号授权的 MCP 端点 `/api/native-tools/mcp`（Bearer `toolsTokenEnv`），提供 `list_bots`、`list_workers`、`list_children`、`delegate`、`delegate_many`、`handoff`、`list_tasks`、`create_task`、`update_task`、`list_schedules`、`create_schedule`、`cancel_schedule`、`remember`、`recall`、`forget`。账号的 DSH profile 追加一行 `@deepseek-ai/dsh-mcp-client`：`serverName: mais`、`transport: streamable-http`、`url` 指向该端点、`headers.Authorization` 使用同一账号的 tools token、`failOnStartupError: true`、`toolCallTimeoutMs: 900000`。工具端点按登录账号和工具令牌双重绑定，不可跨账号复用；令牌只写入该账号 profile，不进入浏览器。`list_bots` 返回用户显式加入 Mais Bot 的会话（聊天里的“我的 Bot”）；`list_workers` 只列远端执行节点（服务器），工具描述明确标注 worker 不是 Bot。未配置 `toolsTokenEnv` 的账号不会获得工具，也不会影响聊天。
 5. 若启用了后台 connector、定时触发或预设业务工具，用候选账号分别回归。Hub 后台主会话使用同一账号的 `mainSessionId` 和实例；原生 Web 不经过旧的 Hub 聊天中转。不能将依赖旧聊天周期开启的工具当成已迁移，必须在候选原生 preset 上单独配置和核验。旧工作台的远程 Agent 管理保持原样。
 
+## 主 Bot 默认模型
+
+在 Mais 的主 Bot 右侧详情卡片选择「默认模型」，通过登录账号绑定的原生 DSH 保存到 `agent-default-model`。`GET/PUT /api/mais-bot/chat/default-model` 使用与原生聊天相同的账号绑定，保存请求仅接受 `provider` 和 `model`，Hub 从 DSH 原生模型目录确认写入结果。已明确选择模型的会话不变；未固定模型的会话继续遵循 DSH 的默认模型。`coordinator.model` 和 Hub 账本不再提供原生主 Bot 的默认值，ACP 行为不变。
+
 ## 切换前验证
 
 - `pnpm run build`、`pnpm run typecheck`、`pnpm test`；UI bundle 另跑 `node --test bundles/mais-native-ui/client.test.mjs`。

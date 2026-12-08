@@ -8,17 +8,20 @@ export interface DshNativeClientConfig {
   readonly maxBodyBytes?: number
 }
 
-export interface DshNativeModel {
+export interface DshNativeModelSelection {
   readonly provider: string
   readonly model: string
+}
+
+export interface DshNativeModel extends DshNativeModelSelection {
   readonly name?: string
   readonly description?: string
 }
 
 export interface DshNativeModelCatalog {
-  readonly default?: { readonly provider: string; readonly model: string }
+  readonly default?: DshNativeModelSelection
   readonly current?: DshNativeModel
-  readonly groups: readonly { readonly id: string; readonly name: string; readonly models: readonly { readonly id: string; readonly name: string; readonly description?: string }[] }[]
+  readonly groups: readonly { readonly id: string; readonly name: string; readonly models: readonly { readonly id: string; readonly name: string; readonly description?: string; readonly reasoning?: { readonly defaultEffort?: string } }[] }[]
 }
 
 interface RpcEnvelope<T> {
@@ -78,7 +81,9 @@ export class DshNativeClient {
       this.cookiePromise = (async () => {
         const { status, cookies } = await this.login(signal)
         const value = cookies.find(item => item.includes('='))?.split(';', 1)[0]
-        if (!value || status < 200 || status >= 400) throw new Error(`DSH 原生服务登录失败（HTTP ${status}）。`)
+        if (!value || status < 200 || status >= 400) {
+          throw new Error(`DSH 原生服务登录失败（HTTP ${status}）。`)
+        }
         this.cookie = value
         this.cookieRefreshAt = this.loginAuthority ? Date.now() + 30_000 : Infinity
       })().finally(() => { this.cookiePromise = undefined })
@@ -91,10 +96,9 @@ export class DshNativeClient {
     return this.cookie
   }
 
-  async call<T>(method: string, request: Record<string, unknown> | undefined, signal: AbortSignal): Promise<T> {
+  private async rpc<T>(method: string, args: Record<string, unknown>, signal: AbortSignal): Promise<T> {
     await this.ensureCookie(signal)
     const rpcId = randomUUID()
-    const args = request === undefined ? {} : { request }
     const response = await fetch(`${this.baseUrl}/api/${method}`, {
       method: 'POST', signal,
       headers: { 'content-type': 'application/json', ...(this.cookie ? { cookie: this.cookie } : {}) },
@@ -111,9 +115,18 @@ export class DshNativeClient {
     return envelope.result.value
   }
 
+  async call<T>(method: string, request: Record<string, unknown> | undefined, signal: AbortSignal): Promise<T> {
+    return this.rpc<T>(method, request === undefined ? {} : { request }, signal)
+  }
+
+  async callDirect<T>(method: string, args: Record<string, unknown>, signal: AbortSignal): Promise<T> {
+    return this.rpc<T>(method, args, signal)
+  }
+
   close(): void {
     // Native main currently uses the cold-safe session/wait API instead of a
     // separate event socket, so closing a client only invalidates its cookie.
     this.cookie = undefined
+    this.cookieRefreshAt = 0
   }
 }

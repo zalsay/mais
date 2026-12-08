@@ -213,7 +213,7 @@ export async function createCoordinator(config: CoordinatorConfig, registry: Nod
   for (const feature of ['taskBoard', 'schedules', 'memory'] as const) {
     if (config.policy?.[feature] !== undefined && typeof config.policy[feature] !== 'boolean') throw new Error(`Invalid Mais policy: ${feature}`)
   }
-  if (config.model !== undefined && (typeof config.model !== 'string' || !config.model.trim() || config.model.length > 128)) {
+  if (transport === 'acp' && config.model !== undefined && (typeof config.model !== 'string' || !config.model.trim() || config.model.length > 128)) {
     throw new Error('Invalid Mais ACP model value')
   }
   const catalog = z.array(z.strictObject({ id: z.string().trim().min(1).max(128), name: z.string().trim().min(1).max(120),
@@ -239,7 +239,8 @@ export async function createCoordinator(config: CoordinatorConfig, registry: Nod
   const coordinator = new Coordinator({
     journal,
     policy: { ...config.policy, maxDelegationsPerTurn, maxChildren },
-    models: nativeDshConfig ? undefined : catalog.data, defaultModel: config.model, nativeSettingsUrl: config.dshNative?.settingsUrl,
+    models: nativeDshConfig ? undefined : catalog.data, defaultModel: nativeDshConfig ? undefined : config.model,
+    nativeDefault: Boolean(nativeDshConfig), nativeSettingsUrl: config.dshNative?.settingsUrl,
     mainSessionForOwner: owner => nativeWeb?.runtime(owner)?.sessionId,
     listBots: owner => joinedBots?.list(owner) ?? [],
     loadModelCatalog: async owner => {
@@ -250,7 +251,7 @@ export async function createCoordinator(config: CoordinatorConfig, registry: Nod
       const bound = nativeWeb?.runtime(owner)
       const runtime = bound ?? nativeDshConfig
       return runtime
-        ? openDshNativeMain({ ...runtime, cwd: config.cwd, model: config.model, sessionId: bound?.sessionId ?? restore }, bound ? undefined : model, signal)
+        ? openDshNativeMain({ ...runtime, cwd: config.cwd, sessionId: bound?.sessionId ?? restore }, bound ? undefined : model, signal)
         : openMain(config, tools, roster, signal, restore, model)
     },
     list: () => Array.from(workers.keys(), id => {

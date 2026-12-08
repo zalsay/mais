@@ -1,7 +1,9 @@
 import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
+import type { QueuedMessageItem } from '../types.js'
 import {
   fetchNativeChat, mergeNativeMessages, NativeChatError, postNativeChat, readNativeChatEvents,
-  type NativeChatPage, type NativeMessage,
+  type NativeChatPage, type NativeMessage, type NativePendingApproval, type NativePendingQuestion,
+  type NativeQuestionAnswerEntry,
 } from '../api/maisNativeChat.js'
 
 const SESSION_EXPIRED = '主 Bot 登录已失效，请重新登录后再试。'
@@ -22,13 +24,20 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   const loadingOlder = ref(false)
   const submitting = ref(false)
   const cancelling = ref(false)
+  const responding = ref(false)
+  const updatingQueueId = ref<string | null>(null)
   const cancelRequested = ref(false)
+  const pendingQuestion = ref<NativePendingQuestion>()
+  const pendingApproval = ref<NativePendingApproval>()
+  const queue = ref<QueuedMessageItem[]>([])
   const syncNotice = ref<string>()
   const actionNotice = ref<string>()
   let uncertainRequest: string | undefined
   let stream: AbortController | undefined
   let older: AbortController | undefined
   let mutation: AbortController | undefined
+  let respondAbort: AbortController | undefined
+  let queueAbort: AbortController | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   let retryCount = 0
   let extendedHistory = false
@@ -47,10 +56,18 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     older = undefined
     mutation?.abort()
     mutation = undefined
+    respondAbort?.abort()
+    respondAbort = undefined
+    queueAbort?.abort()
+    queueAbort = undefined
     durable.value = []
     transient.value = null
     running.value = loaded.value = connected.value = hasMore.value = loadingOlder.value = false
-    submitting.value = cancelling.value = cancelRequested.value = false
+    submitting.value = cancelling.value = responding.value = cancelRequested.value = false
+    updatingQueueId.value = null
+    pendingQuestion.value = undefined
+    pendingApproval.value = undefined
+    queue.value = []
     earliestSeq.value = undefined
     retryCount = 0
     extendedHistory = false
@@ -81,13 +98,18 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     if (!next) {
       transient.value = null
       cancelRequested.value = false
+      pendingQuestion.value = undefined
+      pendingApproval.value = undefined
     }
   }
 
-  function applyPage(page: NativeChatPage) {
+  function applyPage(page: NativeChatPage, authoritative = false) {
     merge(page.messages)
     loaded.value = true
     trackRunning(page.running)
+    if (authoritative || page.pendingQuestion) pendingQuestion.value = page.pendingQuestion
+    if (authoritative || page.pendingApproval) pendingApproval.value = page.pendingApproval
+    if (authoritative || page.queue) queue.value = [...(page.queue ?? [])]
     if (!extendedHistory) {
       hasMore.value = page.hasMore
       earliestSeq.value = page.earliestSeq ?? page.messages[0]?.seq
@@ -121,7 +143,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
         syncNotice.value = undefined
         retryCount = 0
         transient.value = null
-        applyPage(event)
+        applyPage(event, true)
       } else if (event.type === 'message') {
         merge([event.message])
         if (event.message.role === 'assistant') transient.value = null
@@ -130,6 +152,16 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
         if (event.error && !uncertainRequest) actionNotice.value = event.error
       } else if (event.type === 'transient') {
         transient.value = event.message
+      } else if (event.type === 'question/requested') {
+        pendingQuestion.value = event.question
+      } else if (event.type === 'question/resolved') {
+        if (pendingQuestion.value?.eventId === event.eventId) pendingQuestion.value = undefined
+      } else if (event.type === 'approval/requested') {
+        pendingApproval.value = event.approval
+      } else if (event.type === 'approval/resolved') {
+        if (pendingApproval.value?.eventId === event.eventId) pendingApproval.value = undefined
+      } else if (event.type === 'queue') {
+        queue.value = [...event.queue]
       }
     }).catch(error => {
       if (current() && !controller.signal.aborted) recordUnauthorized(error)
@@ -178,7 +210,10 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     }
   }
 
-  async function mutate(action: 'prompt' | 'cancel', body: { text?: string; requestId?: string }): Promise<void> {
+  async function mutate(
+    action: 'prompt' | 'cancel',
+    body: { text?: string; requestId?: string; mode?: 'queue' | 'steer' },
+  ): Promise<void> {
     const url = endpoint.value
     if (!url || !isValid(url) || mutation || unauthorized) return
     const controller = mutation = new AbortController()
@@ -204,10 +239,73 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     }
   }
 
-  function submit(text: string, requestId: string) {
-    if (text.trim()) return mutate('prompt', { text: text.trim(), requestId })
+  function submit(text: string, requestId: string, mode: 'queue' | 'steer' = 'queue') {
+    if (text.trim()) return mutate('prompt', { text: text.trim(), requestId, mode })
   }
   function cancel() { if (running.value && !cancelRequested.value) return mutate('cancel', {}) }
+
+  async function updateQueueItem(
+    itemId: string,
+    action: { kind: 'edit'; text: string } | { kind: 'remove' } | { kind: 'steer' },
+  ): Promise<void> {
+    const url = endpoint.value
+    if (!url || !isValid(url) || queueAbort || unauthorized) return
+    const controller = queueAbort = new AbortController()
+    updatingQueueId.value = itemId
+    actionNotice.value = undefined
+    try {
+      await postNativeChat(url, 'queue', { itemId, action }, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
+    } catch (error) {
+      if (!isValid(url) || queueAbort !== controller || recordUnauthorized(error)) return
+      actionNotice.value = '排队消息操作失败，请重试。'
+      reconnect()
+    } finally {
+      if (queueAbort === controller) { queueAbort = undefined; updatingQueueId.value = null }
+    }
+  }
+
+  async function sendInteractionResponse(
+    kind: 'question' | 'approval',
+    eventId: string,
+    payload: object,
+  ): Promise<void> {
+    const url = endpoint.value
+    if (!url || !isValid(url) || respondAbort || unauthorized) return
+    const controller = respondAbort = new AbortController()
+    responding.value = true
+    actionNotice.value = undefined
+    try {
+      await postNativeChat(url, 'respond', { kind, eventId, ...payload }, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
+      if (respondAbort === controller && isValid(url)) {
+        if (kind === 'question' && pendingQuestion.value?.eventId === eventId) pendingQuestion.value = undefined
+        if (kind === 'approval' && pendingApproval.value?.eventId === eventId) pendingApproval.value = undefined
+      }
+    } catch (error) {
+      if (!isValid(url) || respondAbort !== controller || recordUnauthorized(error)) return
+      if (error instanceof NativeChatError && error.status === 409) {
+        if (kind === 'question' && pendingQuestion.value?.eventId === eventId) pendingQuestion.value = undefined
+        if (kind === 'approval' && pendingApproval.value?.eventId === eventId) pendingApproval.value = undefined
+        actionNotice.value = '该请求已失效或已处理，请刷新重试。'
+        reconnect()
+      } else {
+        actionNotice.value = '未能提交确认，请重试。'
+      }
+    } finally {
+      if (respondAbort === controller) { respondAbort = undefined; responding.value = false }
+    }
+  }
+
+  function respondQuestion(answers: readonly NativeQuestionAnswerEntry[] | { cancelled: true }) {
+    const q = pendingQuestion.value
+    if (!q) return
+    return sendInteractionResponse('question', q.eventId, Array.isArray(answers) ? { answers } : { cancelled: true })
+  }
+
+  function respondApproval(outcome: 'allowed-once' | 'rejected') {
+    const appr = pendingApproval.value
+    if (!appr) return
+    return sendInteractionResponse('approval', appr.eventId, { outcome })
+  }
 
   const onVisible = () => { if (document.visibilityState === 'visible') reconnect() }
   const onOnline = () => reconnect()
@@ -220,6 +318,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     stopAndClear()
   })
   const canSubmit = computed(() => loaded.value && !submitting.value && !cancelling.value && !unauthorized)
-  return { messages, running, loaded, connected, hasMore, loadingOlder, submitting, cancelling, cancelRequested,
-    syncNotice, actionNotice, canSubmit, retryConnection, submit, cancel, loadOlder }
+  return { messages, running, loaded, connected, hasMore, loadingOlder, submitting, cancelling, responding,
+    updatingQueueId, cancelRequested, pendingQuestion, pendingApproval, queue, syncNotice, actionNotice,
+    canSubmit, retryConnection, submit, cancel, updateQueueItem, respondQuestion, respondApproval, loadOlder }
 }

@@ -5,7 +5,6 @@ import { delayWithAbort } from './until-abort.js'
 
 export interface DshNativeMainConfig extends DshNativeClientConfig {
   readonly cwd: string
-  readonly model?: string
   readonly provider?: string
   readonly sessionId?: string
 }
@@ -97,8 +96,7 @@ export async function openDshNativeMain(config: DshNativeMainConfig, requestedMo
     const snapshot = await client.call<{ values?: { modelSelection?: { next?: { model: string } | null } } } | null>('session/projections', { sessionId }, readySignal)
     if (config.sessionId && !snapshot) throw new CoordinatorContextError('主 Agent 无法找到原 DSH 会话，未创建替代会话。')
     currentModel = snapshot?.values?.modelSelection?.next?.model ?? null
-    const selected = requestedModel ?? (config.sessionId ? undefined : config.model)
-    if (selected) await setModel(selected, readySignal)
+    if (requestedModel) await setModel(requestedModel, readySignal)
   } catch (error) {
     close()
     throw error

@@ -3,24 +3,121 @@ import { PassThrough } from 'node:stream'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import WebSocket from 'ws'
 import { z } from 'zod'
-import { DshNativeClient } from './dsh-native-client.js'
-
-type Runtime = { baseUrl: string; token: string; sessionId: string }
-type Dict = Record<string, unknown>
-export type NativeChatMessage = { id: string; seq: number; role: 'user' | 'assistant'; text: string; time: number; requestId?: string }
-type NativeChatPage = { messages: NativeChatMessage[]; running: boolean; hasMore: boolean; earliestSeq?: number }
-type Frame = ({ type: 'snapshot' } & NativeChatPage) | { type: 'message'; message: NativeChatMessage }
-  | { type: 'transient'; message: NativeChatMessage | null } | { type: 'state'; running: boolean; error?: string } | { type: 'heartbeat' }
+import { DshNativeClient, type DshNativeModelCatalog, type DshNativeModelSelection } from './dsh-native-client.js'
 
 const maxMessages = 50
 const maxText = 48_000
+const modelSelection = z.strictObject({ provider: z.string().min(1).max(256), model: z.string().min(1).max(256) })
+const defaultModelNamespace = 'agent-default-model'
 const requestId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)
-const object = (value: unknown): Dict | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Dict : undefined
-const seqOf = (value: unknown): number | undefined => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
-const blocks = (value: unknown): string => Array.isArray(value) ? value.map(item => {
-  const block = object(item)
-  return block?.type === 'text' && typeof block.text === 'string' ? block.text : ''
-}).join('').slice(0, maxText) : ''
+const eventIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,120}$/)
+
+export type NativeChatRuntime = {
+  baseUrl: string
+  token: string
+  sessionId: string
+}
+
+export type NativeChatMessage = {
+  id: string
+  seq: number
+  role: 'user' | 'assistant'
+  text: string
+  time: number
+  requestId?: string
+}
+
+export type NativeQuestionOption = {
+  label: string
+  description?: string
+}
+
+export type NativeQuestionItem = {
+  id: string
+  question: string
+  header?: string
+  detail?: string
+  options?: NativeQuestionOption[]
+  multiSelect?: boolean
+  intent?: { kind: 'plan-review'; approve: string }
+}
+
+export type NativePendingQuestion = {
+  id: string
+  eventId: string
+  questions: NativeQuestionItem[]
+}
+
+export type NativePendingApproval = {
+  id: string
+  eventId: string
+  toolName: string
+  callId?: string
+  reason?: string
+}
+
+type PendingEntry =
+  | {
+      kind: 'question'
+      eventId: string
+      sessionId: string
+      payload: NativePendingQuestion
+      deliveries: Map<string, string>
+    }
+  | {
+      kind: 'approval'
+      eventId: string
+      sessionId: string
+      payload: NativePendingApproval
+      deliveries: Map<string, string>
+    }
+
+export type NativeQueueItem = {
+  id: string
+  placement: 'queued' | 'steering' | 'context'
+  text: string
+}
+
+const queueMutationBodySchema = z.strictObject({
+  itemId: z.string().min(1).max(160),
+  action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('edit'), text: z.string().trim().min(1).max(16_000) }),
+    z.strictObject({ kind: z.literal('remove') }),
+    z.strictObject({ kind: z.literal('steer') }),
+  ]),
+})
+
+const respondBodySchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('question'),
+    eventId: eventIdSchema,
+    cancelled: z.literal(true).optional(),
+    answers: z.array(z.strictObject({
+      id: z.string().min(1).max(160),
+      selected: z.array(z.string().max(2000)).max(64),
+      custom: z.string().max(16_000).optional(),
+    })).max(32).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('approval'),
+    eventId: eventIdSchema,
+    outcome: z.enum(['allowed-once', 'rejected']),
+  }),
+])
+
+const object = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+
+const seqOf = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+
+const blocks = (value: unknown): string => Array.isArray(value)
+  ? value.map(item => {
+      const block = object(item)
+      return block?.type === 'text' && typeof block.text === 'string' ? block.text : ''
+    }).join('').slice(0, maxText)
+  : ''
+
 const sessionAddress = (sessionId: string) => ({ kind: 'session', sessionId })
 
 /** Do not publish raw DSH records (which include prompts, tools, and model context). */
@@ -29,29 +126,115 @@ export function projectNativeMessage(record: unknown): NativeChatMessage | undef
   const seq = seqOf(event?.seq)
   const time = seqOf(event?.time)
   const data = object(event?.data)
-  if (seq === undefined || time === undefined || !data) return
+  if (seq === undefined || time === undefined || !data) return undefined
   if (event?.type === 'user/message') {
     const source = object(data.source)
-    if (source?.kind !== 'user') return
+    if (source?.kind !== 'user') return undefined
     const text = blocks(data.content)
-    if (!text) return
+    if (!text.trim()) return undefined
     const id = requestId.safeParse(source.rpcId)
     return { id: `native-${seq}`, seq, time, role: 'user', text, ...(id.success ? { requestId: id.data } : {}) }
   }
   if (event?.type === 'assistant/message') {
     const message = object(data.message)
-    if (object(message?.source)?.kind !== 'model') return
+    if (object(message?.source)?.kind !== 'model') return undefined
     const text = blocks(message?.content)
-    if (text) return { id: `native-${seq}`, seq, time, role: 'assistant', text }
+    if (text.trim()) return { id: `native-${seq}`, seq, time, role: 'assistant', text }
+  }
+  return undefined
+}
+
+function projectNativeQuestion(eventId: string, request: Record<string, unknown> | undefined): NativePendingQuestion | undefined {
+  const rawQuestions = request?.questions
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return undefined
+  const questions: NativeQuestionItem[] = []
+  for (const raw of rawQuestions) {
+    const q = object(raw)
+    if (!q || typeof q.id !== 'string' || typeof q.question !== 'string') continue
+    const options = Array.isArray(q.options)
+      ? q.options.flatMap(opt => {
+          const entry = object(opt)
+          if (!entry || typeof entry.label !== 'string') return []
+          return [{
+            label: entry.label,
+            ...(typeof entry.description === 'string' ? { description: entry.description } : {}),
+          }]
+        })
+      : undefined
+    const rawIntent = object(q.intent)
+    const intent = rawIntent?.kind === 'plan-review' && typeof rawIntent.approve === 'string'
+      ? { kind: 'plan-review' as const, approve: rawIntent.approve }
+      : undefined
+    questions.push({
+      id: q.id,
+      question: q.question,
+      ...(typeof q.header === 'string' ? { header: q.header } : {}),
+      ...(typeof q.detail === 'string' ? { detail: q.detail } : {}),
+      ...(options && options.length > 0 ? { options } : {}),
+      ...(q.multiSelect === true ? { multiSelect: true } : {}),
+      ...(intent ? { intent } : {}),
+    })
+  }
+  return questions.length > 0 ? { id: eventId, eventId, questions } : undefined
+}
+
+function projectNativeApproval(eventId: string, request: Record<string, unknown> | undefined): NativePendingApproval | undefined {
+  if (!request || typeof request.toolName !== 'string' || !request.toolName.trim()) return undefined
+  const displayReason = object(request.displayReason)
+  const reason = typeof request.reason === 'string'
+    ? request.reason
+    : (typeof request.displayReason === 'string'
+        ? request.displayReason
+        : (typeof displayReason?.fallback === 'string' ? displayReason.fallback : undefined))
+  return {
+    id: eventId,
+    eventId,
+    toolName: request.toolName,
+    ...(typeof request.callId === 'string' ? { callId: request.callId } : {}),
+    ...(reason ? { reason } : {}),
   }
 }
 
-function shapePage(raw: Dict, running: boolean): NativeChatPage {
+function projectNativeQueue(rawQueue: unknown): NativeQueueItem[] {
+  if (!Array.isArray(rawQueue)) return []
+  const items: NativeQueueItem[] = []
+  for (const raw of rawQueue) {
+    const entry = object(raw)
+    if (!entry || typeof entry.id !== 'string' || !entry.id) continue
+    const placement = entry.placement
+    if (placement !== 'queued' && placement !== 'steering' && placement !== 'context') continue
+    if (placement === 'context') continue
+    const text = blocks(entry.content)
+    items.push({ id: entry.id, placement, text })
+  }
+  return items
+}
+
+function shapePage(
+  raw: Record<string, unknown>,
+  running: boolean,
+  pending?: {
+    pendingQuestion?: NativePendingQuestion
+    pendingApproval?: NativePendingApproval
+    queue?: NativeQueueItem[]
+  },
+) {
   if (!Array.isArray(raw.records)) throw new Error('DSH omitted chat records')
   const records = raw.records as unknown[]
-  const messages = records.flatMap(record => { const message = projectNativeMessage(record); return message ? [message] : [] })
+  const messages = records.flatMap(record => {
+    const message = projectNativeMessage(record)
+    return message ? [message] : []
+  })
   const earliestSeq = records.map(record => seqOf(object(object(record)?.event)?.seq)).find(seq => seq !== undefined)
-  return { messages, running, hasMore: raw.hasMore === true, ...(earliestSeq !== undefined ? { earliestSeq } : {}) }
+  return {
+    messages,
+    running,
+    hasMore: raw.hasMore === true,
+    ...(earliestSeq !== undefined ? { earliestSeq } : {}),
+    ...(pending?.pendingQuestion ? { pendingQuestion: pending.pendingQuestion } : {}),
+    ...(pending?.pendingApproval ? { pendingApproval: pending.pendingApproval } : {}),
+    ...(pending?.queue && pending.queue.length > 0 ? { queue: pending.queue } : {}),
+  }
 }
 
 function textDelta(value: unknown): string {
@@ -68,27 +251,168 @@ function requestAllowed(request: FastifyRequest): boolean {
   if (request.headers['sec-fetch-site'] === 'cross-site') return false
   const origin = request.headers.origin
   if (!origin) return true
-  try { return new URL(origin).host === request.headers.host } catch { return false }
+  try {
+    return new URL(origin).host === request.headers.host
+  } catch {
+    return false
+  }
 }
 
-export function registerNativeChatRoutes(app: FastifyInstance, ownerOf: (request: FastifyRequest) => string | undefined,
-  runtimeFor: (owner: string) => Runtime | undefined): void {
+export function registerNativeChatRoutes(
+  app: FastifyInstance,
+  ownerOf: (request: FastifyRequest) => string | undefined,
+  runtimeFor: (owner: string) => NativeChatRuntime | undefined,
+): void {
   const active = new Map<string, number>()
   const streams = new Set<() => void>()
-  app.addHook('preClose', async () => { for (const close of streams) close() })
+  const pendingByOwner = new Map<string, Map<string, PendingEntry>>()
+
+  app.addHook('preClose', async () => {
+    for (const close of streams) close()
+  })
+
+  function ownerPendingSnapshot(owner: string, sessionId: string) {
+    const entries = pendingByOwner.get(owner)
+    if (!entries) return {}
+    let pendingQuestion: NativePendingQuestion | undefined
+    let pendingApproval: NativePendingApproval | undefined
+    for (const entry of entries.values()) {
+      if (entry.sessionId !== sessionId || entry.deliveries.size === 0) continue
+      if (entry.kind === 'question') pendingQuestion = entry.payload
+      else pendingApproval = entry.payload
+    }
+    return {
+      ...(pendingQuestion ? { pendingQuestion } : {}),
+      ...(pendingApproval ? { pendingApproval } : {}),
+    }
+  }
+
+  function recordPendingDelivery(
+    owner: string,
+    connId: string,
+    clientId: string,
+    entry: Omit<PendingEntry, 'deliveries'>,
+  ): void {
+    let entries = pendingByOwner.get(owner)
+    if (!entries) {
+      entries = new Map()
+      pendingByOwner.set(owner, entries)
+    }
+    const existing = entries.get(entry.eventId)
+    if (existing && existing.kind === entry.kind) {
+      existing.deliveries.set(connId, clientId)
+      return
+    }
+    const deliveries = new Map<string, string>([[connId, clientId]])
+    entries.set(entry.eventId, { ...entry, deliveries } as PendingEntry)
+  }
+
+  function removePendingDelivery(owner: string, connId: string, eventId?: string): void {
+    const entries = pendingByOwner.get(owner)
+    if (!entries) return
+    if (eventId !== undefined) {
+      const existing = entries.get(eventId)
+      if (!existing) return
+      existing.deliveries.delete(connId)
+      if (existing.deliveries.size === 0) entries.delete(eventId)
+    } else {
+      for (const [id, existing] of entries.entries()) {
+        existing.deliveries.delete(connId)
+        if (existing.deliveries.size === 0) entries.delete(id)
+      }
+    }
+    if (entries.size === 0) pendingByOwner.delete(owner)
+  }
 
   function bound(request: FastifyRequest, reply: FastifyReply) {
     void reply.header('cache-control', 'no-store')
     const owner = ownerOf(request)
-    if (!owner) { void reply.code(401).send({ error: 'unauthorized' }); return }
-    if (!requestAllowed(request)) { void reply.code(403).send({ error: 'invalid_origin' }); return }
+    if (!owner) {
+      void reply.code(401).send({ error: 'unauthorized' })
+      return undefined
+    }
+    if (!requestAllowed(request)) {
+      void reply.code(403).send({ error: 'invalid_origin' })
+      return undefined
+    }
     try {
       const runtime = runtimeFor(owner)
-      if (!runtime) { void reply.code(404).send({ error: 'native_chat_unassigned' }); return }
-      return { owner, runtime, client: new DshNativeClient({ baseUrl: runtime.baseUrl, token: runtime.token, maxBodyBytes: 12_000_000 }) }
-    } catch { void unavailable(reply); return }
+      if (!runtime) {
+        void reply.code(404).send({ error: 'native_chat_unassigned' })
+        return undefined
+      }
+      return {
+        owner,
+        runtime,
+        client: new DshNativeClient({ baseUrl: runtime.baseUrl, token: runtime.token, maxBodyBytes: 12_000_000 }),
+      }
+    } catch {
+      void unavailable(reply)
+      return undefined
+    }
   }
-  const unavailable = (reply: FastifyReply) => reply.code(503).send({ error: 'native_chat_unavailable', message: '暂时无法连接主 Bot。' })
+
+  const unavailable = (reply: FastifyReply) =>
+    reply.code(503).send({ error: 'native_chat_unavailable', message: '暂时无法连接主 Bot。' })
+
+  async function modelDetails(client: DshNativeClient, sessionId: string, signal: AbortSignal) {
+    const [models, projections] = await Promise.all([
+      client.call<DshNativeModelCatalog>('session/modelCatalog', undefined, signal),
+      client.call<{ values?: { modelSelection?: { next?: DshNativeModelSelection | null } } } | null>('session/projections', { sessionId }, signal),
+    ])
+    const next = projections?.values?.modelSelection?.next
+    const publicSelection = (selection?: DshNativeModelSelection | null) => selection
+      ? { provider: selection.provider, model: selection.model } : null
+    return {
+      default: publicSelection(models.default),
+      ...(next !== undefined ? { current: publicSelection(next) } : {}),
+      models: models.groups.flatMap(group => group.models.map(model => ({
+        provider: group.id, model: model.id, label: `${group.name} / ${model.name}`,
+      }))),
+    }
+  }
+
+  app.get('/api/mais-bot/chat/default-model', async (request, reply) => {
+    const target = bound(request, reply)
+    if (!target) return reply
+    try {
+      return await modelDetails(target.client, target.runtime.sessionId, AbortSignal.timeout(12_000))
+    } catch { return unavailable(reply) }
+    finally { target.client.close() }
+  })
+
+  app.put('/api/mais-bot/chat/default-model', { bodyLimit: 4096 }, async (request, reply) => {
+    const target = bound(request, reply)
+    if (!target) return reply
+    const { client, runtime } = target
+    try {
+      if (!request.headers['content-type']?.startsWith('application/json')) return reply.code(415).send({ error: 'json_required' })
+      const selection = modelSelection.safeParse(request.body)
+      if (!selection.success) return reply.code(400).send({ error: 'invalid_default_model', message: '请选择有效的默认模型。' })
+      const { provider, model } = selection.data
+      const signal = AbortSignal.timeout(15_000)
+      const catalog = await client.call<DshNativeModelCatalog>('session/modelCatalog', undefined, signal)
+      const entry = catalog.groups.find(group => group.id === provider)?.models.find(item => item.id === model)
+      if (!entry) return reply.code(400).send({ error: 'invalid_default_model', message: '该模型不在专用 DSH 的可用目录中，请刷新后重试。' })
+      const settings = await client.callDirect<{ writable: boolean; namespaces: { ns: string; revision: number }[] }>('settings/describe', {}, signal)
+      const descriptor = settings.namespaces.find(item => item.ns === defaultModelNamespace)
+      if (!settings.writable || !descriptor) {
+        return reply.code(409).send({ error: 'default_model_read_only', message: '专用 DSH 的默认模型配置不可写。' })
+      }
+      if (catalog.default?.provider !== provider || catalog.default.model !== model) {
+        const reasoningEffort = entry.reasoning?.defaultEffort
+        await client.callDirect('settings/replace', {
+          ns: defaultModelNamespace,
+          section: { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) },
+          expectedRevision: descriptor.revision,
+        }, signal)
+      }
+      const result = await modelDetails(client, runtime.sessionId, signal)
+      if (result.default?.provider === provider && result.default.model === model) return result
+    } catch { /* A write may have committed before the response was interrupted. */ }
+    finally { client.close() }
+    return reply.code(503).send({ error: 'default_model_unconfirmed', message: '未能确认默认模型是否保存，请刷新后查看。' })
+  })
 
   app.get('/api/mais-bot/chat', async (request, reply) => {
     const target = bound(request, reply)
@@ -99,40 +423,142 @@ export function registerNativeChatRoutes(app: FastifyInstance, ownerOf: (request
     try {
       const signal = AbortSignal.timeout(12_000)
       const [page, state] = await Promise.all([
-        target.client.call<Dict>('session/page', { address: sessionAddress(sessionId), maxMessages,
-          ...(query.data.beforeSeq !== undefined ? { beforeSeq: query.data.beforeSeq } : {}) }, signal),
-        target.client.call<Dict>('session/state', { sessionId }, signal),
+        target.client.call<Record<string, unknown>>('session/page', {
+          address: sessionAddress(sessionId),
+          maxMessages,
+          ...(query.data.beforeSeq !== undefined ? { beforeSeq: query.data.beforeSeq } : {}),
+        }, signal),
+        target.client.call<{ running?: boolean; queue?: unknown }>('session/state', { sessionId }, signal),
       ])
-      return shapePage(page, state.running === true)
-    } catch { return unavailable(reply) }
-    finally { target.client.close() }
+      return shapePage(page, state.running === true, {
+        ...ownerPendingSnapshot(target.owner, sessionId),
+        queue: projectNativeQueue(state.queue),
+      })
+    } catch {
+      return unavailable(reply)
+    } finally {
+      target.client.close()
+    }
   })
 
   app.post('/api/mais-bot/chat/prompt', { bodyLimit: 100_000 }, async (request, reply) => {
     const target = bound(request, reply)
     if (!target) return reply
-    const parsed = z.strictObject({ requestId, text: z.string().trim().min(1).max(16000) }).safeParse(request.body)
-    if (!parsed.success) return reply.code(400).send({ error: 'invalid_prompt', message: '请输入 1–16000 字符的消息。' })
+    const parsed = z.strictObject({
+      requestId,
+      text: z.string().trim().min(1).max(16000),
+      mode: z.enum(['queue', 'steer']).optional(),
+    }).safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_prompt', message: '请输入 1–16000 字符的消息。' })
+    }
     try {
-      const ack = await target.client.call<Dict>('session/prompt', {
-        sessionId: target.runtime.sessionId, requestId: parsed.data.requestId, mode: 'queue', content: [{ type: 'text', text: parsed.data.text }],
+      const ack = await target.client.call<{ accepted?: boolean }>('session/prompt', {
+        sessionId: target.runtime.sessionId,
+        requestId: parsed.data.requestId,
+        mode: parsed.data.mode ?? 'queue',
+        content: [{ type: 'text', text: parsed.data.text }],
       }, AbortSignal.timeout(12_000))
       if (ack.accepted !== true) return unavailable(reply)
       return reply.code(202).send({ accepted: true })
-    } catch { return reply.code(503).send({ error: 'native_prompt_unconfirmed', message: '未能确认是否发送成功。请先查看会话，不要重复发送。' }) }
-    finally { target.client.close() }
+    } catch {
+      return reply.code(503).send({
+        error: 'native_prompt_unconfirmed',
+        message: '未能确认是否发送成功。请先查看会话，不要重复发送。',
+      })
+    } finally {
+      target.client.close()
+    }
+  })
+
+  app.post('/api/mais-bot/chat/queue', { bodyLimit: 100_000 }, async (request, reply) => {
+    const target = bound(request, reply)
+    if (!target) return reply
+    const parsed = queueMutationBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_queue_mutation', message: '排队消息操作参数无效。' })
+    }
+    const { itemId, action } = parsed.data
+    const dshAction = action.kind === 'edit'
+      ? { kind: 'edit', content: [{ type: 'text', text: action.text }] }
+      : { kind: action.kind }
+    try {
+      const ack = await target.client.call<{ accepted?: boolean }>('session/updateQueue', {
+        sessionId: target.runtime.sessionId,
+        itemId,
+        action: dshAction,
+      }, AbortSignal.timeout(12_000))
+      if (ack.accepted !== true) return unavailable(reply)
+      return reply.code(202).send({ accepted: true })
+    } catch {
+      return unavailable(reply)
+    } finally {
+      target.client.close()
+    }
   })
 
   app.post('/api/mais-bot/chat/cancel', { bodyLimit: 1024 }, async (request, reply) => {
     const target = bound(request, reply)
     if (!target) return reply
-    if (!z.strictObject({}).safeParse(request.body ?? {}).success) return reply.code(400).send({ error: 'invalid_cancel' })
+    if (!z.strictObject({}).safeParse(request.body ?? {}).success) {
+      return reply.code(400).send({ error: 'invalid_cancel' })
+    }
     try {
-      const ack = await target.client.call<Dict>('session/cancel', { sessionId: target.runtime.sessionId }, AbortSignal.timeout(12_000))
+      const ack = await target.client.call<{ accepted?: boolean }>('session/cancel', {
+        sessionId: target.runtime.sessionId,
+      }, AbortSignal.timeout(12_000))
       if (ack.accepted !== true) return unavailable(reply)
       return reply.code(202).send({ accepted: true })
-    } catch { return unavailable(reply) }
-    finally { target.client.close() }
+    } catch {
+      return unavailable(reply)
+    } finally {
+      target.client.close()
+    }
+  })
+
+  app.post('/api/mais-bot/chat/respond', { bodyLimit: 100_000 }, async (request, reply) => {
+    const target = bound(request, reply)
+    if (!target) return reply
+    const parsed = respondBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_interaction_response', message: '提交的确认内容格式无效。' })
+    }
+    const { eventId, kind } = parsed.data
+    const entry = pendingByOwner.get(target.owner)?.get(eventId)
+    if (!entry || entry.sessionId !== target.runtime.sessionId || entry.kind !== kind || entry.deliveries.size === 0) {
+      return reply.code(409).send({ error: 'pending_interaction_not_found', message: '该请求已失效或已处理，请刷新重试。' })
+    }
+    if (parsed.data.kind === 'question' && !parsed.data.cancelled && !parsed.data.answers) {
+      return reply.code(400).send({ error: 'invalid_interaction_response', message: '请至少选择一个选项或输入回答。' })
+    }
+    const outcome = parsed.data.kind === 'approval'
+      ? { kind: 'result', value: parsed.data.outcome }
+      : parsed.data.cancelled
+        ? { kind: 'rejected', error: { name: 'UserQuestionError', message: 'the user cancelled ask_user_question', code: 'ASK_CANCELLED' } }
+        : { kind: 'result', value: { answers: parsed.data.answers ?? [] } }
+
+    try {
+      const clientIds = [...entry.deliveries.values()]
+      let lastError: unknown
+      for (const clientId of clientIds) {
+        try {
+          await target.client.callDirect('$events/result', {
+            clientId,
+            eventId,
+            outcome,
+          }, AbortSignal.timeout(12_000))
+          return reply.code(202).send({ accepted: true })
+        } catch (err) {
+          lastError = err
+        }
+      }
+      if (lastError) return unavailable(reply)
+      return unavailable(reply)
+    } catch {
+      return unavailable(reply)
+    } finally {
+      target.client.close()
+    }
   })
 
   app.get('/api/mais-bot/chat/events', async (request, reply) => {
@@ -144,61 +570,161 @@ export function registerNativeChatRoutes(app: FastifyInstance, ownerOf: (request
     active.set(owner, existing + 1)
     const { sessionId } = runtime
     const stream = new PassThrough()
+    const connId = randomUUID()
     let socket: WebSocket | undefined
     let ended = false
-    let heartbeat: ReturnType<typeof setInterval> | undefined
-    let initialTimeout: ReturnType<typeof setTimeout> | undefined
+    let heartbeat: NodeJS.Timeout | undefined
+    let initialTimeout: NodeJS.Timeout | undefined
     let lastSeq = 0
     let running = false
     let sawSnapshot = false
     let partial: { attemptId: string; seq: number; time: number; text: string } | undefined
+    let eventsClientId: string | undefined
+    let bufferedQuestion: NativePendingQuestion | undefined
+    let bufferedApproval: NativePendingApproval | undefined
+    let latestQueue: NativeQueueItem[] = []
+
     const finish = () => {
       if (ended) return
       ended = true
       clearInterval(heartbeat)
       clearTimeout(initialTimeout)
       streams.delete(finish)
+      removePendingDelivery(owner, connId)
       const remaining = (active.get(owner) ?? 1) - 1
-      if (remaining > 0) active.set(owner, remaining); else active.delete(owner)
+      if (remaining > 0) active.set(owner, remaining)
+      else active.delete(owner)
       socket?.terminate()
       client.close()
       reply.raw.off('close', finish)
       stream.end()
     }
-    const emit = (frame: Frame) => {
+
+    const emit = (frame: Record<string, unknown>) => {
       if (ended) return
       if (stream.writableLength > 1_000_000 || ownerOf(request) !== owner) return finish()
       stream.write(`${JSON.stringify(frame)}\n`)
     }
+
     const emitPartial = () => {
-      if (!partial?.text) return emit({ type: 'transient', message: null })
-      emit({ type: 'transient', message: { id: `native-live-${partial.attemptId}`, seq: partial.seq, time: partial.time, role: 'assistant', text: partial.text } })
+      if (!partial?.text.trim()) return emit({ type: 'transient', message: null })
+      emit({
+        type: 'transient',
+        message: { id: `native-live-${partial.attemptId}`, seq: partial.seq, time: partial.time, role: 'assistant', text: partial.text },
+      })
     }
+
     streams.add(finish)
     reply.raw.once('close', finish)
     stream.once('error', finish)
-    const wsId = randomUUID()
+    const followWsId = randomUUID()
+    const eventsWsId = randomUUID()
+    const stateWsId = randomUUID()
+
     try {
       const signal = AbortSignal.timeout(8_000)
-      const state = await client.call<Dict>('session/state', { sessionId }, signal)
+      const state = await client.call<{ running?: boolean; queue?: unknown }>('session/state', { sessionId }, signal)
       const cookie = await client.proxyCookie(signal)
       if (ended) return reply
       running = state.running === true
-      socket = new WebSocket(`${runtime.baseUrl.replace(/^http/, 'ws')}/api/remote.mux`, {
-        headers: cookie ? { cookie } : {}, maxPayload: 16_000_000, handshakeTimeout: 8_000,
+      latestQueue = projectNativeQueue(state.queue)
+      const wsBase = runtime.baseUrl.replace(/^http/, 'ws')
+      socket = new WebSocket(`${wsBase}/api/remote.mux?interactions=answer`, {
+        headers: cookie ? { cookie } : {},
+        maxPayload: 16_000_000,
+        handshakeTimeout: 8_000,
       })
       initialTimeout = setTimeout(finish, 12_000).unref()
       socket.once('open', () => {
         if (ended || socket?.readyState !== WebSocket.OPEN) return
-        socket.send(JSON.stringify({ type: 'open', streamId: wsId, endpoint: 'session/follow', payload: { args: {
-          request: { address: sessionAddress(sessionId), maxMessages, assistantStream: true },
-        } } }), error => { if (error) finish() })
+        socket.send(JSON.stringify({
+          type: 'open',
+          streamId: eventsWsId,
+          endpoint: '$events',
+          payload: { args: {} },
+        }), () => { /* $events is progressive; older gateways without it still keep follow alive */ })
+        socket.send(JSON.stringify({
+          type: 'open',
+          streamId: stateWsId,
+          endpoint: 'session/observeState',
+          payload: { args: { request: { sessionId } } },
+        }), () => { /* progressive state stream for queue synchronization */ })
+        socket.send(JSON.stringify({
+          type: 'open',
+          streamId: followWsId,
+          endpoint: 'session/follow',
+          payload: { args: { request: { address: sessionAddress(sessionId), maxMessages, assistantStream: true } } },
+        }), error => { if (error) finish() })
       })
+
       socket.on('message', (data) => {
         try {
           const carrier = object(JSON.parse(data.toString()))
-          if (carrier?.streamId !== wsId) return
-          if (carrier.type === 'end' || carrier.type === 'error') return finish()
+          if (!carrier) return
+
+          if (carrier.streamId === stateWsId) {
+            if (carrier.type !== 'item') return
+            const value = object(carrier.value)
+            if (!value || !('queue' in value)) return
+            latestQueue = projectNativeQueue(value.queue)
+            if (sawSnapshot) emit({ type: 'queue', queue: latestQueue })
+            return
+          }
+
+          if (carrier.streamId === eventsWsId) {
+            if (carrier.type !== 'item') return
+            const value = object(carrier.value)
+            if (!value) return
+            if (value.type === 'ready' && typeof value.clientId === 'string') {
+              eventsClientId = value.clientId
+              return
+            }
+            if (value.type === 'waterfall' && value.agentId === sessionId && typeof value.eventId === 'string' && eventsClientId) {
+              const reqPayload = object(value.request)
+              if (value.event === 'user-questions/request') {
+                const question = projectNativeQuestion(value.eventId, reqPayload)
+                if (!question) return
+                recordPendingDelivery(owner, connId, eventsClientId, {
+                  kind: 'question',
+                  eventId: value.eventId,
+                  sessionId,
+                  payload: question,
+                })
+                if (sawSnapshot) emit({ type: 'question/requested', question })
+                else bufferedQuestion = question
+              } else if (value.event === 'approval/request') {
+                const approval = projectNativeApproval(value.eventId, reqPayload)
+                if (!approval) return
+                recordPendingDelivery(owner, connId, eventsClientId, {
+                  kind: 'approval',
+                  eventId: value.eventId,
+                  sessionId,
+                  payload: approval,
+                })
+                if (sawSnapshot) emit({ type: 'approval/requested', approval })
+                else bufferedApproval = approval
+              }
+              return
+            }
+            if (value.type === 'cancel' && typeof value.eventId === 'string') {
+              const existing = pendingByOwner.get(owner)?.get(value.eventId)
+              const resolvedKind = existing?.kind
+              removePendingDelivery(owner, connId, value.eventId)
+              if (bufferedQuestion?.eventId === value.eventId) bufferedQuestion = undefined
+              if (bufferedApproval?.eventId === value.eventId) bufferedApproval = undefined
+              if (sawSnapshot) {
+                if (resolvedKind === 'approval') emit({ type: 'approval/resolved', eventId: value.eventId })
+                else emit({ type: 'question/resolved', eventId: value.eventId })
+              }
+            }
+            return
+          }
+
+          if (carrier.streamId !== followWsId) return
+          if (carrier.type === 'error') {
+            finish()
+            return
+          }
           if (carrier.type !== 'item') return
           const value = object(carrier.value)
           if (value?.type === 'snapshot') {
@@ -212,22 +738,48 @@ export function registerNativeChatRoutes(app: FastifyInstance, ownerOf: (request
             }
             const attempt = object(object(value.assistantStream)?.activeAttempt)
             running = Boolean(attempt) || (boundary ?? running)
-            emit({ type: 'snapshot', ...shapePage(value, running) })
+            const snapshotPending = ownerPendingSnapshot(owner, sessionId)
+            emit({
+              type: 'snapshot',
+              ...shapePage(value, running, {
+                pendingQuestion: bufferedQuestion ?? snapshotPending.pendingQuestion,
+                pendingApproval: bufferedApproval ?? snapshotPending.pendingApproval,
+                queue: latestQueue,
+              }),
+            })
+            bufferedQuestion = undefined
+            bufferedApproval = undefined
             if (typeof attempt?.attemptId === 'string' && Array.isArray(attempt.stream)) {
-              partial = { attemptId: attempt.attemptId, seq: (seqOf(attempt.startedAfterSeq) ?? lastSeq) + 1, time: Date.now(),
-                text: attempt.stream.map(item => textDelta(object(item)?.chunk ?? item)).join('').slice(0, maxText) }
+              partial = {
+                attemptId: attempt.attemptId,
+                seq: (seqOf(attempt.startedAfterSeq) ?? lastSeq) + 1,
+                time: Date.now(),
+                text: attempt.stream.map(item => textDelta(object(item)?.chunk ?? item)).join('').slice(0, maxText),
+              }
               if (partial.text) emitPartial()
             }
-          } else if (!sawSnapshot) return
-          else if (value?.type === 'assistant-stream') {
+          } else if (!sawSnapshot) {
+            return
+          } else if (value?.type === 'assistant-stream') {
             const frame = object(value.frame)
             if (frame?.type === 'start' && typeof frame.attemptId === 'string') {
-              partial = { attemptId: frame.attemptId, seq: (seqOf(frame.startedAfterSeq) ?? lastSeq) + 1, time: Date.now(), text: '' }
+              partial = {
+                attemptId: frame.attemptId,
+                seq: (seqOf(frame.startedAfterSeq) ?? lastSeq) + 1,
+                time: Date.now(),
+                text: '',
+              }
             } else if (partial && frame?.attemptId === partial.attemptId) {
               if (frame.type === 'chunk') {
                 const text = textDelta(frame.chunk)
-                if (text) { partial.text = (partial.text + text).slice(0, maxText); emitPartial() }
-              } else if (frame.type === 'end') { partial = undefined; emitPartial() }
+                if (text) {
+                  partial.text = (partial.text + text).slice(0, maxText)
+                  emitPartial()
+                }
+              } else if (frame.type === 'end') {
+                partial = undefined
+                emitPartial()
+              }
             }
           } else {
             const event = object(value?.event)
@@ -237,14 +789,24 @@ export function registerNativeChatRoutes(app: FastifyInstance, ownerOf: (request
             if (event?.type === 'turn/start' || event?.type === 'turn/end') {
               running = event.type === 'turn/start'
               const failed = !running && object(object(event.data)?.reason)?.kind === 'error'
-              emit({ type: 'state', running, ...(failed ? { error: '主 Bot 本轮执行失败，请重试或检查模型配置。' } : {}) })
-              if (!running && partial) { partial = undefined; emitPartial() }
+              emit({
+                type: 'state',
+                running,
+                ...(failed ? { error: '主 Bot 本轮执行失败，请重试或检查模型配置。' } : {}),
+              })
+              if (!running && partial) {
+                partial = undefined
+                emitPartial()
+              }
             }
             const message = projectNativeMessage(value)
             if (message) emit({ type: 'message', message })
           }
-        } catch { finish() }
+        } catch {
+          finish()
+        }
       })
+
       socket.on('error', finish)
       socket.on('close', finish)
       heartbeat = setInterval(() => emit({ type: 'heartbeat' }), 15_000).unref()

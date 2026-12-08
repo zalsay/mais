@@ -112,3 +112,28 @@ it('includes the low-to-xhigh reasoning effort slider (default medium) in both P
   expect(botViewSource).toContain('mainReasoningEffort')
   expect(botViewSource).toContain('joinedBotReasoningEffort')
 })
+
+it('reads and saves the native default by provider and model through the same-origin chat API', async () => {
+  const { requestNativeDefaultModel } = await import('../src/api/maisNativeChat.js')
+  const current = { provider: 'first', model: 'shared-model' }
+  const next = { provider: 'second', model: 'shared-model' }
+  const data = { default: next, current, models: [{ ...current, label: 'First / Shared' }, { ...next, label: 'Second / Shared' }] }
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json(data)).mockResolvedValueOnce(Response.json(data))
+    .mockResolvedValueOnce(Response.json({ message: '未能确认默认模型是否保存，请刷新后查看。' }, { status: 503 }))
+  vi.stubGlobal('fetch', fetch)
+  try {
+    const endpoint = 'https://mais.example.test/api/mais-bot/chat'
+    const signal = new AbortController().signal
+    await expect(requestNativeDefaultModel(endpoint, signal)).resolves.toEqual(data)
+    await expect(requestNativeDefaultModel(endpoint, signal, next)).resolves.toEqual(data)
+    expect(fetch).toHaveBeenLastCalledWith(`${endpoint}/default-model`, expect.objectContaining({
+      method: 'PUT', credentials: 'same-origin', mode: 'same-origin', body: JSON.stringify(next), signal,
+    }))
+    await expect(requestNativeDefaultModel(endpoint, signal, next)).rejects.toThrow('未能确认默认模型是否保存')
+    const source = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8')
+    expect(source.slice(source.indexOf('class="bt-panel-body"'))).toContain('<MaisBotDefaultModelCard')
+    expect(source).toContain(':deep(.mais-bot-default-model-card .bt-panel-card)')
+    const cardSource = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/MaisBotDefaultModelCard.vue'), 'utf8')
+    expect(cardSource).toContain('mais-bot-default-model-card')
+  } finally { vi.unstubAllGlobals() }
+})

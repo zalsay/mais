@@ -1,3 +1,4 @@
+import type { AskQuestionItem, AskQuestionOption, QueuedMessageItem } from '../types.js'
 import { maisNativeWebEndpoint } from './maisNativeWeb.js'
 
 export interface NativeMessage {
@@ -9,11 +10,34 @@ export interface NativeMessage {
   readonly requestId?: string
 }
 
+export interface NativePendingQuestion {
+  readonly id: string
+  readonly eventId: string
+  readonly questions: readonly AskQuestionItem[]
+}
+
+export interface NativePendingApproval {
+  readonly id: string
+  readonly eventId: string
+  readonly toolName: string
+  readonly callId?: string
+  readonly reason?: string
+}
+
+export interface NativeQuestionAnswerEntry {
+  readonly id: string
+  readonly selected: readonly string[]
+  readonly custom?: string
+}
+
 export interface NativeChatPage {
   readonly messages: readonly NativeMessage[]
   readonly running: boolean
   readonly hasMore: boolean
   readonly earliestSeq?: number
+  readonly pendingQuestion?: NativePendingQuestion
+  readonly pendingApproval?: NativePendingApproval
+  readonly queue?: readonly QueuedMessageItem[]
 }
 
 export type NativeChatEvent =
@@ -21,6 +45,11 @@ export type NativeChatEvent =
   | { readonly type: 'message'; readonly message: NativeMessage }
   | { readonly type: 'state'; readonly running: boolean; readonly error?: string }
   | { readonly type: 'transient'; readonly message: NativeMessage | null }
+  | { readonly type: 'question/requested'; readonly question: NativePendingQuestion }
+  | { readonly type: 'question/resolved'; readonly eventId: string }
+  | { readonly type: 'approval/requested'; readonly approval: NativePendingApproval }
+  | { readonly type: 'approval/resolved'; readonly eventId: string }
+  | { readonly type: 'queue'; readonly queue: readonly QueuedMessageItem[] }
   | { readonly type: 'heartbeat' }
 
 export class NativeChatError extends Error {
@@ -51,16 +80,79 @@ export function parseNativeMessage(value: unknown): NativeMessage | undefined {
   return { id, seq, role, text, time, ...(requestId !== undefined ? { requestId } : {}) }
 }
 
+export function parseNativePendingQuestion(value: unknown): NativePendingQuestion | undefined {
+  if (!isRecord(value) || typeof value.eventId !== 'string' || !value.eventId || !Array.isArray(value.questions)) return
+  const questions: AskQuestionItem[] = []
+  for (const raw of value.questions) {
+    if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.question !== 'string') continue
+    const options: AskQuestionOption[] | undefined = Array.isArray(raw.options)
+      ? raw.options.flatMap(opt => {
+          if (!isRecord(opt) || typeof opt.label !== 'string') return []
+          return [{
+            label: opt.label,
+            ...(typeof opt.description === 'string' ? { description: opt.description } : {}),
+          }]
+        })
+      : undefined
+    const intent = isRecord(raw.intent) && raw.intent.kind === 'plan-review' && typeof raw.intent.approve === 'string'
+      ? { kind: 'plan-review' as const, approve: raw.intent.approve }
+      : undefined
+    questions.push({
+      id: raw.id,
+      question: raw.question,
+      ...(typeof raw.header === 'string' ? { header: raw.header } : {}),
+      ...(typeof raw.detail === 'string' ? { detail: raw.detail } : {}),
+      ...(options && options.length > 0 ? { options } : {}),
+      ...(raw.multiSelect === true ? { multiSelect: true } : {}),
+      ...(intent ? { intent } : {}),
+    })
+  }
+  if (questions.length === 0) return
+  const id = typeof value.id === 'string' && value.id ? value.id : value.eventId
+  return { id, eventId: value.eventId, questions }
+}
+
+export function parseNativePendingApproval(value: unknown): NativePendingApproval | undefined {
+  if (!isRecord(value) || typeof value.eventId !== 'string' || !value.eventId
+    || typeof value.toolName !== 'string' || !value.toolName) return
+  const id = typeof value.id === 'string' && value.id ? value.id : value.eventId
+  return {
+    id,
+    eventId: value.eventId,
+    toolName: value.toolName,
+    ...(typeof value.callId === 'string' ? { callId: value.callId } : {}),
+    ...(typeof value.reason === 'string' ? { reason: value.reason } : {}),
+  }
+}
+
+export function parseNativeQueue(value: unknown): QueuedMessageItem[] {
+  if (!Array.isArray(value)) return []
+  const items: QueuedMessageItem[] = []
+  for (const raw of value) {
+    if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id || typeof raw.text !== 'string') continue
+    const placement = raw.placement
+    if (placement !== 'queued' && placement !== 'steering' && placement !== 'context') continue
+    items.push({ id: raw.id, placement, text: raw.text })
+  }
+  return items
+}
+
 export function parseNativeChatPage(value: unknown): NativeChatPage {
   if (!isRecord(value) || !Array.isArray(value.messages) || typeof value.running !== 'boolean'
     || typeof value.hasMore !== 'boolean' || (value.earliestSeq !== undefined && !isSeq(value.earliestSeq))) {
     throw new Error('无效的主 Bot 历史响应。')
   }
+  const pendingQuestion = parseNativePendingQuestion(value.pendingQuestion)
+  const pendingApproval = parseNativePendingApproval(value.pendingApproval)
+  const queue = parseNativeQueue(value.queue)
   return {
     messages: value.messages.flatMap(x => { const message = parseNativeMessage(x); return message ? [message] : [] }),
     running: value.running,
     hasMore: value.hasMore,
     earliestSeq: value.earliestSeq,
+    ...(pendingQuestion ? { pendingQuestion } : {}),
+    ...(pendingApproval ? { pendingApproval } : {}),
+    ...(queue.length > 0 ? { queue } : {}),
   }
 }
 
@@ -79,6 +171,21 @@ export function parseNativeChatEvent(value: unknown): NativeChatEvent | undefine
     }
     case 'state': return typeof value.running === 'boolean' ? { type: 'state', running: value.running,
       ...(typeof value.error === 'string' ? { error: value.error } : {}) } : undefined
+    case 'question/requested': {
+      const question = parseNativePendingQuestion(value.question)
+      return question ? { type: 'question/requested', question } : undefined
+    }
+    case 'question/resolved': return typeof value.eventId === 'string' && value.eventId
+      ? { type: 'question/resolved', eventId: value.eventId }
+      : undefined
+    case 'approval/requested': {
+      const approval = parseNativePendingApproval(value.approval)
+      return approval ? { type: 'approval/requested', approval } : undefined
+    }
+    case 'approval/resolved': return typeof value.eventId === 'string' && value.eventId
+      ? { type: 'approval/resolved', eventId: value.eventId }
+      : undefined
+    case 'queue': return { type: 'queue', queue: parseNativeQueue(value.queue) }
     case 'heartbeat': return { type: 'heartbeat' }
   }
 }
@@ -141,7 +248,12 @@ export async function readNativeChatEvents(endpoint: string, signal: AbortSignal
   }
 }
 
-export async function postNativeChat(endpoint: string, action: 'prompt' | 'cancel', body: object, signal: AbortSignal): Promise<void> {
+export async function postNativeChat(
+  endpoint: string,
+  action: 'prompt' | 'cancel' | 'respond' | 'queue',
+  body: object,
+  signal: AbortSignal,
+): Promise<void> {
   const response = await fetch(`${endpoint}/${action}`, {
     ...BROWSER_REQUEST,
     signal,
@@ -152,4 +264,31 @@ export async function postNativeChat(endpoint: string, action: 'prompt' | 'cance
   if (response.status !== 202) throw new NativeChatError(response.status)
   const result: unknown = await response.json()
   if (!isRecord(result) || result.accepted !== true) throw new Error('主 Bot 未返回明确的受理结果。')
+}
+
+export interface NativeModelSelection {
+  readonly provider: string
+  readonly model: string
+}
+
+export interface NativeDefaultModelDetails {
+  readonly default: NativeModelSelection | null
+  readonly current?: NativeModelSelection | null
+  readonly models: readonly (NativeModelSelection & { readonly label: string })[]
+}
+
+export async function requestNativeDefaultModel(
+  endpoint: string, signal: AbortSignal, selection?: NativeModelSelection,
+): Promise<NativeDefaultModelDetails> {
+  const response = await fetch(`${endpoint}/default-model`, {
+    ...BROWSER_REQUEST, signal,
+    headers: { accept: 'application/json', ...(selection ? { 'content-type': 'application/json' } : {}) },
+    ...(selection ? { method: 'PUT', body: JSON.stringify(selection) } : {}),
+  })
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null)
+    const message = isRecord(body) && typeof body.message === 'string' ? body.message : undefined
+    throw new Error(message || (response.status === 401 ? '登录已失效，请重新登录。' : '暂时无法读取或保存主 Bot 的默认模型。'))
+  }
+  return response.json() as Promise<NativeDefaultModelDetails>
 }

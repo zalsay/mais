@@ -3,17 +3,22 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ReasoningEffort } from '@dsh-hub/protocol'
 import { normalizeReasoningEffort } from '../utils/reasoningEffort.js'
 import { useHubStore } from '../stores/hubStore.js'
-import type { HubSessionView, SessionStatusCategory, ToolCallEntry } from '../types.js'
+import type { HubSessionView, QueuedMessageItem, SessionStatusCategory, ToolCallEntry } from '../types.js'
 import { botAccentStyle, botStatusDotStyle, effectiveBotColor, nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
 import { buildBotDisplayMessages, buildJoinedBotsList, formatCoordinatorThinkingLabel, type JoinedBotItem } from '../utils/botWorkspace.js'
 import { createMobilePaneSwipeHandlers } from '../utils/mobileSwipe.js'
-import { renderSafeMarkdown } from '../utils/markdown.js'
+import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
 import BotIcon from './BotIcon.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
+import MaisInteractionCards from './MaisInteractionCards.vue'
+import MaisBotDefaultModelCard from './MaisBotDefaultModelCard.vue'
+import { maisNativeChatEndpoint } from '../api/maisNativeChat.js'
 import MaisNativeChatEntry from './MaisNativeChatEntry.vue'
+import MaisQueueDock from './MaisQueueDock.vue'
 import PersonalAgentAvatar from './PersonalAgentAvatar.vue'
 import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
+import type { NativeQuestionAnswerEntry } from '../api/maisNativeChat.js'
 import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
 import { useResizableSidebar } from '../utils/resizableSidebar.js'
 
@@ -46,6 +51,7 @@ const syncMobileViewport = () => {
 const selectedBotKey = ref<'main' | string>('main')
 const legacyMainChat = computed(() => store.maisNativeWeb.kind === 'legacy')
 const nativeMainChat = computed(() => store.maisNativeWeb.kind === 'native')
+const mainDefaultModelEndpoint = computed(() => nativeMainChat.value ? maisNativeChatEndpoint(store.hubBaseUrl) : undefined)
 const mainChatAvailable = computed(() => legacyMainChat.value || nativeMainChat.value)
 let pagingMainHistory = false
 const localRosterOpenMobile = ref(false)
@@ -66,6 +72,7 @@ watch(() => props.mobileDetailsOpen, (open) => {
 const searchOpen = ref(false)
 const searchQuery = ref('')
 const draftText = ref('')
+const sendMode = ref<'queue' | 'steer'>('queue')
 const isMultiline = ref(false)
 const composerEl = ref<HTMLTextAreaElement | null>(null)
 const scrollContainerEl = ref<HTMLElement | null>(null)
@@ -94,7 +101,59 @@ let accessAbort: AbortController | undefined
 
 const expandedReasoning = ref<Record<string, boolean>>({})
 const expandedTools = ref<Record<string, boolean>>({})
-const questionAnswers = ref<Record<string, { selected: string[]; custom: string }>>({})
+const copiedMessageKey = ref('')
+const editingUserMessageId = ref<string | null>(null)
+const editingUserText = ref('')
+let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+
+function copyMessageText(key: string, text: string): void {
+  if (!text) return
+  void navigator.clipboard?.writeText(text).then(() => {
+    copiedMessageKey.value = key
+    if (copyResetTimer !== undefined) clearTimeout(copyResetTimer)
+    copyResetTimer = setTimeout(() => {
+      if (copiedMessageKey.value === key) copiedMessageKey.value = ''
+    }, 1500)
+  }).catch(() => undefined)
+}
+
+function startEditUserMessage(id: string, text: string): void {
+  editingUserMessageId.value = id
+  editingUserText.value = text
+  void nextTick(() => {
+    const input = replicaRef.value?.querySelector<HTMLTextAreaElement>('[data-user-edit-input]')
+    input?.focus()
+    if (input) {
+      const len = input.value.length
+      input.setSelectionRange(len, len)
+    }
+  })
+}
+
+function cancelEditUserMessage(): void {
+  editingUserMessageId.value = null
+  editingUserText.value = ''
+}
+
+function handleEditUserKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelEditUserMessage()
+    return
+  }
+  if (event.key !== 'Enter' || event.isComposing) return
+  if (isMobileViewport.value) {
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault()
+      void submitEditUserMessage()
+    }
+    return
+  }
+  if (!event.shiftKey) {
+    event.preventDefault()
+    void submitEditUserMessage()
+  }
+}
 
 const joinedBots = computed<JoinedBotItem[]>(() =>
   buildJoinedBotsList(
@@ -150,6 +209,23 @@ const isCurrentRunning = computed(() => {
   return Boolean(activeJoinedSession.value?.running)
 })
 
+const currentQueue = computed<readonly QueuedMessageItem[]>(() => {
+  if (selectedBotKey.value === 'main') {
+    return nativeMainChat.value ? store.nativeChat.queue : []
+  }
+  return activeJoinedSession.value?.queue ?? []
+})
+
+const hasVisibleQueue = computed(() => currentQueue.value.some(item => item.placement !== 'context'))
+
+const currentQueueBusyId = computed(() =>
+  selectedBotKey.value === 'main' && nativeMainChat.value ? store.nativeChat.updatingQueueId : null,
+)
+
+const showSendModeToggle = computed(() =>
+  isCurrentRunning.value && (selectedBotKey.value !== 'main' || nativeMainChat.value),
+)
+
 const canSendToCurrent = computed(() => {
   if (selectedBotKey.value === 'main') return nativeMainChat.value ? store.nativeChat.canSubmit : legacyMainChat.value && !store.maisBotModelSaving
   const bot = activeJoinedBot.value
@@ -161,8 +237,11 @@ const mainBotMood = computed(() =>
 )
 
 const mainThinkingActive = computed(() =>
-  nativeMainChat.value ? store.nativeChat.running || store.nativeChat.submitting :
-    store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
+  nativeMainChat.value
+    ? (store.nativeChat.running || store.nativeChat.submitting)
+      && !store.nativeChat.pendingQuestion
+      && !store.nativeChat.pendingApproval
+    : store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
 )
 
 const mainThinkingLabel = computed(() =>
@@ -294,6 +373,7 @@ async function selectBot(key: 'main' | string): Promise<void> {
   rosterOpenMobile.value = false
   removeError.value = ''
   modelError.value = ''
+  cancelEditUserMessage()
   clearAttachments()
   if (key !== 'main') {
     const bot = buildJoinedBotsList(store.maisBotSessions, store.sessions, store.nodes, store.nodeAppearance)
@@ -331,6 +411,8 @@ watch(
     selectedBotKey.value,
     store.mainChatMessages.length,
     store.mainChatMessages.at(-1)?.text,
+    store.nativeChat.pendingQuestion?.id,
+    store.nativeChat.pendingApproval?.id,
     mainThinkingActive.value,
     mainThinkingLabel.value,
     activeJoinedSession.value?.messages.length,
@@ -346,18 +428,6 @@ watch(activeJoinedBot, (bot) => {
     selectedBotKey.value = 'main'
   }
 })
-
-watch(
-  () => activeJoinedSession.value?.pendingQuestion?.rpcId,
-  () => {
-    const next: Record<string, { selected: string[]; custom: string }> = {}
-    for (const q of activeJoinedSession.value?.pendingQuestion?.questions ?? []) {
-      next[q.id] = { selected: [], custom: '' }
-    }
-    questionAnswers.value = next
-  },
-  { immediate: true },
-)
 
 function resizeTextarea(): void {
   const el = composerEl.value
@@ -433,7 +503,68 @@ function clearAttachments(): PendingAttachment[] {
   return items
 }
 
-async function submitMessage(): Promise<void> {
+async function dispatchCurrentBotPrompt(
+  text: string,
+  outgoingAttachments: PendingAttachment[] = [],
+  mode?: 'queue' | 'steer',
+): Promise<void> {
+  const effectiveMode = mode ?? (isCurrentRunning.value ? sendMode.value : 'queue')
+  if (selectedBotKey.value === 'main') {
+    if (nativeMainChat.value) await store.sendNativeMainMessage(text, effectiveMode)
+    else void store.sendCoordinatorDispatch(text)
+    return
+  }
+  const bot = activeJoinedBot.value
+  if (!bot) return
+  if (store.activeSession?.key !== bot.key) {
+    await store.openSession(bot.serverId, bot.sessionId)
+  }
+  const payload = outgoingAttachments.map(att => ({
+    kind: att.kind,
+    name: att.name,
+    mimeType: att.mimeType,
+    size: att.size,
+    dataBase64: att.dataBase64,
+  }))
+  try {
+    await store.sendPrompt(text, effectiveMode, payload)
+  } catch {
+    // Error notice is appended onto session timeline by hubStore
+  }
+}
+
+async function mutateCurrentQueue(
+  itemId: string,
+  action: { kind: 'edit'; text: string } | { kind: 'remove' } | { kind: 'steer' },
+): Promise<void> {
+  if (selectedBotKey.value === 'main') {
+    if (nativeMainChat.value) await store.nativeChat.updateQueueItem(itemId, action)
+    return
+  }
+  await store.updateQueueItem(itemId, action)
+}
+
+function handleQueueEdit(itemId: string, text: string): void {
+  void mutateCurrentQueue(itemId, { kind: 'edit', text })
+}
+
+function handleQueueSteer(itemId: string): void {
+  void mutateCurrentQueue(itemId, { kind: 'steer' })
+}
+
+function handleQueueRemove(itemId: string): void {
+  void mutateCurrentQueue(itemId, { kind: 'remove' })
+}
+
+async function submitEditUserMessage(): Promise<void> {
+  if (selectedBotKey.value === 'main' && !mainChatAvailable.value) return
+  const text = editingUserText.value.trim()
+  if (!text || !canSendToCurrent.value) return
+  cancelEditUserMessage()
+  await dispatchCurrentBotPrompt(text)
+}
+
+async function submitMessage(explicitMode?: 'queue' | 'steer'): Promise<void> {
   if (selectedBotKey.value === 'main' && !mainChatAvailable.value) return
   const text = draftText.value.trim()
   const hasAtt = attachments.value.length > 0
@@ -450,31 +581,9 @@ async function submitMessage(): Promise<void> {
   if (!text && !hasAtt) return
   if (!canSendToCurrent.value) return
 
-  if (selectedBotKey.value === 'main') {
-    draftText.value = ''
-    if (nativeMainChat.value) await store.sendNativeMainMessage(text)
-    else void store.sendCoordinatorDispatch(text)
-    return
-  }
-
-  const bot = activeJoinedBot.value
-  if (!bot) return
-  if (store.activeSession?.key !== bot.key) {
-    await store.openSession(bot.serverId, bot.sessionId)
-  }
-  const outgoingAttachments = clearAttachments().map(att => ({
-    kind: att.kind,
-    name: att.name,
-    mimeType: att.mimeType,
-    size: att.size,
-    dataBase64: att.dataBase64,
-  }))
+  const outgoingAttachments = selectedBotKey.value === 'main' ? [] : clearAttachments()
   draftText.value = ''
-  try {
-    await store.sendPrompt(text, 'queue', outgoingAttachments)
-  } catch {
-    // Error notice is appended onto session timeline by hubStore
-  }
+  await dispatchCurrentBotPrompt(text, outgoingAttachments, explicitMode)
 }
 
 function handleComposerKeydown(event: KeyboardEvent): void {
@@ -488,7 +597,12 @@ function handleComposerKeydown(event: KeyboardEvent): void {
   }
   if (!event.shiftKey) {
     event.preventDefault()
-    void submitMessage()
+    const mode = isCurrentRunning.value
+      ? ((event.metaKey || event.ctrlKey)
+          ? (sendMode.value === 'queue' ? 'steer' : 'queue')
+          : sendMode.value)
+      : 'queue'
+    void submitMessage(mode)
   }
 }
 
@@ -593,25 +707,13 @@ async function changeJoinedBotReasoningEffort(effort: ReasoningEffort): Promise<
   }
 }
 
-function toggleQuestionOption(questionId: string, label: string, multiSelect?: boolean): void {
-  const cur = questionAnswers.value[questionId] ?? { selected: [], custom: '' }
-  if (multiSelect) {
-    cur.selected = cur.selected.includes(label)
-      ? cur.selected.filter(x => x !== label)
-      : [...cur.selected, label]
-  } else {
-    cur.selected = cur.selected.includes(label) ? [] : [label]
-  }
-  questionAnswers.value[questionId] = { ...cur }
-}
-
-async function submitQuestionAnswers(): Promise<void> {
+async function submitJoinedQuestionAnswers(answers: readonly NativeQuestionAnswerEntry[]): Promise<void> {
   const payload: Record<string, { selected?: string[]; custom?: string }> = {}
-  for (const [id, ans] of Object.entries(questionAnswers.value)) {
+  for (const ans of answers) {
     const entry: { selected?: string[]; custom?: string } = {}
-    if (ans.selected.length > 0) entry.selected = ans.selected
-    if (ans.custom.trim()) entry.custom = ans.custom.trim()
-    payload[id] = entry
+    if (ans.selected.length > 0) entry.selected = [...ans.selected]
+    if (ans.custom?.trim()) entry.custom = ans.custom.trim()
+    payload[ans.id] = entry
   }
   await store.respondQuestion(payload)
 }
@@ -634,7 +736,7 @@ watch(() => store.hubConnected, (connected) => {
 }, { immediate: true })
 
 watch([detailsOpen, selectedBotKey], ([open, key]) => {
-  if (open && key === 'main' && store.currentUser) void store.refreshMaisBotModelConfig()
+  if (open && key === 'main' && legacyMainChat.value && store.currentUser) void store.refreshMaisBotModelConfig()
 })
 
 const swipeHandlers = createMobilePaneSwipeHandlers({
@@ -906,7 +1008,7 @@ onBeforeUnmount(() => {
       <div class="dsb-side-foot">
         <button type="button" class="dsb-foot-pill" @click="emit('openWorkspace')">
           <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">tune</span>
-          <span>通过卡片加入 Bot</span>
+          <span>邀请更多Bot</span>
           <span class="dsb-foot-count">{{ allJoinedBotsCount }}</span>
         </button>
       </div>
@@ -1064,12 +1166,58 @@ onBeforeUnmount(() => {
 
                 <template v-for="m in store.mainChatMessages" :key="m.id">
                   <div v-if="m.role === 'user'" class="bt-urow">
-                    <div class="bt-ubody">
-                      <span v-if="m.mentions?.length" class="dsb-mention-tags">
-                        <span v-for="mention in m.mentions" :key="mention" class="dsb-mention-tag">{{ mention }}</span>
-                      </span>
-                      <span>{{ m.text }}</span>
+                    <div v-if="editingUserMessageId === m.id" class="bt-uedit">
+                      <textarea
+                        v-model="editingUserText"
+                        data-user-edit-input
+                        rows="3"
+                        aria-label="编辑并重发消息"
+                        class="bt-uedit-input"
+                        @keydown="handleEditUserKeydown"
+                      />
+                      <div class="bt-uedit-foot">
+                        <button type="button" class="bt-uedit-cancel" @click="cancelEditUserMessage">取消</button>
+                        <button
+                          type="button"
+                          class="bt-uedit-send"
+                          :disabled="!editingUserText.trim() || !canSendToCurrent"
+                          @click="submitEditUserMessage"
+                        >
+                          发送
+                        </button>
+                      </div>
                     </div>
+                    <template v-else>
+                      <div class="bt-ubody">
+                        <span v-if="m.mentions?.length" class="dsb-mention-tags">
+                          <span v-for="mention in m.mentions" :key="mention" class="dsb-mention-tag">{{ mention }}</span>
+                        </span>
+                        <span>{{ m.text }}</span>
+                      </div>
+                      <div v-if="m.text.trim()" class="bt-urow-actions">
+                        <button
+                          type="button"
+                          class="bt-msg-action"
+                          :aria-label="copiedMessageKey === m.id ? '已复制' : '复制消息'"
+                          :title="copiedMessageKey === m.id ? '已复制' : '复制'"
+                          @click="copyMessageText(m.id, m.text)"
+                        >
+                          <span aria-hidden="true" class="material-symbols-outlined">
+                            {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          class="bt-msg-action"
+                          aria-label="编辑重发"
+                          title="编辑重发"
+                          :disabled="!canSendToCurrent"
+                          @click="startEditUserMessage(m.id, m.text)"
+                        >
+                          <span aria-hidden="true" class="material-symbols-outlined">edit</span>
+                        </button>
+                      </div>
+                    </template>
                   </div>
 
                   <div v-else-if="m.text.trim() || m.badge" class="bt-astack">
@@ -1077,14 +1225,39 @@ onBeforeUnmount(() => {
                     <div v-if="m.text.trim()" class="bt-msg">
                       <div class="bt-msg-line">
                         <div class="bt-bubble">
-                          <div class="bt-md" v-html="renderSafeMarkdown(m.text)" />
+                          <div class="bt-md" v-html="renderSafeMarkdown(m.text)" @click="handleMarkdownClick" />
                         </div>
+                      </div>
+                      <div v-if="!mainThinkingActive || m.id !== store.mainChatMessages.at(-1)?.id" class="bt-msg-actions">
+                        <button
+                          type="button"
+                          class="bt-msg-action"
+                          :aria-label="copiedMessageKey === m.id ? '已复制' : '复制回复'"
+                          :title="copiedMessageKey === m.id ? '已复制' : '复制'"
+                          @click="copyMessageText(m.id, m.text)"
+                        >
+                          <span aria-hidden="true" class="material-symbols-outlined">
+                            {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
+                          </span>
+                        </button>
                       </div>
                     </div>
                   </div>
                 </template>
 
-                <div v-if="mainThinkingActive" class="dsb-thinking-row">
+                <MaisInteractionCards
+                  v-if="nativeMainChat && (store.nativeChat.pendingApproval || store.nativeChat.pendingQuestion)"
+                  bot-name="Mais Bot"
+                  :pending-approval="store.nativeChat.pendingApproval"
+                  :pending-question="store.nativeChat.pendingQuestion"
+                  :busy="store.nativeChat.responding"
+                  allow-cancel-question
+                  @respond-approval="store.nativeChat.respondApproval"
+                  @respond-question="store.nativeChat.respondQuestion"
+                  @cancel-question="store.nativeChat.respondQuestion({ cancelled: true })"
+                />
+
+                <div v-else-if="mainThinkingActive" class="dsb-thinking-row">
                   <MaisBotThinkingPill :label="mainThinkingLabel" />
                 </div>
               </template>
@@ -1145,15 +1318,61 @@ onBeforeUnmount(() => {
 
                   <template v-for="m in joinedDisplayMessages" :key="m.id">
                     <div v-if="m.role === 'user'" class="bt-urow">
-                      <div class="bt-ubody">
-                        <div v-if="m.attachments?.length" class="dsb-uatt-row">
-                          <template v-for="(att, idx) in m.attachments" :key="`${m.id}-att-${idx}`">
-                            <img v-if="att.kind === 'image' && att.previewUrl" :src="att.previewUrl" :alt="att.name" class="dsb-uimg" />
-                            <span v-else class="dsb-ufile-pill">{{ att.name }}</span>
-                          </template>
+                      <div v-if="editingUserMessageId === m.id" class="bt-uedit">
+                        <textarea
+                          v-model="editingUserText"
+                          data-user-edit-input
+                          rows="3"
+                          aria-label="编辑并重发消息"
+                          class="bt-uedit-input"
+                          @keydown="handleEditUserKeydown"
+                        />
+                        <div class="bt-uedit-foot">
+                          <button type="button" class="bt-uedit-cancel" @click="cancelEditUserMessage">取消</button>
+                          <button
+                            type="button"
+                            class="bt-uedit-send"
+                            :disabled="!editingUserText.trim() || !canSendToCurrent"
+                            @click="submitEditUserMessage"
+                          >
+                            发送
+                          </button>
                         </div>
-                        <span v-if="m.text">{{ m.text }}</span>
                       </div>
+                      <template v-else>
+                        <div class="bt-ubody">
+                          <div v-if="m.attachments?.length" class="dsb-uatt-row">
+                            <template v-for="(att, idx) in m.attachments" :key="`${m.id}-att-${idx}`">
+                              <img v-if="att.kind === 'image' && att.previewUrl" :src="att.previewUrl" :alt="att.name" class="dsb-uimg" />
+                              <span v-else class="dsb-ufile-pill">{{ att.name }}</span>
+                            </template>
+                          </div>
+                          <span v-if="m.text">{{ m.text }}</span>
+                        </div>
+                        <div v-if="m.text.trim()" class="bt-urow-actions">
+                          <button
+                            type="button"
+                            class="bt-msg-action"
+                            :aria-label="copiedMessageKey === m.id ? '已复制' : '复制消息'"
+                            :title="copiedMessageKey === m.id ? '已复制' : '复制'"
+                            @click="copyMessageText(m.id, m.text)"
+                          >
+                            <span aria-hidden="true" class="material-symbols-outlined">
+                              {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            class="bt-msg-action"
+                            aria-label="编辑重发"
+                            title="编辑重发"
+                            :disabled="!canSendToCurrent"
+                            @click="startEditUserMessage(m.id, m.text)"
+                          >
+                            <span aria-hidden="true" class="material-symbols-outlined">edit</span>
+                          </button>
+                        </div>
+                      </template>
                     </div>
 
                     <div v-else-if="m.role === 'system-notice'" class="dsb-compaction">
@@ -1218,65 +1437,37 @@ onBeforeUnmount(() => {
                       <div v-for="(part, partIdx) in m.textParts" :key="`${m.id}-txt-${partIdx}`" class="bt-msg">
                         <div class="bt-msg-line">
                           <div class="bt-bubble">
-                            <div class="bt-md" v-html="renderSafeMarkdown(part)" />
+                            <div class="bt-md" v-html="renderSafeMarkdown(part)" @click="handleMarkdownClick" />
                           </div>
+                        </div>
+                        <div
+                          v-if="partIdx === m.textParts.length - 1 && !m.isStreaming"
+                          class="bt-msg-actions"
+                        >
+                          <button
+                            type="button"
+                            class="bt-msg-action"
+                            :aria-label="copiedMessageKey === m.id ? '已复制' : '复制回复'"
+                            :title="copiedMessageKey === m.id ? '已复制' : '复制'"
+                            @click="copyMessageText(m.id, m.textParts.join('\n\n'))"
+                          >
+                            <span aria-hidden="true" class="material-symbols-outlined">
+                              {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
+                            </span>
+                          </button>
                         </div>
                       </div>
                     </div>
                   </template>
 
-                  <!-- Inline DS-Bot Approval Card -->
-                  <div v-if="activeJoinedSession?.pendingApproval" class="bt-q">
-                    <div class="bt-q-head">
-                      <div class="bt-q-text">
-                        <h4 class="bt-q-title">需要授权 · {{ activeJoinedSession.pendingApproval.toolName }}</h4>
-                        <p v-if="activeJoinedSession.pendingApproval.reason" class="bt-q-detail">
-                          {{ activeJoinedSession.pendingApproval.reason }}
-                        </p>
-                      </div>
-                    </div>
-                    <div class="bt-q-foot">
-                      <button type="button" class="bt-q-btn" @click="store.respondApproval('rejected')">拒绝</button>
-                      <button type="button" class="bt-q-submit" @click="store.respondApproval('allowed-once')">允许一次</button>
-                    </div>
-                  </div>
-
-                  <!-- Inline DS-Bot Question Card -->
-                  <div v-if="activeJoinedSession?.pendingQuestion" class="bt-q">
-                    <div class="bt-q-head">
-                      <div class="bt-q-text">
-                        <h4 class="bt-q-title">{{ activeJoinedBot.displayName }} 想向你确认</h4>
-                      </div>
-                    </div>
-                    <div v-for="q in activeJoinedSession.pendingQuestion.questions" :key="q.id" class="bt-q-list">
-                      <div class="dsb-q-prompt">{{ q.question }}</div>
-                      <button
-                        v-for="(opt, oidx) in (q.options ?? [])"
-                        :key="opt.label"
-                        type="button"
-                        class="bt-q-opt"
-                        :aria-pressed="questionAnswers[q.id]?.selected.includes(opt.label)"
-                        @click="toggleQuestionOption(q.id, opt.label, q.multiSelect)"
-                      >
-                        <span class="bt-key">{{ oidx + 1 }}</span>
-                        <span class="bt-q-body">
-                          <span class="bt-q-label">{{ opt.label }}</span>
-                          <span v-if="opt.description" class="bt-q-desc">{{ opt.description }}</span>
-                        </span>
-                      </button>
-                      <div v-if="questionAnswers[q.id]" class="bt-q-field" style="margin-top: 4px;">
-                        <input
-                          v-model="questionAnswers[q.id]!.custom"
-                          type="text"
-                          placeholder="补充回答…"
-                          class="bt-q-input"
-                        />
-                      </div>
-                    </div>
-                    <div class="bt-q-foot">
-                      <button type="button" class="bt-q-submit" @click="submitQuestionAnswers">提交</button>
-                    </div>
-                  </div>
+                  <MaisInteractionCards
+                    v-if="activeJoinedSession?.pendingApproval || activeJoinedSession?.pendingQuestion"
+                    :bot-name="activeJoinedBot.displayName"
+                    :pending-approval="activeJoinedSession.pendingApproval"
+                    :pending-question="activeJoinedSession.pendingQuestion"
+                    @respond-approval="store.respondApproval"
+                    @respond-question="submitJoinedQuestionAnswers"
+                  />
                 </template>
               </template>
             </div>
@@ -1302,7 +1493,21 @@ onBeforeUnmount(() => {
               {{ removeError || attachmentError || modelError || store.maisBotModelError }}
             </p>
 
-            <div class="dsb-composer dsb-composer-shell" :data-multiline="isMultiline || attachments.length > 0 ? 'true' : undefined">
+            <MaisQueueDock
+              v-if="hasVisibleQueue"
+              :items="currentQueue"
+              :busy-item-id="currentQueueBusyId"
+              attached
+              @edit="handleQueueEdit"
+              @steer="handleQueueSteer"
+              @remove="handleQueueRemove"
+            />
+
+            <div
+              class="dsb-composer dsb-composer-shell"
+              :data-multiline="isMultiline || attachments.length > 0 ? 'true' : undefined"
+              :data-docked="hasVisibleQueue ? 'true' : undefined"
+            >
               <div v-if="attachments.length > 0" class="dsb-attach-rail">
                 <div v-for="att in attachments" :key="att.id" class="dsb-attach-chip">
                   <span class="dsb-attach-icon" aria-hidden="true">
@@ -1374,12 +1579,27 @@ onBeforeUnmount(() => {
                     v-model="draftText"
                     rows="1"
                     :disabled="!canSendToCurrent"
-                    :placeholder="canSendToCurrent ? `给 ${currentBotName} 发消息` : '当前不可发送'"
+                    :placeholder="!canSendToCurrent
+                      ? '当前不可发送'
+                      : showSendModeToggle
+                        ? (sendMode === 'steer' ? '输入中途插话消息（Cmd/Ctrl+Enter 改为排队）…' : '输入排队消息（Cmd/Ctrl+Enter 改为插话）…')
+                        : `给 ${currentBotName} 发消息`"
                     @keydown="handleComposerKeydown"
                   />
                 </div>
 
                 <div class="dsb-composer-trailing hidden md:flex">
+                  <button
+                    v-if="showSendModeToggle"
+                    type="button"
+                    class="dsb-mode-chip"
+                    :data-active="sendMode === 'steer' ? 'true' : undefined"
+                    title="切换排队发送或中途插话"
+                    @mousedown.prevent
+                    @click="sendMode = sendMode === 'queue' ? 'steer' : 'queue'"
+                  >
+                    {{ sendMode === 'steer' ? '中途插话' : '排队发送' }}
+                  </button>
                   <StudioSelect
                     v-if="selectedBotKey === 'main' && legacyMainChat && (store.currentUser || store.maisBotModelConfig)"
                     key="desktop-main-model"
@@ -1462,7 +1682,7 @@ onBeforeUnmount(() => {
                     class="dsb-stop"
                     aria-label="停止响应"
                      :disabled="selectedBotKey === 'main' && nativeMainChat && (store.nativeChat.cancelling || store.nativeChat.cancelRequested)"
-                    @click="submitMessage"
+                    @click="submitMessage()"
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">stop</span>
                   </button>
@@ -1470,9 +1690,10 @@ onBeforeUnmount(() => {
                     v-else
                     type="button"
                     class="dsb-send"
-                    aria-label="发送消息"
+                    :aria-label="showSendModeToggle ? (sendMode === 'steer' ? '插话发送' : '排队发送') : '发送消息'"
+                    :title="showSendModeToggle ? (sendMode === 'steer' ? '插话发送' : '排队发送') : '发送消息'"
                     :disabled="!canSendToCurrent || (!draftText.trim() && attachments.length === 0)"
-                    @click="submitMessage"
+                    @click="submitMessage()"
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">arrow_upward</span>
                   </button>
@@ -1490,6 +1711,16 @@ onBeforeUnmount(() => {
                     @click="plusMenuOpen = true"
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">add</span>
+                  </button>
+                  <button
+                    v-if="showSendModeToggle"
+                    type="button"
+                    class="dsb-mode-chip"
+                    :data-active="sendMode === 'steer' ? 'true' : undefined"
+                    title="切换排队发送或中途插话"
+                    @click="sendMode = sendMode === 'queue' ? 'steer' : 'queue'"
+                  >
+                    {{ sendMode === 'steer' ? '中途插话' : '排队发送' }}
                   </button>
                 </div>
 
@@ -1567,7 +1798,7 @@ onBeforeUnmount(() => {
                     type="button"
                     class="dsb-stop dsb-send--mobile"
                     aria-label="停止响应"
-                    @click="submitMessage"
+                    @click="submitMessage()"
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">stop</span>
                   </button>
@@ -1575,9 +1806,9 @@ onBeforeUnmount(() => {
                     v-else
                     type="button"
                     class="dsb-send dsb-send--mobile"
-                    aria-label="发送消息"
+                    :aria-label="showSendModeToggle ? (sendMode === 'steer' ? '插话发送' : '排队发送') : '发送消息'"
                     :disabled="!canSendToCurrent || (!draftText.trim() && attachments.length === 0)"
-                    @click="submitMessage"
+                    @click="submitMessage()"
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">arrow_upward</span>
                   </button>
@@ -1724,7 +1955,8 @@ onBeforeUnmount(() => {
 
       <div class="bt-panel-body">
         <template v-if="selectedBotKey === 'main'">
-          <div v-if="legacyMainChat && (store.currentUser || store.maisBotModelConfig)" class="bt-panel-sec">
+          <MaisBotDefaultModelCard v-if="mainDefaultModelEndpoint" :endpoint="mainDefaultModelEndpoint" />
+          <div v-else-if="legacyMainChat && (store.currentUser || store.maisBotModelConfig)" class="bt-panel-sec">
             <div class="bt-panel-label flex items-center justify-between">
               模型
               <button type="button" class="mobile-tap" aria-label="刷新 Mais Bot 模型"
@@ -1844,22 +2076,26 @@ onBeforeUnmount(() => {
   --bt-sidebar: #1b1b1b;
   --bt-bubble: #262626;
   --bt-card: #1f1f1f;
-  --bt-ink: #f2f2f2;
-  --bt-ink-2: rgba(242, 242, 242, 0.64);
-  --bt-ink-3: rgba(242, 242, 242, 0.42);
+  --bt-ink: rgb(249, 250, 251);
+  --bt-ink-2: rgb(207, 211, 214);
+  --bt-ink-3: rgb(151, 157, 166);
   --bt-user: rgb(44, 44, 46);
   --bt-user-border: rgba(255, 255, 255, 0.14);
   --bt-user-ink: rgb(249, 250, 251);
   --bt-code-bg: rgb(27, 27, 28);
-  --bt-inline-code-bg: rgb(41, 41, 41);
+  --bt-code-banner: rgb(44, 44, 46);
+  --bt-inline-code-bg: rgb(44, 44, 46);
+  --bt-quote-border: rgb(129, 133, 140);
+  --bt-link: rgb(103, 158, 254);
   --bt-accent: var(--color-studio-accent, #6567ce);
   --bt-accent-ink: #ffffff;
   --bt-line: rgba(255, 255, 255, 0.08);
-  --bt-line-2: rgba(255, 255, 255, 0.14);
-  --bt-hover: rgba(255, 255, 255, 0.06);
-  --bt-active: rgba(255, 255, 255, 0.10);
+  --bt-line-2: rgba(255, 255, 255, 0.12);
+  --bt-line-3: rgba(255, 255, 255, 0.16);
+  --bt-hover: rgba(255, 255, 255, 0.08);
+  --bt-active: rgba(255, 255, 255, 0.12);
   --bt-tag-bg: rgba(255, 255, 255, 0.07);
-  --bt-tag-ink: rgba(242, 242, 242, 0.72);
+  --bt-tag-ink: rgb(207, 211, 214);
   --bt-glass-bg: rgba(31, 31, 31, 0.84);
   --bt-glass-rim: rgba(255, 255, 255, 0.14);
   --bt-glass-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
@@ -1882,22 +2118,26 @@ onBeforeUnmount(() => {
   --bt-sidebar: #f7f7f7;
   --bt-bubble: #eeeeee;
   --bt-card: #ffffff;
-  --bt-ink: #141414;
-  --bt-ink-2: rgba(20, 20, 20, 0.62);
-  --bt-ink-3: rgba(20, 20, 20, 0.40);
+  --bt-ink: rgb(15, 17, 21);
+  --bt-ink-2: rgb(97, 102, 107);
+  --bt-ink-3: rgb(129, 133, 140);
   --bt-user: rgb(237, 243, 254);
   --bt-user-border: rgba(65, 118, 230, 0.14);
   --bt-user-ink: rgb(15, 17, 21);
   --bt-code-bg: rgb(249, 250, 251);
-  --bt-inline-code-bg: rgb(241, 243, 245);
+  --bt-code-banner: rgb(245, 246, 247);
+  --bt-inline-code-bg: rgb(235, 238, 242);
+  --bt-quote-border: rgb(173, 178, 184);
+  --bt-link: rgb(65, 118, 230);
   --bt-accent: var(--color-studio-accent, #6567ce);
   --bt-accent-ink: #ffffff;
   --bt-line: rgba(20, 20, 20, 0.08);
-  --bt-line-2: rgba(20, 20, 20, 0.14);
+  --bt-line-2: rgba(20, 20, 20, 0.10);
+  --bt-line-3: rgba(20, 20, 20, 0.14);
   --bt-hover: rgba(20, 20, 20, 0.05);
   --bt-active: rgba(20, 20, 20, 0.08);
   --bt-tag-bg: rgba(20, 20, 20, 0.06);
-  --bt-tag-ink: rgba(20, 20, 20, 0.68);
+  --bt-tag-ink: rgb(97, 102, 107);
   --bt-glass-bg: rgba(255, 255, 255, 0.86);
   --bt-glass-rim: rgba(20, 20, 20, 0.10);
   --bt-glass-shadow: 0 2px 10px -1px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -2432,7 +2672,7 @@ onBeforeUnmount(() => {
 }
 
 .dsb-column {
-  max-width: min(860px, 100%);
+  max-width: min(748px, 100%);
   min-width: 0;
   margin: 0 auto;
 }
@@ -2491,8 +2731,74 @@ onBeforeUnmount(() => {
 /* DSH Native User Bubble */
 .bt-urow {
   display: flex;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
   margin-top: 8px;
+}
+
+.bt-urow-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.bt-uedit {
+  width: min(525px, 100%);
+  box-sizing: border-box;
+  border-radius: 16px;
+  background: var(--bt-card);
+  border: 1px solid var(--bt-accent);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bt-uedit-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 54px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--bt-ink);
+  font: inherit;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.bt-uedit-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.bt-uedit-cancel,
+.bt-uedit-send {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.bt-uedit-cancel {
+  background: var(--bt-hover);
+  color: var(--bt-ink-2);
+}
+
+.bt-uedit-send {
+  background: var(--bt-accent);
+  color: var(--bt-accent-ink);
+}
+
+.bt-uedit-send:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .bt-ubody {
@@ -2610,84 +2916,40 @@ onBeforeUnmount(() => {
   padding: 0;
 }
 
-.bt-bubble .bt-md :deep(p) {
-  margin: 0;
+.bt-msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  margin-left: -6px;
 }
 
-.bt-bubble .bt-md > :deep(* + *) {
-  margin-top: 12px;
+.bt-msg-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--bt-ink-3);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 
-.bt-bubble .bt-md :deep(h1) {
-  font-size: 1.25em;
-  line-height: 1.4;
-  font-weight: 600;
+.bt-msg-action .material-symbols-outlined {
+  font-size: 16px;
 }
 
-.bt-bubble .bt-md :deep(h2) {
-  font-size: 1.14em;
-  line-height: 1.4;
-  font-weight: 600;
-}
-
-.bt-bubble .bt-md :deep(h3) {
-  font-size: 1.04em;
-  line-height: 1.45;
-  font-weight: 600;
-}
-
-.bt-bubble .bt-md :deep(ul),
-.bt-bubble .bt-md :deep(ol) {
-  margin: 0;
-  padding-left: 22px;
-}
-
-.bt-bubble .bt-md :deep(ul) {
-  list-style-type: disc;
-}
-
-.bt-bubble .bt-md :deep(ol) {
-  list-style-type: decimal;
-}
-
-.bt-bubble .bt-md :deep(li + li) {
-  margin-top: 6px;
-}
-
-.bt-bubble .bt-md :deep(blockquote) {
-  margin: 0;
-  padding-left: 12px;
-  border-left: 2px solid var(--bt-line-2);
+.bt-msg-action:hover:not(:disabled) {
+  background: var(--bt-hover);
   color: var(--bt-ink-2);
 }
 
-.bt-bubble .bt-md :deep(pre) {
-  margin: 0;
-  padding: 12px 14px;
-  border-radius: 10px;
-  background: var(--bt-code-bg);
-  border: 0.5px solid var(--bt-line);
-  overflow-x: auto;
-  font-size: 13px;
-  line-height: 20px;
-}
-
-.bt-bubble .bt-md :deep(code) {
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--bt-inline-code-bg);
-  font-size: 0.9em;
-}
-
-.bt-bubble .bt-md :deep(pre code) {
-  padding: 0;
-  background: transparent;
-  font-size: inherit;
-}
-
-.bt-bubble .bt-md :deep(a) {
-  color: var(--bt-accent);
-  text-decoration: none;
+.bt-msg-action:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 /* Quiet DSH Thought & Tools Fold */
@@ -2932,145 +3194,6 @@ onBeforeUnmount(() => {
   color: var(--bt-ink-2);
 }
 
-/* Question & Approval Cards (.bt-q) */
-.bt-q {
-  margin: 8px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  background: var(--bt-card);
-  box-shadow: inset 0 0 0 1px var(--bt-line-2);
-  border-radius: 16px;
-  padding: 14px 16px;
-}
-
-.bt-q-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.bt-q-title {
-  margin: 0;
-  font-size: 14.5px;
-  font-weight: 600;
-}
-
-.bt-q-detail {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: var(--bt-ink-2);
-}
-
-.dsb-q-prompt {
-  font-size: 13px;
-  font-weight: 500;
-  padding: 4px 4px 2px;
-}
-
-.bt-q-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.bt-q-opt {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  width: 100%;
-  padding: 8px;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--bt-ink);
-  text-align: left;
-  cursor: pointer;
-}
-
-.bt-q-opt:hover,
-.bt-q-opt[aria-pressed="true"] {
-  background: var(--bt-hover);
-}
-
-.bt-q-opt[aria-pressed="true"] .bt-key {
-  background: var(--bt-accent);
-  color: var(--bt-accent-ink);
-}
-
-.bt-key {
-  flex: none;
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  background: var(--bt-hover);
-  color: var(--bt-ink-2);
-  font-size: 12px;
-  line-height: 24px;
-  text-align: center;
-}
-
-.bt-q-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.bt-q-label {
-  font-size: 13.5px;
-  font-weight: 500;
-}
-
-.bt-q-desc {
-  font-size: 12px;
-  color: var(--bt-ink-2);
-}
-
-.bt-q-field {
-  display: flex;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 0.5px solid var(--bt-line-2);
-}
-
-.bt-q-input {
-  width: 100%;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--bt-ink);
-  font: inherit;
-  font-size: 13.5px;
-}
-
-.bt-q-foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.bt-q-submit,
-.bt-q-btn {
-  height: 34px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: 999px;
-  font: inherit;
-  font-size: 13.5px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.bt-q-submit {
-  background: var(--bt-accent);
-  color: var(--bt-accent-ink);
-}
-
-.bt-q-btn {
-  background: var(--bt-hover);
-  color: var(--bt-ink);
-}
-
 /* Composer Capsule */
 .dsb-composer-root {
   display: flex;
@@ -3081,9 +3204,10 @@ onBeforeUnmount(() => {
 
 .dsb-composer-wrap {
   width: 100%;
-  max-width: min(860px, 100%);
+  max-width: min(748px, 100%);
 }
 
+.bt-panel-body :deep(.mais-bot-default-model-card .dsb-composer-error),
 .dsb-composer-error {
   margin: 0 0 6px 6px;
   font-size: 12px;
@@ -3106,6 +3230,37 @@ onBeforeUnmount(() => {
 
 .dsb-composer-shell[data-multiline="true"] {
   border-radius: 18px;
+}
+
+.dsb-composer-shell[data-docked="true"] {
+  border-radius: 14px 14px 22px 22px;
+}
+
+.dsb-mode-chip {
+  flex: none;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 0.5px solid var(--bt-line-2);
+  background: transparent;
+  color: var(--bt-ink-2);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.dsb-mode-chip:hover {
+  background: var(--bt-hover);
+  color: var(--bt-ink);
+}
+
+.dsb-mode-chip[data-active="true"] {
+  background: color-mix(in srgb, var(--bt-accent) 18%, transparent);
+  border-color: color-mix(in srgb, var(--bt-accent) 45%, transparent);
+  color: var(--bt-ink);
 }
 
 .dsb-attach-rail {
@@ -3395,12 +3550,14 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
+.bt-panel-body :deep(.mais-bot-default-model-card .bt-panel-label),
 .bt-panel-label {
   font-size: 12px;
   color: var(--bt-ink-3);
   padding: 0 4px;
 }
 
+.bt-panel-body :deep(.mais-bot-default-model-card .bt-panel-card),
 .bt-panel-card {
   border-radius: 12px;
   background: var(--bt-card);
@@ -3408,6 +3565,7 @@ onBeforeUnmount(() => {
   padding: 10px 12px;
 }
 
+.bt-panel-body :deep(.mais-bot-default-model-card .bt-panel-card-sub),
 .bt-panel-card-sub {
   margin-top: 6px;
   font-size: 11.5px;

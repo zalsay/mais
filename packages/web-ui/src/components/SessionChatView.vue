@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 import type { HubSessionView, SessionStatusCategory, ToolCallEntry } from '../types.js'
-import { renderSafeMarkdown } from '../utils/markdown.js'
+import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
 import { nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
 import BotIcon from './BotIcon.vue'
 import DshComposer, { type ComposerMenuItem, type PendingAttachmentPayload } from './DshComposer.vue'
@@ -702,6 +702,7 @@ async function saveEditQueue(id: string): Promise<void> {
                   v-if="m.text.trim()"
                   class="dsh-markdown text-sm text-studio-ink"
                   v-html="renderSafeMarkdown(m.text)"
+                  @click="handleMarkdownClick"
                 />
               </div>
               <span class="font-mono text-[10px] text-studio-muted px-1">

@@ -163,40 +163,278 @@ html {
   background: var(--studio-scroll-thumb-hover, rgba(101, 103, 206, 0.45));
 }
 
-/* Markdown content inside assistant bubbles */
-.dsh-markdown p { margin: 0.35rem 0; }
-.dsh-markdown p:first-child { margin-top: 0; }
-.dsh-markdown p:last-child { margin-bottom: 0; }
-.dsh-markdown pre {
-  margin: 0.5rem 0;
-  padding: 0.65rem 0.75rem;
-  border-radius: 0.65rem;
-  background: var(--studio-code-bg, rgba(15, 15, 15, 0.88));
-  border: 1px solid var(--color-studio-border, #282831);
-  overflow-x: auto;
-  font-family: var(--font-mono);
-  font-size: var(--mais-code-font-size, 13px);
+/* Markdown content aligned to DSH native AssistantMarkdown & MarkdownText */
+.dsh-markdown,
+.bt-md {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 24px;
+  color: var(--bt-ink, var(--color-studio-ink, #f9fafb));
 }
-.dsh-markdown code {
-  font-family: var(--font-mono);
-  font-size: calc(var(--mais-code-font-size, 13px) * 0.92);
-  background: var(--studio-code-inline-bg, rgba(101, 103, 206, 0.12));
-  color: var(--studio-code-inline-text, #9395DD);
-  padding: 0.1rem 0.3rem;
-  border-radius: 0.3rem;
+
+.dsh-markdown > *:first-child,
+.dsh-markdown p:first-child,
+.bt-md > *:first-child,
+.bt-md p:first-child {
+  margin-top: 0 !important;
 }
-.dsh-markdown pre code {
+
+.dsh-markdown > *:last-child,
+.dsh-markdown p:last-child,
+.bt-md > *:last-child,
+.bt-md p:last-child {
+  margin-bottom: 0 !important;
+}
+
+.dsh-markdown p,
+.bt-md p {
+  margin: 14px 0;
+}
+
+.dsh-markdown strong,
+.bt-md strong {
+  font-weight: 600;
+}
+
+.dsh-markdown h1,
+.bt-md h1 {
+  font-size: 1.35em;
+  line-height: 1.4;
+  font-weight: 600;
+  margin: 24px 0 12px;
+}
+
+.dsh-markdown h2,
+.bt-md h2 {
+  font-size: 1.2em;
+  line-height: 1.4;
+  font-weight: 600;
+  margin: 24px 0 12px;
+}
+
+.dsh-markdown h3,
+.bt-md h3 {
+  font-size: 1.08em;
+  line-height: 1.45;
+  font-weight: 600;
+  margin: 20px 0 10px;
+}
+
+.dsh-markdown h4,
+.dsh-markdown h5,
+.dsh-markdown h6,
+.bt-md h4,
+.bt-md h5,
+.bt-md h6 {
+  font-size: 1em;
+  line-height: 24px;
+  font-weight: 600;
+  margin: 14px 0 8px;
+}
+
+.dsh-markdown ul,
+.dsh-markdown ol,
+.bt-md ul,
+.bt-md ol {
+  margin: 14px 0;
+  padding-left: 20px;
+}
+
+.dsh-markdown ul,
+.bt-md ul {
+  list-style-type: disc;
+}
+
+.dsh-markdown ol,
+.bt-md ol {
+  list-style-type: decimal;
+}
+
+.dsh-markdown li + li,
+.bt-md li + li {
+  margin-top: 6px;
+}
+
+.dsh-markdown li > ul,
+.dsh-markdown li > ol,
+.bt-md li > ul,
+.bt-md li > ol {
+  margin-top: 4px;
+}
+
+.dsh-markdown li::marker,
+.bt-md li::marker {
+  color: var(--bt-ink-2, var(--color-studio-muted, rgb(207, 211, 214)));
+}
+
+.dsh-markdown hr,
+.bt-md hr {
+  display: block;
+  border: 0;
+  height: 1px;
+  margin: 24px 0;
+  background: var(--bt-line-2, rgba(255, 255, 255, 0.12));
+}
+
+.dsh-markdown blockquote,
+.bt-md blockquote {
+  margin: 14px 0;
+  padding-left: 14px;
+  border-left: 2px solid var(--bt-quote-border, rgb(129, 133, 140));
+  color: var(--bt-ink-2, var(--color-studio-muted, rgb(207, 211, 214)));
+}
+
+.dsh-markdown a,
+.bt-md a {
+  color: var(--bt-link, var(--bt-accent, var(--color-studio-accent, #679efe)));
+  text-decoration: none;
+}
+
+.dsh-markdown a:hover,
+.dsh-markdown a:focus,
+.bt-md a:hover,
+.bt-md a:focus {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.dsh-markdown :not(pre) > code,
+.bt-md :not(pre) > code {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  line-height: 1.45;
+  background: var(--bt-inline-code-bg, rgb(44, 44, 46));
+  color: inherit;
+  border-radius: 6px;
+  padding: 0 5px;
+  overflow-wrap: anywhere;
+}
+
+.dsh-markdown .md-code-block,
+.bt-md .md-code-block {
+  position: relative;
+  margin: 14px 0;
+  border-radius: 12px;
+  background: var(--bt-code-bg, rgb(27, 27, 28));
+  border: 0.5px solid var(--bt-line, rgba(255, 255, 255, 0.08));
+  overflow: hidden;
+}
+
+.dsh-markdown .md-code-banner,
+.bt-md .md-code-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  background: var(--bt-code-banner, rgb(44, 44, 46));
+  color: var(--bt-ink-2, rgb(207, 211, 214));
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.dsh-markdown .md-code-lang,
+.bt-md .md-code-lang {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsh-markdown .md-code-copy,
+.bt-md .md-code-copy {
+  border: 0;
+  margin: 0;
+  padding: 2px 6px;
+  border-radius: 6px;
   background: transparent;
-  color: var(--color-studio-ink, #EFF1F2);
-  font-size: var(--mais-code-font-size, 13px);
+  color: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.dsh-markdown .md-code-copy:hover,
+.bt-md .md-code-copy:hover {
+  background: var(--bt-hover, rgba(255, 255, 255, 0.08));
+  color: var(--bt-ink, rgb(249, 250, 251));
+}
+
+.dsh-markdown pre,
+.bt-md pre {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--bt-code-bg, rgb(27, 27, 28));
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.dsh-markdown pre code,
+.bt-md pre code {
+  background: transparent;
+  color: var(--bt-ink, var(--color-studio-ink, #f9fafb));
+  font-size: inherit;
   padding: 0;
 }
-.dsh-markdown ul, .dsh-markdown ol {
-  margin: 0.35rem 0;
-  padding-left: 1.25rem;
+
+.dsh-markdown .md-table-scroll,
+.bt-md .md-table-scroll {
+  max-width: 100%;
+  margin: 14px 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
 }
-.dsh-markdown ul { list-style-type: disc; }
-.dsh-markdown ol { list-style-type: decimal; }
+
+.dsh-markdown .md-table-scroll table,
+.bt-md .md-table-scroll table {
+  border-collapse: collapse;
+  width: max-content;
+  min-width: min(100%, 340px);
+  max-width: max-content;
+  font-size: 13.5px;
+  line-height: 22px;
+}
+
+.dsh-markdown .md-table-scroll th,
+.bt-md .md-table-scroll th {
+  text-align: start;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--bt-line-3, rgba(255, 255, 255, 0.16));
+  font-weight: 600;
+  max-width: min(30vw, 320px);
+  min-width: 90px;
+}
+
+.dsh-markdown .md-table-scroll td,
+.bt-md .md-table-scroll td {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--bt-line-2, rgba(255, 255, 255, 0.12));
+  max-width: min(30vw, 320px);
+  min-width: 90px;
+}
+
+.dsh-markdown .md-table-scroll th:first-child,
+.dsh-markdown .md-table-scroll td:first-child,
+.bt-md .md-table-scroll th:first-child,
+.bt-md .md-table-scroll td:first-child {
+  padding-left: 0;
+}
+
+.dsh-markdown .md-table-scroll th:last-child,
+.dsh-markdown .md-table-scroll td:last-child,
+.bt-md .md-table-scroll th:last-child,
+.bt-md .md-table-scroll td:last-child {
+  padding-right: 0;
+}
 
 
 .workspace-viewport {
