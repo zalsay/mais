@@ -1,7 +1,7 @@
 import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
-import type { QueuedMessageItem } from '../types.js'
+import type { BotGoalState, QueuedMessageItem } from '../types.js'
 import {
-  fetchNativeChat, mergeNativeMessages, NativeChatError, postNativeChat, readNativeChatEvents,
+  fetchNativeChat, mergeNativeMessages, NativeChatError, parseNativeGoal, postNativeChat, readNativeChatEvents,
   type NativeChatPage, type NativeMessage, type NativePendingApproval, type NativePendingQuestion,
   type NativeQuestionAnswerEntry,
 } from '../api/maisNativeChat.js'
@@ -26,10 +26,19 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   const cancelling = ref(false)
   const responding = ref(false)
   const updatingQueueId = ref<string | null>(null)
+  const updatingGoal = ref(false)
   const cancelRequested = ref(false)
   const pendingQuestion = ref<NativePendingQuestion>()
   const pendingApproval = ref<NativePendingApproval>()
-  const queue = ref<QueuedMessageItem[]>([])
+  const goal = ref<BotGoalState | null>(null)
+  const serverQueue = ref<QueuedMessageItem[]>([])
+  const pendingQueue = ref<Array<QueuedMessageItem & { requestId: string }>>([])
+  const queue = computed<QueuedMessageItem[]>(() => {
+    if (pendingQueue.value.length === 0) return serverQueue.value
+    const admittedRpcIds = new Set(serverQueue.value.map(item => item.rpcId).filter((id): id is string => Boolean(id)))
+    const unmatched = pendingQueue.value.filter(item => !admittedRpcIds.has(item.requestId))
+    return unmatched.length === 0 ? serverQueue.value : [...serverQueue.value, ...unmatched]
+  })
   const syncNotice = ref<string>()
   const actionNotice = ref<string>()
   let uncertainRequest: string | undefined
@@ -38,6 +47,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   let mutation: AbortController | undefined
   let respondAbort: AbortController | undefined
   let queueAbort: AbortController | undefined
+  let goalAbort: AbortController | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   let retryCount = 0
   let extendedHistory = false
@@ -60,14 +70,19 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     respondAbort = undefined
     queueAbort?.abort()
     queueAbort = undefined
+    goalAbort?.abort()
+    goalAbort = undefined
     durable.value = []
     transient.value = null
     running.value = loaded.value = connected.value = hasMore.value = loadingOlder.value = false
     submitting.value = cancelling.value = responding.value = cancelRequested.value = false
     updatingQueueId.value = null
+    updatingGoal.value = false
     pendingQuestion.value = undefined
     pendingApproval.value = undefined
-    queue.value = []
+    goal.value = null
+    serverQueue.value = []
+    pendingQueue.value = []
     earliestSeq.value = undefined
     retryCount = 0
     extendedHistory = false
@@ -85,8 +100,27 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     return true
   }
 
+  function reconcilePendingQueue(incomingMessages?: readonly NativeMessage[], nextServerQueue?: readonly QueuedMessageItem[]) {
+    if (pendingQueue.value.length === 0) return
+    const committedIds = new Set(
+      (incomingMessages ?? durable.value)
+        .filter(m => m.role === 'user' && m.requestId)
+        .map(m => m.requestId!),
+    )
+    const admittedRpcIds = new Set(
+      (nextServerQueue ?? serverQueue.value).map(item => item.rpcId).filter((id): id is string => Boolean(id)),
+    )
+    const admittedTexts = new Set((nextServerQueue ?? serverQueue.value).map(item => item.text))
+    pendingQueue.value = pendingQueue.value.filter(item =>
+      !committedIds.has(item.requestId)
+      && !admittedRpcIds.has(item.requestId)
+      && (admittedRpcIds.size > 0 || !admittedTexts.has(item.text)),
+    )
+  }
+
   function merge(incoming: readonly NativeMessage[]) {
     durable.value = mergeNativeMessages(durable.value, incoming)
+    reconcilePendingQueue(incoming)
     if (uncertainRequest && incoming.some(message => message.role === 'user' && message.requestId === uncertainRequest)) {
       uncertainRequest = undefined
       if (actionNotice.value === SUBMIT_NOTICE) actionNotice.value = undefined
@@ -100,6 +134,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       cancelRequested.value = false
       pendingQuestion.value = undefined
       pendingApproval.value = undefined
+      pendingQueue.value = []
     }
   }
 
@@ -109,7 +144,12 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     trackRunning(page.running)
     if (authoritative || page.pendingQuestion) pendingQuestion.value = page.pendingQuestion
     if (authoritative || page.pendingApproval) pendingApproval.value = page.pendingApproval
-    if (authoritative || page.queue) queue.value = [...(page.queue ?? [])]
+    if (authoritative || page.queue) {
+      const next = [...(page.queue ?? [])]
+      serverQueue.value = next
+      reconcilePendingQueue(undefined, next)
+    }
+    if (authoritative || page.goal !== undefined) goal.value = page.goal ?? null
     if (!extendedHistory) {
       hasMore.value = page.hasMore
       earliestSeq.value = page.earliestSeq ?? page.messages[0]?.seq
@@ -161,7 +201,11 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       } else if (event.type === 'approval/resolved') {
         if (pendingApproval.value?.eventId === event.eventId) pendingApproval.value = undefined
       } else if (event.type === 'queue') {
-        queue.value = [...event.queue]
+        const next = [...event.queue]
+        serverQueue.value = next
+        reconcilePendingQueue(undefined, next)
+      } else if (event.type === 'goal') {
+        goal.value = event.goal
       }
     }).catch(error => {
       if (current() && !controller.signal.aborted) recordUnauthorized(error)
@@ -225,6 +269,9 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       await postNativeChat(url, action, body, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
       if (mutation === controller && isValid(url) && action === 'cancel' && running.value) cancelRequested.value = true
     } catch (error) {
+      if (action === 'prompt' && body.requestId) {
+        pendingQueue.value = pendingQueue.value.filter(item => item.requestId !== body.requestId)
+      }
       if (!isValid(url) || mutation !== controller || recordUnauthorized(error)) return
       if (action === 'prompt' && !durable.value.some(message => message.role === 'user' && message.requestId === body.requestId)) {
         uncertainRequest = body.requestId
@@ -240,7 +287,21 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   }
 
   function submit(text: string, requestId: string, mode: 'queue' | 'steer' = 'queue') {
-    if (text.trim()) return mutate('prompt', { text: text.trim(), requestId, mode })
+    const trimmed = text.trim()
+    if (!trimmed) return
+    if (running.value) {
+      pendingQueue.value = [
+        ...pendingQueue.value.filter(item => item.requestId !== requestId),
+        {
+          id: `pending:${requestId}`,
+          requestId,
+          placement: mode === 'steer' ? 'steering' : 'queued',
+          text: trimmed,
+          pending: true,
+        },
+      ]
+    }
+    return mutate('prompt', { text: trimmed, requestId, mode })
   }
   function cancel() { if (running.value && !cancelRequested.value) return mutate('cancel', {}) }
 
@@ -295,6 +356,34 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     }
   }
 
+  async function updateGoal(
+    action: { kind: 'edit'; objective: string } | { kind: 'pause' } | { kind: 'resume' } | { kind: 'clear' },
+  ): Promise<void> {
+    const url = endpoint.value
+    const current = goal.value
+    if (!url || !isValid(url) || !current || goalAbort || unauthorized) return
+    const controller = goalAbort = new AbortController()
+    updatingGoal.value = true
+    actionNotice.value = undefined
+    try {
+      const res = await postNativeChat(url, 'goal', {
+        id: current.id,
+        revision: current.revision,
+        action,
+      }, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])) as { goal?: unknown } | undefined
+      if (goalAbort === controller && isValid(url) && res && 'goal' in res) {
+        const nextGoal = parseNativeGoal(res.goal)
+        if (nextGoal !== undefined) goal.value = nextGoal
+      }
+    } catch (error) {
+      if (!isValid(url) || goalAbort !== controller || recordUnauthorized(error)) return
+      actionNotice.value = '目标操作失败，请重试。'
+      reconnect()
+    } finally {
+      if (goalAbort === controller) { goalAbort = undefined; updatingGoal.value = false }
+    }
+  }
+
   function respondQuestion(answers: readonly NativeQuestionAnswerEntry[] | { cancelled: true }) {
     const q = pendingQuestion.value
     if (!q) return
@@ -319,6 +408,6 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   })
   const canSubmit = computed(() => loaded.value && !submitting.value && !cancelling.value && !unauthorized)
   return { messages, running, loaded, connected, hasMore, loadingOlder, submitting, cancelling, responding,
-    updatingQueueId, cancelRequested, pendingQuestion, pendingApproval, queue, syncNotice, actionNotice,
-    canSubmit, retryConnection, submit, cancel, updateQueueItem, respondQuestion, respondApproval, loadOlder }
+    updatingQueueId, updatingGoal, cancelRequested, pendingQuestion, pendingApproval, goal, queue, syncNotice, actionNotice,
+    canSubmit, retryConnection, submit, cancel, updateQueueItem, updateGoal, respondQuestion, respondApproval, loadOlder }
 }

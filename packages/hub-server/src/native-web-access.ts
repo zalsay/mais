@@ -60,13 +60,6 @@ export function createNativeWebAccess(config: HubServerConfig, env = process.env
   const origins = new Set<string>()
   const ports = new Set<string>()
   const tokens = new Set<string>([secret])
-  const legacy = config.coordinator?.dshNative
-  const legacyOrigin = legacy ? new URL(legacy.baseUrl).origin : undefined
-  const legacyPort = legacy ? new URL(legacy.baseUrl).port || (new URL(legacy.baseUrl).protocol === 'https:' ? '443' : '80') : undefined
-  const legacyToken = legacy?.tokenEnv ? env[legacy.tokenEnv] : undefined
-  if (legacyOrigin) origins.add(legacyOrigin)
-  if (legacyPort) ports.add(legacyPort)
-  if (legacyToken) tokens.add(legacyToken)
   const accounts = new Map<string, {
     routeId: string; mainSessionId: string; origin: string; token: string
     readToken: () => string; toolsDigest?: Buffer; client: DshNativeClient
@@ -119,6 +112,7 @@ export function createNativeWebAccess(config: HubServerConfig, env = process.env
   }
   return {
     owners: () => accounts.keys(),
+    sessionIdForOwner: (owner: string) => accounts.get(owner)?.mainSessionId,
     runtime(owner: string) {
       const account = accounts.get(owner)
       return account ? { baseUrl: account.origin, token: refresh(account), sessionId: account.mainSessionId } : undefined

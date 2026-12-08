@@ -38,14 +38,14 @@ describe('Mais native Web access', () => {
     })
   })
 
-  it('falls back only on an explicit unprovisioned response or an older Hub', async () => {
+  it('rejects unassigned and older Hub discovery responses', async () => {
     const endpoint = new URL('https://mais.test/api/mais-bot/native-web')
     const signal = new AbortController().signal
     const fetch = vi.fn()
     vi.stubGlobal('fetch', fetch)
     for (const res of [Response.json({ url: null }), new Response(null, { status: 404 })]) {
       fetch.mockResolvedValueOnce(res)
-      await expect(fetchMaisNativeWeb(endpoint, signal)).resolves.toEqual({ kind: 'legacy' })
+      await expect(fetchMaisNativeWeb(endpoint, signal)).resolves.toEqual(res.status === 404 ? { kind: 'error' } : { kind: 'unavailable', reason: 'unassigned' })
     }
     for (const res of [new Response(null, { status: 503 }), new Response(null, { status: 401 }),
       Response.json({}), Response.json({ url: 'https://foreign.test/mais-dsh/foreign-owner/' })]) {
@@ -114,6 +114,10 @@ describe('Mais native Web access', () => {
             return new Response(events, { headers: { 'content-type': 'application/x-ndjson' } })
           case '/api/mais-bot/chat/prompt': return Response.json({ accepted: true }, { status: 202 })
           case '/api/mais-bot/chat/queue': return Response.json({ accepted: true }, { status: 202 })
+          case '/api/mais-bot/chat/goal': return Response.json({
+            accepted: true,
+            goal: { id: 'goal-1', revision: 2, objective: '已更新目标', phase: 'paused', activation: 'disarmed' },
+          })
           default: throw new Error(`Unexpected request: ${url}`)
         }
       })
@@ -129,6 +133,12 @@ describe('Mais native Web access', () => {
       expect(JSON.parse(String(prompt?.[1]?.body))).toEqual({ text: 'hi', requestId: expect.any(String), mode: 'queue' })
       expect(fetch.mock.calls.some(([url]) => String(url).includes('/api/coordinator/turn'))).toBe(false)
       emit({ type: 'state', running: true })
+      await vi.waitFor(() => expect(store.nativeChat.running).toBe(true))
+      const pendingSend = store.sendNativeMainMessage('排队第一条')
+      await vi.waitFor(() => {
+        expect(store.nativeChat.queue).toEqual([expect.objectContaining({ placement: 'queued', text: '排队第一条', pending: true })])
+      })
+      await pendingSend
       emit({ type: 'queue', queue: [{ id: 'q-1', placement: 'queued', text: '排队第一条' }] })
       await vi.waitFor(() => {
         expect(store.nativeChat.queue).toEqual([{ id: 'q-1', placement: 'queued', text: '排队第一条' }])
@@ -137,6 +147,18 @@ describe('Mais native Web access', () => {
       const queueCall = fetch.mock.calls.find(([url]) => String(url).endsWith('/chat/queue'))
       expect(queueCall?.[1]?.method).toBe('POST')
       expect(JSON.parse(String(queueCall?.[1]?.body))).toEqual({ itemId: 'q-1', action: { kind: 'steer' } })
+      emit({ type: 'goal', goal: { id: 'goal-1', revision: 1, objective: '持续对齐排期', phase: 'active', activation: 'armed' } })
+      await vi.waitFor(() => {
+        expect(store.nativeChat.goal).toEqual({
+          id: 'goal-1',
+          revision: 1,
+          objective: '持续对齐排期',
+          phase: 'active',
+          activation: 'armed',
+        })
+      })
+      await store.nativeChat.updateGoal({ kind: 'pause' })
+      expect(store.nativeChat.goal?.phase).toBe('paused')
       emit({ type: 'message', message: { id: 'reply-1', seq: 2, time: 2, role: 'assistant', text: '收到' } })
       emit({ type: 'message', message: { id: 'reply-2', seq: 3, time: 3, role: 'assistant', text: '处理完成' } })
       emit({ type: 'state', running: false })
@@ -208,12 +230,13 @@ describe('Mais native Web access', () => {
 
   it('keeps the original composer and transcript without an iframe or DSH navigation in either surface', async () => {
     const component = (file: string) => readFile(new URL(`../src/components/${file}`, import.meta.url), 'utf8')
-    const [left, workspace, entry, cards, queueDock] = await Promise.all([
+    const [left, workspace, entry, cards, queueDock, goalBar] = await Promise.all([
       component('LeftCoordinatorPanel.vue'),
       component('BotWorkspaceView.vue'),
       component('MaisNativeChatEntry.vue'),
       component('MaisInteractionCards.vue'),
       component('MaisQueueDock.vue'),
+      component('MaisGoalBar.vue'),
     ])
     expect(left).toContain('v-else-if="!mainChatAvailable"')
     expect(left).toContain('v-if="!mainChatAvailable && !selectedAgent"')
@@ -225,15 +248,96 @@ describe('Mais native Web access', () => {
       expect(source).toContain('store.nativeChat.loadOlder()')
       expect(source).toContain('MaisInteractionCards')
       expect(source).toContain('MaisQueueDock')
+      expect(source).toContain('MaisGoalBar')
       expect(source).toContain('store.nativeChat.pendingQuestion')
       expect(source).not.toContain('<iframe')
     }
     expect(queueDock).toContain('排队中')
+    expect(queueDock).toContain('引导')
+    expect(queueDock).toContain('更多排队操作')
     expect(queueDock).toContain('编辑排队消息')
     expect(queueDock).toContain('立即插队发送')
+    expect(goalBar).toContain('进行中的目标')
+    expect(goalBar).toContain('暂停目标')
+    expect(goalBar).toContain('清除目标')
+    expect(workspace).toContain('v-if="hasVisibleQueue"')
+    expect(workspace).not.toContain('queue-mode-dock')
+    expect(workspace).not.toContain('dsb-mode-chip')
     expect(cards).toContain('想向你确认')
     expect(cards).toContain('需要授权')
     expect(entry).not.toContain('target="_blank"')
     expect(entry).not.toContain('<iframe')
+  })
+
+  it('hydrates joined Bot goal and queue from session projections and projection downlink events', async () => {
+    vi.stubGlobal('location', new URL('https://mais.test/'))
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    const pinia = createPinia()
+    try {
+      const fetch = vi.fn(async (url: string | URL) => {
+        const pathname = new URL(url, 'https://mais.test').pathname
+        if (pathname === '/api/sessions') {
+          return Response.json({
+            items: [{
+              serverId: 'node_macbook',
+              serverName: 'MacBook',
+              sessionId: 'sess-joined-1',
+              updatedAt: 100,
+              running: true,
+              blank: false,
+              title: '新媒体运营负责人',
+              projections: {
+                values: {
+                  goal: {
+                    goal: {
+                      id: 'g-1',
+                      revision: 3,
+                      objective: '将织界 LoomOS 排期对齐',
+                      phase: 'active',
+                      maxGoalRounds: 10,
+                    },
+                    roundsStarted: 2,
+                  },
+                  inbox: {
+                    'next-turn': [{ id: 'q-joined-1', content: [{ type: 'text', text: '排队消息 A' }] }],
+                    'next-step': [],
+                  },
+                  modelSelection: {
+                    next: { provider: 'rs', model: 'gpt-6.2-sol', reasoningEffort: 'medium' },
+                  },
+                },
+              },
+            }],
+            errors: [],
+          })
+        }
+        if (pathname === '/api/nodes') return Response.json({ nodes: [] })
+        if (pathname === '/api/auth/status') return Response.json({ authenticated: true, user: user('sisu') })
+        if (pathname === '/api/mais-bot/sessions') return Response.json({ items: [], available: true })
+        return Response.json({ ok: true })
+      })
+      vi.stubGlobal('fetch', fetch)
+      const store = useHubStore(pinia)
+      store.currentUser = user('sisu')
+      await store.refreshAll()
+      const joined = store.sessions.find(s => s.sessionId === 'sess-joined-1')
+      expect(joined?.goal).toEqual({
+        id: 'g-1',
+        revision: 3,
+        objective: '将织界 LoomOS 排期对齐',
+        phase: 'active',
+        roundsStarted: 2,
+        maxGoalRounds: 10,
+      })
+      expect(joined?.queue).toEqual([
+        { id: 'q-joined-1', placement: 'queued', text: '排队消息 A' },
+      ])
+      expect(joined?.modelLabel).toBe('gpt-6.2-sol')
+      expect(joined?.models?.current).toEqual({
+        provider: 'rs',
+        model: 'gpt-6.2-sol',
+        reasoningEffort: 'medium',
+      })
+    } finally { disposePinia(pinia) }
   })
 })

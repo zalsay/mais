@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { sha256Hex, type CoordinatorExecutionStatus, type CoordinatorRunKind, type CoordinatorUsage, type CoordinatorTurnState, type MaisBotModelPreference, type MaisMemoryEntry, type MaisTask, type MaisTaskRun, type MaisTaskStatus, type MaisSchedule, type MaisScheduleOutcome } from '@dsh-hub/protocol'
+import { sha256Hex, type CoordinatorExecutionStatus, type CoordinatorRunKind, type CoordinatorUsage, type CoordinatorTurnState, type MaisMemoryEntry, type MaisTask, type MaisTaskRun, type MaisTaskStatus, type MaisSchedule, type MaisScheduleOutcome } from '@dsh-hub/protocol'
 import { openPrivateSqlite } from './private-sqlite.js'
 
 export interface ChildBinding {
@@ -27,12 +27,6 @@ export interface MaisConnectorReceipt {
   readonly text: string | null
 }
 
-export type MaisBotModelPreferences = {
-  readonly models: readonly MaisBotModelPreference[]
-  readonly defaultModel: string | null
-  readonly selectedModel: string | null
-}
-
 type TurnRow = { requestId: string; status: CoordinatorExecutionStatus; updatedAt: number }
 export type CoordinatorState = { mainSessionId?: string; children: ChildBinding[] }
 
@@ -44,9 +38,6 @@ export class CoordinatorJournal {
       db.exec(`
         CREATE TABLE IF NOT EXISTS coordinator_main (
           owner TEXT PRIMARY KEY, session_id TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS mais_bot_models (
-          owner TEXT PRIMARY KEY, preferences TEXT NOT NULL, default_model TEXT, selected_model TEXT
         ) STRICT;
         CREATE TABLE IF NOT EXISTS coordinator_child (
           owner TEXT NOT NULL, server_id TEXT NOT NULL, thread TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -117,20 +108,6 @@ export class CoordinatorJournal {
 
   persistMain(owner: string, sessionId: string): void {
     this.db.prepare('INSERT INTO coordinator_main (owner, session_id) VALUES (?, ?)').run(owner, sessionId)
-  }
-
-  botModelPreferences(owner: string): MaisBotModelPreferences {
-    const row = this.db.prepare(`SELECT preferences, default_model AS defaultModel, selected_model AS selectedModel
-      FROM mais_bot_models WHERE owner = ?`).get(owner) as { preferences: string; defaultModel: string | null; selectedModel: string | null } | undefined
-    return { models: row ? JSON.parse(row.preferences) as MaisBotModelPreference[] : [],
-      defaultModel: row?.defaultModel ?? null, selectedModel: row?.selectedModel ?? null }
-  }
-
-  saveBotModelPreferences(owner: string, preferences: MaisBotModelPreferences): void {
-    this.db.prepare(`INSERT INTO mais_bot_models (owner, preferences, default_model, selected_model) VALUES (?, ?, ?, ?)
-      ON CONFLICT (owner) DO UPDATE SET preferences = excluded.preferences, default_model = excluded.default_model,
-        selected_model = excluded.selected_model`)
-      .run(owner, JSON.stringify(preferences.models), preferences.defaultModel, preferences.selectedModel)
   }
 
   persistChild(owner: string, child: ChildBinding): void {

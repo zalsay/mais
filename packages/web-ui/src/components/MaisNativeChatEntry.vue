@@ -16,6 +16,7 @@ defineEmits<{ retry: [] }>()
       </template>
       <p v-else-if="state.kind === 'unavailable'" class="text-sm leading-relaxed text-studio-muted">
         {{ state.reason === 'signin' ? '请使用个人账户登录 Mais，再打开主 Bot。'
+          : state.reason === 'unassigned' ? '当前 Mais 账户尚未绑定主 Bot 会话。'
           : state.reason === 'account-changed' ? '其他标签页更改了 Mais 登录或连接，请刷新此页面后继续。'
             : '请从 Hub 的同源 Mais 页面打开主 Bot。' }}
       </p>

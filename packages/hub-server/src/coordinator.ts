@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { CoordinatorEvent, CoordinatorExecutionStatus, CoordinatorRunKind, CoordinatorStatus, CoordinatorUsage, MaisTask, MaisTaskStatus, MaisSchedule, MaisBotModel, MaisBotModelConfig, MaisBotModelUpdate, MaisMemoryEntry } from '@dsh-hub/protocol'
+import type { CoordinatorEvent, CoordinatorExecutionStatus, CoordinatorRunKind, CoordinatorStatus, CoordinatorUsage, MaisTask, MaisTaskStatus, MaisSchedule, MaisMemoryEntry } from '@dsh-hub/protocol'
 import type { CoordinatorConfig } from './config.js'
 import type { CoordinatorJournal, NewMaisSchedule } from './coordinator-journal.js'
 import { untilAbort } from './until-abort.js'
@@ -55,8 +55,6 @@ export interface CoordinatorTools {
 
 export interface CoordinatorMain {
   readonly sessionId: string
-  modelState?(): { current: string | null; models: readonly MaisBotModel[]; canSet: boolean }
-  setModel?(model: string, signal: AbortSignal): Promise<void>
   prompt(sessionId: string, text: string, emit: (text: string) => void, signal: AbortSignal, requestId: string): Promise<void>
   isAlive(): boolean
   requestCancel?(sessionId: string): Promise<void>
@@ -74,11 +72,6 @@ interface Turn {
   delegates: number
   readonly pending: Set<Promise<unknown>>
   done?: Promise<void>
-}
-
-interface ModelCatalog {
-  readonly models: readonly MaisBotModel[]
-  readonly defaultModel?: string
 }
 
 interface Conversation {
@@ -100,27 +93,20 @@ export class CoordinatorExecutionError extends Error {}
 
 export class Coordinator {
   private readonly conversations = new Map<string, Conversation>()
-  private readonly modelChanges = new Map<string, Promise<void>>()
   private readonly lifetime = new AbortController()
 
   constructor(private readonly deps: {
     worker: (id: string) => CoordinatorWorker | undefined
     list?: CoordinatorTools['list']
     journal?: CoordinatorJournal
-    openMain: (owner: string, tools: CoordinatorTools, signal: AbortSignal, restore?: string, model?: string) => Promise<CoordinatorMain>
-    models?: readonly MaisBotModel[]
-    defaultModel?: string
-    nativeDefault?: boolean
+    openMain: (owner: string, tools: CoordinatorTools, signal: AbortSignal, restore?: string) => Promise<CoordinatorMain>
     mainSessionForOwner?: (owner: string) => string | undefined
     listBots?: (owner: string) => MaisBotSummary[]
-    loadModelCatalog?: (owner: string) => Promise<ModelCatalog | undefined>
-    nativeSettingsUrl?: string
     policy?: CoordinatorConfig['policy']
   }) {}
 
   start(owner: string, text: string, emit: Turn['emit'], signal?: AbortSignal, requestId: string = randomUUID()): Promise<void> {
     if (this.lifetime.signal.aborted) throw new CoordinatorError(503, '主 Agent 服务正在关闭。')
-    if (this.modelChanges.has(owner)) throw new CoordinatorError(409, 'Mais Bot 正在切换模型。')
     let conversation = this.conversationFor(owner)
     if (conversation.turn) throw new CoordinatorError(409, '主 Agent 正在处理上一条消息。')
     if (conversation.main && !conversation.main.isAlive()) {
@@ -157,89 +143,6 @@ export class Coordinator {
       turns: this.deps.journal?.turns(owner, requestId) ?? [],
       activeRequestId: conversation?.turn?.requestId ?? null,
     }
-  }
-
-  private async readModelCatalog(owner: string) {
-    try { return await this.deps.loadModelCatalog?.(owner) }
-    catch { throw new CoordinatorError(503, '暂时无法从 Mais Bot 专用 DSH 读取模型列表，请稍后刷新。') }
-  }
-
-  async modelConfig(owner: string): Promise<MaisBotModelConfig> {
-    return this.modelConfigSnapshot(owner, await this.readModelCatalog(owner))
-  }
-
-  private modelConfigSnapshot(owner: string, native?: ModelCatalog): MaisBotModelConfig {
-    const state = this.conversations.get(owner)
-    const journal = this.deps.journal
-    const prefs = journal?.botModelPreferences(owner)
-    const sessionExists = Boolean(state?.mainSessionId ?? this.deps.mainSessionForOwner?.(owner) ?? journal?.bindings(owner).mainSessionId)
-    const main = state?.main?.isAlive() ? state.main : undefined
-    const live = main?.modelState?.()
-    const sessionConnected = Boolean(main)
-    const declared = new Set(live?.models.map(model => model.id))
-    const catalog = native?.models ?? (live?.models.length ? live.models : (this.deps.models ?? []))
-    const overrides = new Map(prefs?.models.map(model => [model.id, model]))
-    const models = catalog.map(model => ({ ...model, displayName: overrides.get(model.id)?.name,
-      available: Boolean(native) || !sessionConnected || declared.has(model.id), selectable: overrides.get(model.id)?.selectable ?? true }))
-    return {
-      nativeSettingsUrl: this.deps.nativeSettingsUrl ?? null,
-      models,
-      defaultModel: native ? null : prefs?.defaultModel ?? null,
-      selectedModel: prefs?.selectedModel ?? null,
-      serverDefaultModel: (native ? native.defaultModel : this.deps.defaultModel) ?? null,
-      currentModel: live?.current ?? null,
-      sessionExists,
-      sessionConnected,
-      // A persisted session may not be attached until the next turn after a Hub restart.
-      // Save the preference now; runTurn applies it while restoring the same session.
-      canSelect: Boolean(journal && (!sessionConnected || (main?.setModel && (native || live?.canSet)))
-        && models.some(model => model.available && model.selectable)),
-      canSave: Boolean(journal && !native),
-      busy: Boolean(state?.turn || this.modelChanges.has(owner)),
-    }
-  }
-
-  async updateModelConfig(owner: string, update: MaisBotModelUpdate): Promise<MaisBotModelConfig> {
-    const journal = this.deps.journal
-    if (!journal || this.lifetime.signal.aborted) throw new CoordinatorError(503, 'Mais Bot 模型配置暂不可用。')
-    const native = await this.readModelCatalog(owner)
-    if (this.lifetime.signal.aborted) throw new CoordinatorError(503, 'Mais Bot 模型配置暂不可用。')
-    const config = this.modelConfigSnapshot(owner, native)
-    if (config.busy) throw new CoordinatorError(409, 'Mais Bot 正在处理消息或切换模型，请稍后重试。')
-    const previous = journal.botModelPreferences(owner)
-    if (update.action === 'preferences') {
-      if (native) throw new CoordinatorError(409, '原生主 Agent 的默认模型由专用 DSH 配置管理。')
-      const known = new Set(config.models.map(model => model.id))
-      const overrides = new Map(update.models.map(model => [model.id, model]))
-      if (overrides.size !== update.models.length || update.models.some(model => !known.has(model.id)) ||
-        (update.defaultModel !== null && (!known.has(update.defaultModel) || overrides.get(update.defaultModel)?.selectable === false))) {
-        throw new CoordinatorError(400, '请选择 Mais Bot 已提供且允许选择的模型。')
-      }
-      const selectedModel = previous.selectedModel && overrides.get(previous.selectedModel)?.selectable === false ? null : previous.selectedModel
-      // If the ACP is temporarily disconnected, retain preferences for its undisclosed models.
-      const undisclosed = previous.models.filter(model => !known.has(model.id))
-      journal.saveBotModelPreferences(owner, { models: [...undisclosed, ...update.models], defaultModel: update.defaultModel, selectedModel })
-    } else {
-      if (update.model !== null && !config.models.some(model => model.id === update.model && model.selectable)) {
-        throw new CoordinatorError(400, '请选择 Mais Bot 已提供且允许选择的模型。')
-      }
-      if (!config.sessionConnected) {
-        journal.saveBotModelPreferences(owner, { ...previous, selectedModel: update.model })
-      } else {
-        const main = this.conversations.get(owner)?.main
-        if (update.model === null || !config.canSelect || !main?.setModel ||
-          !config.models.some(model => model.id === update.model && model.available)) {
-          throw new CoordinatorError(409, '当前主会话不支持切换到该模型，已保留原会话。')
-        }
-        const change = main.setModel(update.model, AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(10_000)]))
-        this.modelChanges.set(owner, change)
-        try {
-          await change
-          journal.saveBotModelPreferences(owner, { ...previous, selectedModel: update.model })
-        } finally { this.modelChanges.delete(owner) }
-      }
-    }
-    return this.modelConfigSnapshot(owner, native)
   }
 
   usage(owner: string): CoordinatorUsage { return this.deps.journal?.usage(owner) ?? { turns: {}, remoteRuns: {} } }
@@ -283,11 +186,6 @@ export class Coordinator {
     try {
       if (!conversation.main) {
         const prior = conversation.mainSessionId
-        const prefs = journal?.botModelPreferences(owner)
-        const model = prefs?.selectedModel ?? (prior || this.deps.nativeDefault ? undefined : prefs?.defaultModel ?? undefined)
-        if (!prior && model && this.deps.models && !this.deps.models.some(item => item.id === model)) {
-          throw new CoordinatorContextError('主 Agent 所选模型已不在服务端目录，请在个人中心更新设置。')
-        }
         const main = await this.deps.openMain(owner, {
           list: () => this.deps.list?.() ?? [],
           listBots: () => this.deps.listBots?.(owner) ?? [],
@@ -311,7 +209,7 @@ export class Coordinator {
             if (!schedule) throw new Error('计划不存在或已结束。')
             return schedule
           },
-        }, turn.signal, prior, model)
+        }, turn.signal, prior)
         if (prior && main.sessionId !== prior) {
           main.close()
           throw new CoordinatorContextError('主 Agent 未恢复原会话，已停止本轮。')
@@ -545,7 +443,7 @@ export class Coordinator {
       conversation.main?.close()
       return conversation.turn?.done
     })
-    await Promise.allSettled([...pending, ...this.modelChanges.values()])
+    await Promise.allSettled(pending)
     this.conversations.clear()
   }
 }

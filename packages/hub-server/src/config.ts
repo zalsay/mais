@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { sha256Hex, type MaisBotModel, type TokenDigestEntry } from '@dsh-hub/protocol'
+import { sha256Hex, type TokenDigestEntry } from '@dsh-hub/protocol'
 
 export interface BotSessionGrant {
   readonly shareId: string
@@ -33,16 +33,8 @@ export type MaisWebhookConnectorConfig = MaisConnectorBase & (
 )
 
 export interface CoordinatorConfig {
-  readonly transport?: 'acp' | 'dsh-native'
-  readonly command?: string
-  readonly args?: readonly string[]
-  readonly cwd: string
-  readonly passEnv?: readonly string[]
   readonly workers: readonly { serverId: string; cwd: string; workerId?: string }[]
   readonly stateFile?: string
-  readonly model?: string
-  readonly dshNative?: { readonly baseUrl: string; readonly tokenEnv?: string; readonly settingsUrl?: string }
-  readonly models?: readonly MaisBotModel[]
   readonly policy?: {
     readonly maxDelegationsPerTurn?: number
     readonly maxChildren?: number
@@ -69,6 +61,7 @@ export interface NativeWebConfig {
     readonly tokenEnv?: string
     /** Mode-0600 launch token file maintained by the isolated DSH process. */
     readonly tokenFile?: string
+    readonly toolsTokenEnv?: string
   }[]
 }
 

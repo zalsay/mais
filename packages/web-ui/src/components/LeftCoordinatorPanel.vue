@@ -1,21 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { CoordinatorExecutionStatus, MaisScheduleOutcome, MaisScheduleStatus, MaisTask, MaisTaskStatus, ReasoningEffort } from '@dsh-hub/protocol'
-import { normalizeReasoningEffort } from '../utils/reasoningEffort.js'
+import type { CoordinatorExecutionStatus, MaisScheduleOutcome, MaisScheduleStatus, MaisTask, MaisTaskStatus } from '@dsh-hub/protocol'
 import CoordinatorRunList from './CoordinatorRunList.vue'
 import BotIcon from './BotIcon.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
+import MaisGoalBar from './MaisGoalBar.vue'
 import MaisInteractionCards from './MaisInteractionCards.vue'
 import MaisQueueDock from './MaisQueueDock.vue'
-import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import MaisNativeChatEntry from './MaisNativeChatEntry.vue'
-import StudioSelect from './StudioSelect.vue'
-import { formatCoordinatorThinkingLabel } from '../utils/botWorkspace.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
-import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
 import type { MaisBotJoinedSession } from '../api/hubClient.js'
 import { useHubStore } from '../stores/hubStore.js'
-import type { HubSessionView, SessionStatusCategory } from '../types.js'
+import type { SessionStatusCategory } from '../types.js'
 import { nodeAvatarBoxStyle } from '../utils/botCatalog.js'
 import { useResizableSidebar } from '../utils/resizableSidebar.js'
 
@@ -25,17 +21,14 @@ const props = withDefaults(defineProps<{ mobileOpen: boolean; desktopOpen?: bool
 const emit = defineEmits<{ close: []; openSession: [] }>()
 
 const store = useHubStore()
-const legacyMainChat = computed(() => store.maisNativeWeb.kind === 'legacy')
 const nativeMainChat = computed(() => store.maisNativeWeb.kind === 'native')
-const mainChatAvailable = computed(() => legacyMainChat.value || nativeMainChat.value)
+const mainChatAvailable = nativeMainChat
 let pagingMainHistory = false
 const inputText = ref('')
-const mainSendMode = ref<'queue' | 'steer'>('queue')
 const copiedUserId = ref('')
 const editingUserId = ref<string | null>(null)
 const editingUserDraft = ref('')
 let copyUserResetTimer: ReturnType<typeof setTimeout> | undefined
-const taskReference = ref<MaisTask>()
 const view = ref<'chat' | 'tasks' | 'runs' | 'schedules'>('chat')
 const views = [
   { id: 'chat', label: '对话' },
@@ -69,8 +62,7 @@ function selectView(id: typeof view.value): void {
   refreshView()
 }
 
-async function askAboutTask(task: MaisTask): Promise<void> {
-  taskReference.value = legacyMainChat.value ? task : undefined
+async function askAboutTask(): Promise<void> {
   view.value = 'chat'
   if (mainChatAvailable.value) {
     await nextTick()
@@ -85,17 +77,14 @@ watch(() => props.expanded, expanded => {
 watch(() => props.mobileOpen, open => {
   if (open && store.hubConnected) void store.refreshMaisBotSessions()
 })
-watch(() => store.coordinatorBusy, busy => { if (!busy) refreshView() })
+watch(() => store.nativeChat.submitting, busy => { if (!busy) refreshView() })
 watch(() => [store.currentUser?.username, store.currentUser?.createdAt, store.hubBaseUrl, store.webToken], () => {
   inputText.value = ''
-  taskReference.value = undefined
   selectedAgentKey.value = null
   mentionMenuOpen.value = false
   mentionError.value = ''
-  modelSelectError.value = ''
   view.value = 'chat'
 })
-const anchorEl = ref<HTMLElement | null>(null)
 const threadEl = ref<HTMLElement | null>(null)
 const composer = ref<HTMLInputElement | null>(null)
 
@@ -170,62 +159,6 @@ const selectedAgent = computed<MentionAgentOption | undefined>(() => (
     ? selectableMentionAgents.value.find(item => item.key === selectedAgentKey.value)
     : undefined
 ))
-
-const modelSelectError = ref('')
-const modelConfig = computed(() => store.maisBotModelConfig)
-const modelSelector = computed(() => maisBotModelSelector(modelConfig.value))
-const modelSelectorDisabled = computed(() => store.maisBotModelSaving || store.maisBotModelLoading || store.coordinatorBusy
-  || Boolean(store.coordinatorActiveId) || modelSelector.value.disabled)
-const modelSelectorStatus = computed(() =>
-  maisBotModelStatusText(modelConfig.value, modelSelector.value, {
-    saving: store.maisBotModelSaving,
-    loading: store.maisBotModelLoading,
-  }),
-)
-const modelButtonTitle = computed(() => maisBotModelButtonTitle(modelSelector.value, modelSelectorStatus.value))
-
-const modelReasoningEffort = computed<ReasoningEffort>(() =>
-  normalizeReasoningEffort(modelConfig.value?.reasoningEffort),
-)
-
-async function changeMaisBotModel(nextValue: string): Promise<void> {
-  const requested = nextValue || null
-  if (modelSelectorDisabled.value) return
-  modelSelectError.value = ''
-  try {
-    await store.updateMaisBotModelConfig({
-      action: 'select',
-      model: requested,
-      reasoningEffort: modelReasoningEffort.value,
-    })
-  } catch (error) {
-    modelSelectError.value = error instanceof Error ? error.message : String(error)
-  }
-}
-
-async function changeMaisBotReasoningEffort(effort: ReasoningEffort): Promise<void> {
-  if (modelSelectorDisabled.value) return
-  const cfg = modelConfig.value
-  const connectedTarget = (
-    modelSelector.value.selected
-    || cfg?.currentModel
-    || cfg?.defaultModel
-    || cfg?.serverDefaultModel
-    || cfg?.models.find(m => m.available && m.selectable)?.id
-    || null
-  )
-  const requested = cfg?.sessionConnected ? connectedTarget : (modelSelector.value.selected || null)
-  modelSelectError.value = ''
-  try {
-    await store.updateMaisBotModelConfig({
-      action: 'select',
-      model: requested,
-      reasoningEffort: effort,
-    })
-  } catch (error) {
-    modelSelectError.value = error instanceof Error ? error.message : String(error)
-  }
-}
 
 watch(selectableMentionAgents, (list) => {
   if (selectedAgentKey.value && !list.some(item => item.key === selectedAgentKey.value)) {
@@ -386,28 +319,13 @@ function openSession(session: { serverId: string; sessionId: string }): void {
   void store.openSession(session.serverId, session.sessionId)
 }
 
-const runningWorkCards = computed(() =>
-  store.sessions.filter(
-    s => s.statusCategory === 'running' && store.coordinatorDispatchedKeys.has(s.key),
-  ),
-)
-
 const coordinatorThinkingActive = computed(() =>
-  nativeMainChat.value
-    ? (store.nativeChat.running || store.nativeChat.submitting)
-      && !store.nativeChat.pendingQuestion
-      && !store.nativeChat.pendingApproval
-    : store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
+  (store.nativeChat.running || store.nativeChat.submitting)
+    && !store.nativeChat.pendingQuestion && !store.nativeChat.pendingApproval,
 )
-
 const coordinatorThinkingLabel = computed(() =>
-  nativeMainChat.value ? (store.nativeChat.cancelRequested ? '已请求停止' : store.nativeChat.submitting ? '正在发送…' : 'Mais Bot 正在处理…') :
-    formatCoordinatorThinkingLabel(store.sessions, store.coordinatorDispatchedKeys, store.coordinatorCancelNotice),
+  store.nativeChat.cancelRequested ? '已请求停止' : store.nativeChat.submitting ? '正在发送…' : 'Mais Bot 正在处理…',
 )
-
-function agentLabel(s: HubSessionView): string {
-  return s.agentPreset ? `${s.serverName} / ${s.agentPreset}` : s.serverName
-}
 
 const quickStarts = [
   '帮我总结任务板上的进展',
@@ -425,7 +343,7 @@ const submitDisabled = computed(() => {
   if (selectedAgent.value) {
     return store.maisBotSendBusy || !selectedAgent.value.online || !selectedAgent.value.canSend
   }
-  return nativeMainChat.value ? !store.nativeChat.canSubmit : !legacyMainChat.value || store.coordinatorBusy || store.maisBotModelSaving
+  return !store.nativeChat.canSubmit
 })
 
 function copyUserMessage(id: string, text: string): void {
@@ -452,11 +370,9 @@ function cancelEditUserMessage(): void {
 function submitEditUserMessage(): void {
   const val = editingUserDraft.value.trim()
   if (!val) return
-  const mainDisabled = nativeMainChat.value ? !store.nativeChat.canSubmit : !legacyMainChat.value || store.coordinatorBusy || store.maisBotModelSaving
-  if (mainDisabled) return
+  if (!store.nativeChat.canSubmit) return
   cancelEditUserMessage()
-  if (nativeMainChat.value) void store.sendNativeMainMessage(val)
-  else void store.sendCoordinatorDispatch(val)
+  void store.sendNativeMainMessage(val)
 }
 
 function submitDispatch(): void {
@@ -472,16 +388,8 @@ function submitDispatch(): void {
     return
   }
   if (submitDisabled.value) return
-  if (nativeMainChat.value) {
-    inputText.value = ''
-    taskReference.value = undefined
-    void store.sendNativeMainMessage(val, store.nativeChat.running ? mainSendMode.value : 'queue')
-    return
-  }
-  const taskId = taskReference.value?.taskId
   inputText.value = ''
-  taskReference.value = undefined
-  void store.sendCoordinatorDispatch(taskId ? `任务板任务 ID：${taskId}\n${val}` : val)
+  void store.sendNativeMainMessage(val, 'queue')
 }
 
 async function loadMainHistory(): Promise<void> {
@@ -502,7 +410,6 @@ watch(() => [store.mainChatMessages.length, store.mainChatMessages.at(-1)?.text]
 }, { flush: 'post' })
 
 defineExpose({
-  anchorEl,
   focusComposer: () => composer.value?.focus(),
 })
 </script>
@@ -577,7 +484,7 @@ defineExpose({
         </div>
         <p v-if="task.details" class="whitespace-pre-wrap text-xs text-studio-muted">{{ task.details }}</p>
         <CoordinatorRunList :runs="task.runs" @open-session="openSession" />
-        <button type="button" class="mobile-tap rounded-md px-2 text-xs text-studio-accent hover:bg-studio-accent-soft" @click="askAboutTask(task)">{{ legacyMainChat ? '与 Bot 讨论此任务' : '前往主 Bot' }}</button>
+        <button type="button" class="mobile-tap rounded-md px-2 text-xs text-studio-accent hover:bg-studio-accent-soft" @click="askAboutTask">前往主 Bot</button>
       </article>
     </div>
 
@@ -628,7 +535,7 @@ defineExpose({
       :class="expanded ? 'w-full max-w-4xl self-center' : undefined">
       <button v-if="nativeMainChat && store.nativeChat.hasMore" type="button" class="mobile-tap self-center rounded-md px-3 py-1 text-xs text-studio-accent" :disabled="store.nativeChat.loadingOlder" @click="loadMainHistory">{{ store.nativeChat.loadingOlder ? '正在读取…' : '加载更早记录' }}</button>
                 <p v-if="nativeMainChat && !store.nativeChat.loaded && !store.nativeChat.syncNotice" role="status" class="text-sm text-studio-muted">正在读取主 Bot 会话…</p>
-      <div v-if="legacyMainChat && store.mainChatMessages.length === 0 && !store.coordinatorBusy" class="my-auto flex flex-col gap-2 py-4">
+      <div v-if="store.nativeChat.loaded && store.mainChatMessages.length === 0 && !store.nativeChat.running" class="my-auto flex flex-col gap-2 py-4">
         <div class="space-y-2">
           <p class="text-[11px] font-semibold uppercase tracking-[0.16em] text-studio-muted">快速开始</p>
           <button v-for="prompt in quickStarts" :key="prompt" type="button" class="mobile-tap block w-full rounded-xl border border-studio-border bg-studio-panel/60 px-3 py-2.5 text-left text-xs text-studio-muted transition-colors hover:border-studio-accent/50 hover:text-studio-ink" @click="useQuickStart(prompt)">
@@ -747,34 +654,17 @@ defineExpose({
       <div v-if="coordinatorThinkingActive" class="flex items-center justify-between gap-2 pt-1">
         <MaisBotThinkingPill :label="coordinatorThinkingLabel" />
         <button
-          v-if="nativeMainChat ? store.nativeChat.running : store.coordinatorActiveId"
+          v-if="store.nativeChat.running"
           type="button"
           class="mobile-tap shrink-0 px-2 text-xs text-studio-accent disabled:opacity-40"
-          :disabled="nativeMainChat ? store.nativeChat.cancelling || store.nativeChat.cancelRequested : Boolean(store.coordinatorCancelNotice)"
-          @click="nativeMainChat ? store.nativeChat.cancel() : store.cancelCoordinatorTurn()"
+          :disabled="store.nativeChat.cancelling || store.nativeChat.cancelRequested"
+          @click="store.nativeChat.cancel()"
         >
           请求取消
         </button>
       </div>
 
-      <!-- Running Agent Status Cards (shown after composer dispatch while agent is running) -->
-      <div v-if="runningWorkCards.length > 0" ref="anchorEl" class="flex flex-col gap-2">
-        <button
-          v-for="s in runningWorkCards"
-          :key="s.key"
-          type="button"
-          class="thinking-glass rounded-xl p-3 flex flex-col gap-1 text-left w-full"
-          @click="openSession(s)"
-        >
-          <div class="relative z-10 flex items-center gap-2">
-            <span class="w-2 h-2 rounded-full bg-studio-accent animate-pulse shrink-0" />
-            <span class="text-xs font-semibold text-studio-ink truncate">Agent 正在工作</span>
-          </div>
-          <div class="relative z-10 text-xs text-studio-muted truncate pl-4">
-            {{ agentLabel(s) }} · {{ s.title || `Session ${s.sessionId.slice(0, 8)}` }}
-          </div>
-        </button>
-      </div>
+
     </div>
 
     <form
@@ -886,22 +776,27 @@ defineExpose({
         <p v-if="mentionError" role="alert" class="mt-1 text-[11px] text-rose-400">{{ mentionError }}</p>
       </div>
 
-      <p v-if="legacyMainChat && !selectedAgent && store.currentUser && (modelSelectError || store.maisBotModelError)" role="status" class="mb-1.5 text-xs text-amber-300">
-        {{ modelSelectError || store.maisBotModelError }}
-      </p>
 
-      <div v-if="legacyMainChat && taskReference && !selectedAgent" class="mb-1.5 flex items-center justify-between gap-2 text-xs text-studio-muted">
-        <span class="truncate">关联任务：{{ taskReference.title }}</span>
-        <button type="button" class="mobile-tap shrink-0 px-2 text-studio-accent" @click="taskReference = undefined">移除</button>
-      </div>
       <p v-if="nativeMainChat && !selectedAgent && (store.nativeChat.syncNotice || store.nativeChat.actionNotice)" role="status" class="mb-1.5 text-xs text-amber-300">
         {{ store.nativeChat.actionNotice || store.nativeChat.syncNotice }}
         <button v-if="store.nativeChat.syncNotice" type="button" class="mobile-tap px-2 text-studio-accent" @click="store.nativeChat.retryConnection()">重新连接</button>
       </p>
+      <MaisGoalBar
+        v-if="nativeMainChat && !selectedAgent && store.nativeChat.goal"
+        :goal="store.nativeChat.goal"
+        :busy="store.nativeChat.updatingGoal"
+        :inset="false"
+        @edit="objective => void store.nativeChat.updateGoal({ kind: 'edit', objective })"
+        @pause="void store.nativeChat.updateGoal({ kind: 'pause' })"
+        @resume="void store.nativeChat.updateGoal({ kind: 'resume' })"
+        @clear="void store.nativeChat.updateGoal({ kind: 'clear' })"
+      />
       <MaisQueueDock
         v-if="nativeMainChat && !selectedAgent && store.nativeChat.queue.length > 0"
         :items="store.nativeChat.queue"
         :busy-item-id="store.nativeChat.updatingQueueId"
+        :running="store.nativeChat.running"
+        attached
         @edit="(itemId, text) => store.nativeChat.updateQueueItem(itemId, { kind: 'edit', text })"
         @steer="itemId => store.nativeChat.updateQueueItem(itemId, { kind: 'steer' })"
         @remove="itemId => store.nativeChat.updateQueueItem(itemId, { kind: 'remove' })"
@@ -928,7 +823,7 @@ defineExpose({
           type="text"
           :placeholder="selectedAgent
             ? (selectedAgent.canSend ? `向 @${selectedAgent.displayName} 发送消息…` : `@${selectedAgent.displayName} 当前仅只读…`)
-            : (store.coordinatorBusy ? 'Mais Bot 正在处理…' : '向 Mais Bot 发送消息…')"
+            : (store.nativeChat.submitting ? 'Mais Bot 正在处理…' : '向 Mais Bot 发送消息…')"
           :aria-label="selectedAgent ? `向 @${selectedAgent.displayName} 发送消息` : '向 Mais Bot 发送消息'"
           class="min-w-0 flex-1 border-0 bg-transparent text-base md:text-sm text-studio-ink placeholder:text-studio-muted focus:ring-0 focus:outline-none p-0"
           @input="syncMentionFromInput"
@@ -937,61 +832,6 @@ defineExpose({
           @click="syncMentionFromInput"
           @keydown="handleComposerKeydown"
         />
-        <StudioSelect
-          v-if="legacyMainChat && !selectedAgent && store.currentUser"
-          aria-label="Mais Bot 模型选择"
-          variant="icon"
-          icon="auto_awesome"
-          placement="top"
-          align="right"
-          menu-min-width-class="min-w-[17rem] max-w-[20rem]"
-          :title="modelButtonTitle"
-          :model-value="modelSelector.selected"
-          :options="modelSelector.options"
-          :options-disabled="modelSelectorDisabled"
-          :active-indicator="Boolean(modelSelector.selected)"
-          @update:model-value="changeMaisBotModel"
-        >
-          <template #slider="{ openModels, selectedLabel }">
-            <ReasoningEffortSlider
-              :model-value="modelReasoningEffort"
-              :model-label="selectedLabel"
-              interactive-model
-              :disabled="modelSelectorDisabled"
-              @open-models="openModels"
-              @update:model-value="changeMaisBotReasoningEffort"
-            />
-          </template>
-          <template #menu-actions>
-            <button
-              v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
-              type="button"
-              aria-label="刷新 Mais Bot 模型"
-              title="刷新 Mais Bot 模型"
-              class="mobile-tap inline-flex size-6 shrink-0 items-center justify-center rounded-md text-studio-muted hover:bg-studio-bg/60 hover:text-studio-ink"
-              @mousedown.prevent
-              @click.stop="store.refreshMaisBotModelConfig()"
-            >
-              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
-            </button>
-          </template>
-          <template #menu-header>
-            <p v-if="modelSelectorStatus" role="status" class="px-2 pb-1 text-[11px] text-studio-muted">
-              {{ modelSelectorStatus }}
-            </p>
-          </template>
-        </StudioSelect>
-        <button
-          v-if="nativeMainChat && !selectedAgent && store.nativeChat.running"
-          type="button"
-          class="mobile-tap shrink-0 rounded-full border border-studio-border px-2 py-0.5 text-[11px] font-medium transition-colors"
-          :class="mainSendMode === 'steer' ? 'bg-studio-accent-soft text-studio-accent border-studio-accent/40' : 'text-studio-muted hover:text-studio-ink'"
-          title="切换排队发送或中途插话"
-          @mousedown.prevent
-          @click="mainSendMode = mainSendMode === 'queue' ? 'steer' : 'queue'"
-        >
-          {{ mainSendMode === 'steer' ? '插话' : '排队' }}
-        </button>
         <button
           type="submit"
           :aria-label="selectedAgent ? `发送给 @${selectedAgent.displayName}` : '发送给 Mais Bot'"

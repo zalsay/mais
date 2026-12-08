@@ -1,203 +1,30 @@
-import { spawn } from 'node:child_process'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { isAbsolute } from 'node:path'
-import { Readable, Writable } from 'node:stream'
-import { ClientSideConnection, ndJsonStream, PROTOCOL_VERSION, type AgentCapabilities, type SessionConfigOption } from '@agentclientprotocol/sdk'
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
-import { registerMaisTools, workerRoster, type WorkerRoster } from './mais-tools.js'
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import { z } from 'zod'
-import { MAIS_TASK_STATUSES, type MaisBotModel } from '@dsh-hub/protocol'
+import { type AgentCapabilities, type ClientSideConnection } from '@agentclientprotocol/sdk'
+import { workerRoster } from './mais-tools.js'
 import type { CoordinatorConfig } from './config.js'
-import { Coordinator, CoordinatorCancelledError, CoordinatorContextError, CoordinatorError, CoordinatorExecutionError, type CoordinatorMain, type CoordinatorTools, type MaisBotSummary } from './coordinator.js'
-import { CoordinatorJournal, MAIS_MEMORY_KEY, MAX_SCHEDULE_INTERVAL, MIN_SCHEDULE_INTERVAL } from './coordinator-journal.js'
+import { Coordinator, CoordinatorCancelledError, CoordinatorContextError, CoordinatorError, CoordinatorExecutionError, type MaisBotSummary } from './coordinator.js'
+import { CoordinatorJournal } from './coordinator-journal.js'
 import { AcpPromptStoppedError } from './node-connection.js'
 import type { createNativeWebAccess } from './native-web-access.js'
 import type { NodeRegistry } from './node-registry.js'
 import { untilAbort } from './until-abort.js'
-import { loadDshNativeModels, openDshNativeMain } from './dsh-native-main.js'
-
-async function handleTools(req: IncomingMessage, res: ServerResponse, tools: CoordinatorTools, roster: WorkerRoster): Promise<void> {
-  const mcp = new McpServer({ name: 'mais-coordinator', version: '0.1.0' })
-  registerMaisTools(mcp, tools, roster)
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-  res.once('close', () => void mcp.close().catch(() => {}))
-  await mcp.connect(transport)
-  await transport.handleRequest(req, res)
-}
+import { openDshNativeMain } from './dsh-native-main.js'
 
 async function restoreSession(
   connection: Pick<ClientSideConnection, 'loadSession' | 'resumeSession'>,
   capabilities: AgentCapabilities | undefined,
   sessionId: string, cwd: string, signal: AbortSignal,
-): Promise<readonly SessionConfigOption[] | null | undefined> {
+): Promise<void> {
   const params = { sessionId, cwd, mcpServers: [] }
   if (capabilities?.sessionCapabilities?.resume != null) {
-    return (await untilAbort(connection.resumeSession(params), signal))?.configOptions
+    await untilAbort(connection.resumeSession(params), signal)
   } else if (capabilities?.loadSession) {
-    return (await untilAbort(connection.loadSession(params), signal))?.configOptions
+    await untilAbort(connection.loadSession(params), signal)
   } else {
     throw new CoordinatorContextError('ACP Agent 未声明原会话恢复能力。')
   }
 }
 
-function modelOption(options: readonly SessionConfigOption[] | null | undefined) {
-  const option = options?.find(item => item.id === 'model' || item.category === 'model')
-  return option?.type === 'select' ? option : undefined
-}
-
-function declaredModels(option: ReturnType<typeof modelOption>): MaisBotModel[] {
-  const values = option?.options.flatMap(item => 'options' in item ? item.options : [item]) ?? []
-  const unique = new Map<string, MaisBotModel>()
-  for (const { value, name } of values) {
-    if (value && value === value.trim() && value.length <= 128 && !unique.has(value)) {
-      unique.set(value, { id: value, name: name.trim().slice(0, 120) || value })
-    }
-  }
-  return [...unique.values()]
-}
-
-async function openMain(config: CoordinatorConfig, tools: CoordinatorTools, roster: WorkerRoster, turnSignal: AbortSignal, restore?: string, requestedModel?: string): Promise<CoordinatorMain> {
-  const signal = AbortSignal.any([turnSignal, AbortSignal.timeout(30_000)])
-  const auth = Buffer.from(`Bearer ${randomBytes(32).toString('hex')}`)
-  let markToolsReady: () => void = () => {}
-  const toolsReady = new Promise<void>(resolve => { markToolsReady = resolve })
-  const toolServer = createServer((req, res) => {
-    const received = Buffer.from(req.headers.authorization ?? '')
-    if (received.length !== auth.length || !timingSafeEqual(received, auth)) {
-      res.writeHead(404).end()
-      return
-    }
-    if (req.method === 'POST' && req.url === '/ready') {
-      markToolsReady()
-      res.writeHead(204).end()
-      return
-    }
-    if (req.url !== '/mcp') { res.writeHead(404).end(); return }
-    void handleTools(req, res, tools, roster).catch(() => {
-      if (res.headersSent) res.destroy()
-      else res.writeHead(500).end()
-    })
-  })
-  let child: ReturnType<typeof spawn> | undefined
-  let alive = true
-  const close = () => {
-    if (!alive) return
-    alive = false
-    toolServer.close()
-    toolServer.closeAllConnections()
-    if (child && child.exitCode === null && child.signalCode === null) {
-      child.stdin?.end()
-      child.kill('SIGTERM')
-      const timer = setTimeout(() => child?.kill('SIGKILL'), 2000)
-      timer.unref()
-      child.once('exit', () => clearTimeout(timer))
-    }
-  }
-  try {
-    await new Promise<void>((resolve, reject) => {
-      toolServer.once('error', reject)
-      toolServer.listen(0, '127.0.0.1', resolve)
-    })
-    signal.throwIfAborted()
-    const address = toolServer.address()
-    if (!address || typeof address === 'string') throw new Error('Coordinator loopback listener did not start')
-    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH }
-    for (const name of config.passEnv ?? []) if (process.env[name] !== undefined) env[name] = process.env[name]
-    // Do not implicitly pass Hub/node tokens or DSH's ordinary home into this process.
-    const spawned = spawn(config.command!, [...config.args ?? []], {
-      cwd: config.cwd,
-      env: {
-        ...env,
-        MAIS_COORDINATOR_MCP_URL: `http://127.0.0.1:${address.port}/mcp`,
-        MAIS_COORDINATOR_MCP_AUTH: auth.toString(),
-      },
-      stdio: ['pipe', 'pipe', 'ignore'],
-    })
-    child = spawned
-    if (!spawned.stdin || !spawned.stdout) throw new Error('Coordinator stdio is unavailable')
-    spawned.once('error', close)
-    spawned.once('exit', close)
-    let forward: ((text: string) => void) | undefined
-    let sessionId: string | undefined
-    let option: ReturnType<typeof modelOption>
-    let modelUnconfirmed = false
-    const connection = new ClientSideConnection(() => ({
-      requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-      sessionUpdate: async ({ sessionId: id, update }) => {
-        if (id !== sessionId) return
-        if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') forward?.(update.content.text)
-        if (update.sessionUpdate === 'config_option_update') {
-          option = modelOption(update.configOptions)
-          if (option && declaredModels(option).some(model => model.id === option?.currentValue)) modelUnconfirmed = false
-        }
-      },
-    }), ndJsonStream(Writable.toWeb(spawned.stdin), Readable.toWeb(spawned.stdout) as ReadableStream<Uint8Array>))
-    void connection.closed.then(close, close)
-    const readySignal = AbortSignal.any([signal, connection.signal])
-    const [, initialized] = await untilAbort(Promise.all([toolsReady, connection.initialize({ protocolVersion: PROTOCOL_VERSION, clientInfo: { name: 'mais-coordinator', version: '0.1.0' } })]), readySignal)
-    const setModel = async (value: string, signal: AbortSignal): Promise<void> => {
-      const configId = option?.id
-      if (!sessionId || !configId || !declaredModels(option).some(model => model.id === value)) {
-        throw new CoordinatorContextError('主 Agent 未声明配置的 ACP 模型，未切换模型。')
-      }
-      if (option?.currentValue === value) return
-      try {
-        signal.throwIfAborted()
-        const updated = await untilAbort(connection.setSessionConfigOption({ sessionId, configId, value }), AbortSignal.any([signal, connection.signal]))
-        option = modelOption(updated?.configOptions)
-        if (option?.id === configId && option.currentValue === value) return
-        if (!option || option.id !== configId || !declaredModels(option).some(model => model.id === option?.currentValue)) modelUnconfirmed = true
-      } catch { modelUnconfirmed = true }
-      throw new CoordinatorContextError('主 Agent 未确认切换到配置的模型，已保留原会话。')
-    }
-    if (restore) {
-      sessionId = restore
-      const restoredOptions = await restoreSession(connection, initialized.agentCapabilities, restore, config.cwd, readySignal)
-      if (restoredOptions != null) option = modelOption(restoredOptions)
-      if (requestedModel) await setModel(requestedModel, readySignal)
-    } else {
-      const created = await untilAbort(connection.newSession({ cwd: config.cwd, mcpServers: [] }), readySignal)
-      sessionId = created.sessionId
-      option = modelOption(created.configOptions)
-      const model = requestedModel ?? config.model
-      if (model) await setModel(model, readySignal)
-    }
-    return {
-      sessionId,
-      modelState: () => ({ current: modelUnconfirmed ? null : option?.currentValue ?? null,
-        models: modelUnconfirmed ? [] : declaredModels(option).slice(0, 64), canSet: Boolean(option && !modelUnconfirmed) }),
-      setModel,
-      isAlive: () => alive && !connection.signal.aborted,
-      requestCancel: id => connection.cancel({ sessionId: id }),
-      close,
-      async prompt(id, text, emit, signal) {
-        if (modelUnconfirmed) throw new CoordinatorContextError('主 Agent 的模型状态未确认，未发送消息；原会话仍保留。')
-        forward = emit
-        try {
-          const { stopReason } = await untilAbort(connection.prompt({ sessionId: id, prompt: [{ type: 'text', text }] }), signal)
-          if (stopReason === 'cancelled') throw new CoordinatorCancelledError('主 Agent 已取消本轮。')
-          if (stopReason !== 'end_turn') throw new CoordinatorExecutionError(`主 Agent 未完成本轮（${stopReason}）。`)
-        } finally {
-          forward = undefined
-        }
-      },
-    }
-  } catch (error) {
-    close()
-    turnSignal.throwIfAborted()
-    if (error instanceof CoordinatorContextError) throw error
-    if (restore) throw new CoordinatorContextError('主 Agent 无法恢复原会话，未创建替代会话。')
-    throw new Error('主 Agent 启动失败，请检查独立 DSH 实例与工具配置。')
-  }
-}
-
 export async function createCoordinator(config: CoordinatorConfig, registry: NodeRegistry, nativeWeb?: ReturnType<typeof createNativeWebAccess>, joinedBots?: { list(owner: string): MaisBotSummary[] }): Promise<{ coordinator: Coordinator; journal?: CoordinatorJournal }> {
-  const transport = config.transport ?? 'acp'
-  if (!isAbsolute(config.cwd) || !config.workers.length) throw new Error('Invalid coordinator options')
-  if (transport === 'acp' && !config.command?.trim()) throw new Error('ACP coordinator command is required')
-  if (transport === 'dsh-native' && !config.dshNative?.baseUrl) throw new Error('DSH native coordinator baseUrl is required')
   const workers = new Map(config.workers.map(worker => [worker.serverId, worker.cwd]))
   if (workers.size !== config.workers.length || config.workers.some(worker => !worker.serverId || !/^(?:\/|[A-Za-z]:[\\/])/.test(worker.cwd))) {
     throw new Error('Coordinator worker IDs must be unique and worker directories must be absolute')
@@ -213,24 +40,12 @@ export async function createCoordinator(config: CoordinatorConfig, registry: Nod
   for (const feature of ['taskBoard', 'schedules', 'memory'] as const) {
     if (config.policy?.[feature] !== undefined && typeof config.policy[feature] !== 'boolean') throw new Error(`Invalid Mais policy: ${feature}`)
   }
-  if (transport === 'acp' && config.model !== undefined && (typeof config.model !== 'string' || !config.model.trim() || config.model.length > 128)) {
-    throw new Error('Invalid Mais ACP model value')
-  }
-  const catalog = z.array(z.strictObject({ id: z.string().trim().min(1).max(128), name: z.string().trim().min(1).max(120),
-    provider: z.string().trim().min(1).max(80).optional() })).max(64).optional().safeParse(config.models)
-  if (!catalog.success || (catalog.data && new Set(catalog.data.map(model => model.id)).size !== catalog.data.length)) {
-    throw new Error('Invalid Mais ACP model catalog')
-  }
-  const nativeDshConfig = transport === 'dsh-native' ? {
-    ...config.dshNative!,
-    token: config.dshNative?.tokenEnv ? process.env[config.dshNative.tokenEnv] : undefined,
-  } : undefined
   const journal = config.stateFile ? await CoordinatorJournal.open(config.stateFile) : undefined
   try {
     if (journal && nativeWeb) {
       for (const owner of nativeWeb.owners()) {
         const existing = journal.bindings(owner).mainSessionId
-        if (existing && existing !== nativeWeb.runtime(owner)?.sessionId) {
+        if (existing && existing !== nativeWeb.sessionIdForOwner(owner)) {
           throw new Error('Mais native Web session must match the existing owner binding')
         }
       }
@@ -239,20 +54,12 @@ export async function createCoordinator(config: CoordinatorConfig, registry: Nod
   const coordinator = new Coordinator({
     journal,
     policy: { ...config.policy, maxDelegationsPerTurn, maxChildren },
-    models: nativeDshConfig ? undefined : catalog.data, defaultModel: nativeDshConfig ? undefined : config.model,
-    nativeDefault: Boolean(nativeDshConfig), nativeSettingsUrl: config.dshNative?.settingsUrl,
-    mainSessionForOwner: owner => nativeWeb?.runtime(owner)?.sessionId,
     listBots: owner => joinedBots?.list(owner) ?? [],
-    loadModelCatalog: async owner => {
-      const runtime = nativeWeb?.runtime(owner) ?? nativeDshConfig
-      return runtime ? await loadDshNativeModels(runtime) : undefined
-    },
-    openMain: (owner, tools, signal, restore, model) => {
+    mainSessionForOwner: owner => nativeWeb?.sessionIdForOwner(owner),
+    openMain: (owner, _tools, signal) => {
       const bound = nativeWeb?.runtime(owner)
-      const runtime = bound ?? nativeDshConfig
-      return runtime
-        ? openDshNativeMain({ ...runtime, cwd: config.cwd, sessionId: bound?.sessionId ?? restore }, bound ? undefined : model, signal)
-        : openMain(config, tools, roster, signal, restore, model)
+      if (!bound) throw new CoordinatorContextError('主 Agent 尚未绑定原生 DSH 会话。')
+      return openDshNativeMain(bound, signal)
     },
     list: () => Array.from(workers.keys(), id => {
       const info = registry.getNodeInfo(id)

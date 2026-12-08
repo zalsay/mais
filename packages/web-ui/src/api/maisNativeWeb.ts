@@ -2,10 +2,9 @@ import { resolveEffectiveBaseUrl } from './hubClient.js'
 
 export type MaisNativeWebState =
   | { readonly kind: 'pending' }
-  | { readonly kind: 'legacy' }
   | { readonly kind: 'native'; readonly url: string }
   | { readonly kind: 'error' }
-  | { readonly kind: 'unavailable'; readonly reason: 'signin' | 'cross-origin' | 'account-changed' }
+  | { readonly kind: 'unavailable'; readonly reason: 'signin' | 'unassigned' | 'cross-origin' | 'account-changed' }
 
 /** Native navigation relies on the current browser's Mais login cookie. */
 export function maisNativeWebEndpoint(baseUrl: string): URL | undefined {
@@ -31,11 +30,10 @@ export async function fetchMaisNativeWeb(endpoint: URL, signal: AbortSignal): Pr
     cache: 'no-store',
     headers: { accept: 'application/json' },
   })
-  if (response.status === 404) return { kind: 'legacy' }
   if (!response.ok) return { kind: 'error' }
   const data: unknown = await response.json()
   if (typeof data !== 'object' || data === null || !('url' in data)) return { kind: 'error' }
-  if (data.url === null) return { kind: 'legacy' }
+  if (data.url === null) return { kind: 'unavailable', reason: 'unassigned' }
   const url = parseMaisNativeWebPath(data.url)
   return url ? { kind: 'native', url } : { kind: 'error' }
 }

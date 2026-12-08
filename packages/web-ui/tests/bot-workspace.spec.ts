@@ -246,9 +246,10 @@ describe('buildJoinedBotsList', () => {
     }
   })
 
-  it('includes reasoningEffort in session.selectModel requests (default medium, supports low-xhigh)', async () => {
+  it('preserves reasoningEffort only when present/explicit, applies optimistic updates, and retries without inherited effort on rejection', async () => {
     vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
     const rpcCalls: Array<{ method?: string; payload?: Record<string, unknown> }> = []
+    let failWhenEffortPresent = false
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       const path = new URL(url, 'https://ui.example.test').pathname
       if (path === '/api/nodes') {
@@ -298,6 +299,9 @@ describe('buildJoinedBotsList', () => {
           return Response.json({ result: { ok: true, value: { presets: [] } } })
         }
         if (body.method === 'session.selectModel') {
+          if (failWhenEffortPresent && body.payload?.reasoningEffort !== undefined) {
+            return Response.json({ result: { ok: false, error: { code: -32000, message: 'unsupported reasoningEffort' } } })
+          }
           return Response.json({ result: { ok: true, value: {} } })
         }
       }
@@ -310,17 +314,112 @@ describe('buildJoinedBotsList', () => {
       await store.refreshAll()
       await store.openSession('n1', 'joined-1')
 
-      await store.selectModel('deepseek', 'deepseek-reasoner', 'n1::joined-1')
+      // 1. Unset reasoningEffort omits reasoningEffort on model switch, and updates optimistically
+      const pending = store.selectModel('deepseek', 'deepseek-reasoner', 'n1::joined-1')
+      expect(store.activeSession?.models?.current).toEqual({
+        provider: 'deepseek',
+        model: 'deepseek-reasoner',
+      })
+      expect(store.activeSession?.modelLabel).toBe('deepseek-reasoner')
+      await pending
+
+      // 2. Explicit effort sends reasoningEffort and updates current.reasoningEffort
       await store.selectModel('deepseek', 'deepseek-reasoner', 'n1::joined-1', 'xhigh')
+      expect(store.activeSession?.models?.current.reasoningEffort).toBe('xhigh')
+
+      // 3. Switching to a model that rejects inherited effort retries without reasoningEffort and clears stale effort
+      failWhenEffortPresent = true
+      await store.selectModel('deepseek', 'deepseek-chat', 'n1::joined-1')
 
       const selectPayloads = rpcCalls
         .filter(c => c.method === 'session.selectModel')
         .map(c => c.payload)
       expect(selectPayloads).toEqual([
-        { sessionId: 'joined-1', provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' },
+        { sessionId: 'joined-1', provider: 'deepseek', model: 'deepseek-reasoner' },
         { sessionId: 'joined-1', provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'xhigh' },
+        { sessionId: 'joined-1', provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'xhigh' },
+        { sessionId: 'joined-1', provider: 'deepseek', model: 'deepseek-chat' },
       ])
-      expect(store.activeSession?.models?.current.reasoningEffort).toBe('xhigh')
+      expect(store.activeSession?.models?.current).toEqual({
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+      })
+    } finally {
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('rolls back optimistic model update when session.selectModel rejects', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://ui.example.test').pathname
+      if (path === '/api/nodes') {
+        return Response.json({
+          nodes: [{ serverId: 'n1', displayName: 'MacBook', transport: 'reverse', status: 'online' }],
+        })
+      }
+      if (path === '/api/sessions') {
+        return Response.json({
+          items: [{
+            serverId: 'n1',
+            serverName: 'MacBook',
+            sessionId: 'joined-1',
+            updatedAt: 5000,
+            running: false,
+            blank: false,
+          }],
+          errors: [],
+        })
+      }
+      if (path === '/api/nodes/n1/rpc') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (body.method === 'session.history') {
+          return Response.json({ result: { ok: true, value: { events: [], hasMore: false } } })
+        }
+        if (body.method === 'session.models') {
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                current: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'medium' },
+                routable: true,
+                groups: [{
+                  id: 'deepseek',
+                  name: 'DeepSeek',
+                  models: [
+                    { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                    { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                  ],
+                }],
+              },
+            },
+          })
+        }
+        if (body.method === 'agentPreset.list') {
+          return Response.json({ result: { ok: true, value: { presets: [] } } })
+        }
+        if (body.method === 'session.selectModel') {
+          return Response.json({ result: { ok: false, error: { code: -32000, message: 'model unavailable' } } })
+        }
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      await store.refreshAll()
+      await store.openSession('n1', 'joined-1')
+      await expect(
+        store.selectModel('deepseek', 'deepseek-reasoner', 'n1::joined-1', 'xhigh'),
+      ).rejects.toThrow('model unavailable')
+      expect(store.activeSession?.models?.current).toEqual({
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        reasoningEffort: 'medium',
+      })
+      expect(store.activeSession?.modelLabel).toBe('deepseek-chat')
     } finally {
       disposePinia(pinia)
       vi.unstubAllGlobals()

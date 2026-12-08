@@ -1,12 +1,9 @@
-import type { MaisBotModel } from '@dsh-hub/protocol'
-import { DshNativeClient, type DshNativeClientConfig, type DshNativeModelCatalog } from './dsh-native-client.js'
+import { DshNativeClient, type DshNativeClientConfig } from './dsh-native-client.js'
 import { CoordinatorContextError, CoordinatorExecutionError, CoordinatorCancelledError, type CoordinatorMain } from './coordinator.js'
 import { delayWithAbort } from './until-abort.js'
 
 export interface DshNativeMainConfig extends DshNativeClientConfig {
-  readonly cwd: string
-  readonly provider?: string
-  readonly sessionId?: string
+  readonly sessionId: string
 }
 
 type SessionRecord = { readonly type?: string; readonly event?: { readonly type?: string; readonly data?: Record<string, unknown> } }
@@ -36,27 +33,11 @@ function recordError(record: SessionRecord): string | undefined {
   return reason?.kind === 'error' ? reason.error?.message ?? reason.failure?.message ?? 'Mais DSH Agent 执行失败。' : undefined
 }
 
-function modelsFromCatalog(catalog: DshNativeModelCatalog): MaisBotModel[] {
-  return catalog.groups.flatMap(group => group.models.map(model => ({ id: model.id, name: model.name || model.id, provider: group.id })))
-}
-
-export async function loadDshNativeModels(config: DshNativeClientConfig) {
-  const client = new DshNativeClient(config)
-  try {
-    const catalog = await client.call<DshNativeModelCatalog>('session/modelCatalog', undefined, AbortSignal.timeout(15_000))
-    return { models: modelsFromCatalog(catalog), defaultModel: catalog.default?.model }
-  } finally { client.close() }
-}
-
-export async function openDshNativeMain(config: DshNativeMainConfig, requestedModel: string | undefined, openSignal: AbortSignal): Promise<CoordinatorMain> {
+export async function openDshNativeMain(config: DshNativeMainConfig, openSignal: AbortSignal): Promise<CoordinatorMain> {
   const client = new DshNativeClient(config)
   const abort = new AbortController()
   const readySignal = AbortSignal.any([abort.signal, openSignal, AbortSignal.timeout(30_000)])
   let alive = true
-  let currentModel: string | null = null
-  let modelUnconfirmed = false
-  let catalog: MaisBotModel[] = []
-
   const close = (): void => {
     if (!alive) return
     alive = false
@@ -64,39 +45,10 @@ export async function openDshNativeMain(config: DshNativeMainConfig, requestedMo
     client.close()
   }
 
-  let sessionId: string
-  const setModel = async (model: string, signal: AbortSignal): Promise<void> => {
-    const requestSignal = AbortSignal.any([abort.signal, signal])
-    catalog = modelsFromCatalog(await client.call<DshNativeModelCatalog>('session/modelCatalog', undefined, requestSignal))
-    const entry = catalog.find(item => item.id === model)
-    if (!entry) throw new CoordinatorContextError('主 Agent 的 DSH 原生目录未声明该模型。')
-    const provider = entry.provider ?? config.provider ?? ''
-    const state = await client.call<{ running: boolean }>('session/state', { sessionId }, requestSignal)
-    if (state.running) throw new CoordinatorContextError('主 Agent 的原 DSH 会话正在运行，请在空闲时切换模型。')
-    try {
-      const { selected } = await client.call<{ selected?: { provider?: string; model?: string } }>('session/selectModel', { sessionId, provider, model }, requestSignal)
-      if (selected?.model !== model || selected.provider !== provider) throw new Error('Model switch not acknowledged')
-      currentModel = selected.model
-      modelUnconfirmed = false
-    } catch {
-      currentModel = null
-      modelUnconfirmed = true
-      requestSignal.throwIfAborted()
-      throw new CoordinatorContextError('主 Agent 的 DSH 原生服务未确认模型切换，已保留原会话。')
-    }
-  }
-
+  const { sessionId } = config
   try {
-    if (config.sessionId) sessionId = config.sessionId
-    else {
-      const created = await client.call<{ sessionId: string }>('session/create', { cwd: config.cwd }, readySignal)
-      sessionId = created.sessionId
-    }
-    // Unlike session/create, projections does not allocate a replacement for a missing session.
-    const snapshot = await client.call<{ values?: { modelSelection?: { next?: { model: string } | null } } } | null>('session/projections', { sessionId }, readySignal)
-    if (config.sessionId && !snapshot) throw new CoordinatorContextError('主 Agent 无法找到原 DSH 会话，未创建替代会话。')
-    currentModel = snapshot?.values?.modelSelection?.next?.model ?? null
-    if (requestedModel) await setModel(requestedModel, readySignal)
+    const snapshot = await client.call('session/projections', { sessionId }, readySignal)
+    if (!snapshot) throw new CoordinatorContextError('主 Agent 无法找到原 DSH 会话，未创建替代会话。')
   } catch (error) {
     close()
     throw error
@@ -104,14 +56,11 @@ export async function openDshNativeMain(config: DshNativeMainConfig, requestedMo
 
   return {
     sessionId,
-    modelState: () => ({ current: currentModel, models: catalog, canSet: catalog.length > 0 }),
-    setModel,
     isAlive: () => alive,
     requestCancel: async () => { await client.call('session/cancel', { sessionId }, AbortSignal.timeout(10_000)) },
     close,
     async prompt(_sessionId, text, emit, signal, requestId) {
       if (!alive) throw new CoordinatorExecutionError('Mais DSH 原生服务已断开。')
-      if (modelUnconfirmed) throw new CoordinatorContextError('主 Agent 的模型切换未确认，未发送消息；请重新选择模型。')
       const requestSignal = AbortSignal.any([abort.signal, signal])
       try {
         const state = await client.call<{ cursor: number; running: boolean }>('session/state', { sessionId }, requestSignal)

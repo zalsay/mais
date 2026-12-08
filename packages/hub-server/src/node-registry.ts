@@ -710,6 +710,10 @@ export class NodeRegistry {
               blank: Boolean(dshMeta['blank']),
               title,
               cwd: s.cwd,
+              ...(typeof dshMeta['agentPreset'] === 'string' ? { agentPreset: dshMeta['agentPreset'] } : {}),
+              ...(typeof dshMeta['parentSessionId'] === 'string' ? { parentSessionId: dshMeta['parentSessionId'] } : {}),
+              ...(dshMeta['origin'] === 'subagent' ? { origin: 'subagent' as const } : {}),
+              ...(dshMeta['projections'] !== undefined ? { projections: dshMeta['projections'] } : {}),
             })
           }
         }

@@ -15,7 +15,7 @@ export function workerRoster(config: CoordinatorConfig | undefined): WorkerRoste
   ]))
 }
 
-/** Register the Mais Bot tool surface shared by the ACP coordinator and native DSH sessions. */
+/** Register the Mais Bot tool surface for the native DSH session. */
 export function registerMaisTools(mcp: McpServer, tools: CoordinatorTools, roster: WorkerRoster): void {
   const rosterIds = new Map(Array.from(roster, ([workerId, serverId]) => [serverId, workerId]))
   const threadSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/)

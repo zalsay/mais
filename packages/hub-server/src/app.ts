@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { PassThrough } from 'node:stream'
 import { extname, join, normalize, resolve } from 'node:path'
 import websocket from '@fastify/websocket'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
@@ -12,7 +11,6 @@ import {
   MAIS_TASK_STATUSES,
   NODE_HEADERS,
   verifyTokenAgainstDigests,
-  type CoordinatorEvent,
   type DshRespondExtParams,
   type HubDownlinkEvent,
   type TokenDigestEntry,
@@ -21,7 +19,7 @@ import {
 import { ApiKeyStore, type VerifiedApiKeyPrincipal } from './api-key-store.js'
 import { joinedBotsFor, registerBotSessionRoutes } from './bot-session-access.js'
 import type { HubServerConfig } from './config.js'
-import { CoordinatorContextError, CoordinatorError, type MaisBotSummary } from './coordinator.js'
+import type { MaisBotSummary } from './coordinator.js'
 import { MAIS_MEMORY_KEY } from './coordinator-journal.js'
 import { createCoordinator } from './coordinator-runtime.js'
 import { MaisScheduler } from './mais-scheduler.js'
@@ -296,12 +294,6 @@ export async function buildHubApp(
     return personalOwner(request, reply, true)
   }
 
-  const botModelId = z.string().trim().min(1).max(128)
-  const botModelUpdate = z.discriminatedUnion('action', [
-    z.strictObject({ action: z.literal('preferences'), defaultModel: botModelId.nullable(),
-      models: z.array(z.strictObject({ id: botModelId, name: z.string().trim().min(1).max(120).optional(), selectable: z.boolean() })).max(64) }),
-    z.strictObject({ action: z.literal('select'), model: botModelId.nullable() }),
-  ])
   function nativeWebIdentity(request: FastifyRequest): string | undefined {
     // Navigation and native WebSocket requests must use the same Mais login cookie.
     // Technical API keys and bearer tokens do not select an account runtime.
@@ -351,67 +343,12 @@ export async function buildHubApp(
   })
 
   app.get('/api/mais-bot/native-settings', async (request, reply) => {
-    if (nativeWeb) {
-      void reply.header('cache-control', 'no-store')
-      const owner = nativeWebIdentity(request)
-      if (!owner) return reply.code(401).send({ error: 'unauthorized' })
-      const path = nativeWeb.path(owner)
-      if (!path) return reply.code(403).send({ error: 'native_web_unassigned' })
-      return reply.redirect(path, 302)
-    }
-    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
-    if (!auth.ok) return
-    if (!auth.session || userStore.getUser(auth.session.username)?.role !== 'admin') {
-      return reply.code(403).send({ error: 'admin_required' })
-    }
-    const owner = coordinatorOwner(request, reply)
-    if (!owner || !coordinator) return
-    const coordinatorConfig = config.coordinator
-    const native = coordinatorConfig?.transport === 'dsh-native' ? coordinatorConfig.dshNative : undefined
-    const token = native?.tokenEnv ? process.env[native.tokenEnv] : undefined
-    if (!token) return reply.code(503).send({ error: 'native_settings_unavailable', message: 'Mais Bot 专用 DSH 原生配置暂不可用。' })
-    const proto = String(request.headers['x-forwarded-proto'] ?? request.protocol).split(',', 1)[0]?.trim() || 'https'
-    const host = String(request.headers['x-forwarded-host'] ?? request.headers.host ?? '').split(',', 1)[0]?.trim() ?? ''
-    if (!host || !['http', 'https'].includes(proto) || !/^[A-Za-z0-9.\-\[\]:]+$/.test(host)) return reply.code(503).send({ error: 'native_settings_unavailable', message: 'Mais Bot 原生配置地址暂不可用。' })
-    const target = new URL('/mais-dsh/', `${proto}://${host}`)
-    target.searchParams.set('token', token)
     void reply.header('cache-control', 'no-store')
-    return reply.redirect(target.toString(), 302)
-  })
-
-  app.get('/api/mais-bot/models', async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
-    if (!owner || !coordinator) return
-    try {
-      const { models, canSelect, sessionExists } = await coordinator.modelConfig(owner)
-      return { models, canSelect, sessionExists }
-    } catch (error) {
-      if (error instanceof CoordinatorError) return reply.code(error.status).send({ error: 'model_config_unavailable', message: error.message })
-      throw error
-    }
-  })
-  app.get('/api/mais-bot/model-config', async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
-    if (!owner || !coordinator) return
-    try { return await coordinator.modelConfig(owner) }
-    catch (error) {
-      if (error instanceof CoordinatorError) return reply.code(error.status).send({ error: 'model_config_unavailable', message: error.message })
-      throw error
-    }
-  })
-  app.put('/api/mais-bot/model-config', { bodyLimit: 32_000 }, async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
-    if (!owner || !coordinator) return
-    if (nativeWeb?.path(owner)) return reply.code(409).send({ error: 'native_web_required', message: '请在 DSH 原生对话中切换主 Bot 模型。' })
-    if (!request.headers['content-type']?.startsWith('application/json')) return reply.code(415).send({ error: 'json_required' })
-    const update = botModelUpdate.safeParse(request.body)
-    if (!update.success) return reply.code(400).send({ error: 'invalid_model_config', message: 'Mais Bot 模型配置格式无效。' })
-    try { return await coordinator.updateModelConfig(owner, update.data) }
-    catch (error) {
-      if (error instanceof CoordinatorError) return reply.code(error.status).send({ error: 'model_config_unavailable', message: error.message })
-      if (error instanceof CoordinatorContextError) return reply.code(409).send({ error: 'model_switch_unconfirmed', message: error.message })
-      throw error
-    }
+    const owner = nativeWebIdentity(request)
+    if (!owner) return reply.code(401).send({ error: 'unauthorized' })
+    const path = nativeWeb?.path(owner)
+    if (!path) return reply.code(403).send({ error: 'native_web_unassigned' })
+    return reply.redirect(path, 302)
   })
 
   app.get('/api/coordinator/tasks', async (request, reply) => {
@@ -470,58 +407,6 @@ export async function buildHubApp(
     const query = z.object({ requestId: coordinatorRequestId.optional() }).safeParse(request.query)
     if (!query.success) return reply.code(400).send({ error: 'invalid_request_id' })
     return coordinator.status(owner, query.data.requestId)
-  })
-
-  app.post<{ Params: { requestId: string } }>('/api/coordinator/turn/:requestId/cancel', async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
-    if (!owner || !coordinator) return
-    const id = coordinatorRequestId.safeParse(request.params.requestId)
-    if (!id.success) return reply.code(400).send({ error: 'invalid_request_id' })
-    if (!coordinator.cancel(owner, id.data)) return reply.code(409).send({ error: 'turn_not_active' })
-    return reply.code(202).send({ requestId: id.data, cancellationRequested: true })
-  })
-
-  app.post('/api/coordinator/turn', { bodyLimit: 100_000 }, async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
-    if (!owner || !coordinator) return
-    if (nativeWeb?.path(owner)) return reply.code(409).send({ error: 'native_web_required', message: '请使用 Mais 主 Bot 的原生会话接口。' })
-    const input = z.object({ text: z.string().trim().min(1).max(16000), requestId: coordinatorRequestId.optional() }).safeParse(request.body)
-    if (!input.success) return reply.code(400).send({ error: 'invalid_request', message: '请输入 1–16000 字符的消息和有效的请求 ID。' })
-    const requestId = input.data.requestId ?? randomUUID()
-
-    const output = new PassThrough()
-    const abort = new AbortController()
-    const wantsSse = String(request.headers.accept ?? '').includes('text/event-stream')
-    let bytes = 0
-    const emit = (event: CoordinatorEvent) => {
-      if (output.destroyed) return
-      const line = wantsSse
-        ? `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
-        : JSON.stringify(event) + '\n'
-      bytes += Buffer.byteLength(line)
-      if (bytes > 256_000 || output.writableLength > 64_000) {
-        abort.abort()
-        output.destroy()
-        return
-      }
-      output.write(line)
-    }
-    let running: Promise<void>
-    try {
-      running = coordinator.start(owner, input.data.text, emit, abort.signal, requestId)
-    } catch (error) {
-      if (error instanceof CoordinatorError) return reply.code(error.status).send({ error: 'coordinator_unavailable', message: error.message })
-      throw error
-    }
-    // A browser reload may discard its stream, but must not discard the DSH context.
-    const cancel = () => output.destroy()
-    reply.raw.once('close', cancel)
-    void running.then(
-      () => emit({ type: 'done' }),
-      error => emit({ type: 'error', message: error instanceof Error && error.message.startsWith('主 Agent') ? error.message : '主 Agent 未能完成本轮，已保留未丢失的会话。' }),
-    ).finally(() => output.end())
-    return reply.header('x-coordinator-request-id', requestId).header('x-accel-buffering', 'no')
-      .type(wantsSse ? 'text/event-stream; charset=utf-8' : 'application/x-ndjson; charset=utf-8').send(output)
   })
 
   app.get('/healthz', async () => ({ status: 'ok' }))

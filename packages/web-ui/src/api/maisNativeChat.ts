@@ -1,4 +1,4 @@
-import type { AskQuestionItem, AskQuestionOption, QueuedMessageItem } from '../types.js'
+import type { AskQuestionItem, AskQuestionOption, BotGoalState, QueuedMessageItem } from '../types.js'
 import { maisNativeWebEndpoint } from './maisNativeWeb.js'
 
 export interface NativeMessage {
@@ -38,6 +38,7 @@ export interface NativeChatPage {
   readonly pendingQuestion?: NativePendingQuestion
   readonly pendingApproval?: NativePendingApproval
   readonly queue?: readonly QueuedMessageItem[]
+  readonly goal?: BotGoalState | null
 }
 
 export type NativeChatEvent =
@@ -50,6 +51,7 @@ export type NativeChatEvent =
   | { readonly type: 'approval/requested'; readonly approval: NativePendingApproval }
   | { readonly type: 'approval/resolved'; readonly eventId: string }
   | { readonly type: 'queue'; readonly queue: readonly QueuedMessageItem[] }
+  | { readonly type: 'goal'; readonly goal: BotGoalState | null }
   | { readonly type: 'heartbeat' }
 
 export class NativeChatError extends Error {
@@ -132,9 +134,41 @@ export function parseNativeQueue(value: unknown): QueuedMessageItem[] {
     if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id || typeof raw.text !== 'string') continue
     const placement = raw.placement
     if (placement !== 'queued' && placement !== 'steering' && placement !== 'context') continue
-    items.push({ id: raw.id, placement, text: raw.text })
+    items.push({
+      id: raw.id,
+      placement,
+      text: raw.text,
+      ...(typeof raw.rpcId === 'string' && raw.rpcId ? { rpcId: raw.rpcId } : {}),
+    })
   }
   return items
+}
+
+export function parseNativeGoal(value: unknown): BotGoalState | null | undefined {
+  if (value === undefined) return undefined
+  if (value === null) return null
+  if (!isRecord(value)) return undefined
+  const snapshot = isRecord(value.goal) ? value.goal : value
+  if (typeof snapshot.id !== 'string' || !snapshot.id || !isSeq(snapshot.revision) || snapshot.revision < 1
+    || typeof snapshot.objective !== 'string' || !snapshot.objective) return undefined
+  const phase = snapshot.phase
+  if (phase !== 'active' && phase !== 'paused' && phase !== 'blocked' && phase !== 'complete') return undefined
+  const blocked = isRecord(snapshot.blockedReason) && typeof snapshot.blockedReason.code === 'string' && typeof snapshot.blockedReason.message === 'string'
+    ? { code: snapshot.blockedReason.code, message: snapshot.blockedReason.message }
+    : undefined
+  const activation = snapshot.activation === 'armed' || snapshot.activation === 'disarmed' ? snapshot.activation : undefined
+  const roundsStarted = isSeq(value.roundsStarted) ? value.roundsStarted : (isSeq(snapshot.roundsStarted) ? snapshot.roundsStarted : undefined)
+  const maxGoalRounds = isSeq(snapshot.maxGoalRounds) ? snapshot.maxGoalRounds : undefined
+  return {
+    id: snapshot.id,
+    revision: snapshot.revision,
+    objective: snapshot.objective,
+    phase,
+    ...(activation ? { activation } : {}),
+    ...(blocked ? { blockedReason: blocked } : {}),
+    ...(roundsStarted !== undefined ? { roundsStarted } : {}),
+    ...(maxGoalRounds !== undefined ? { maxGoalRounds } : {}),
+  }
 }
 
 export function parseNativeChatPage(value: unknown): NativeChatPage {
@@ -145,6 +179,7 @@ export function parseNativeChatPage(value: unknown): NativeChatPage {
   const pendingQuestion = parseNativePendingQuestion(value.pendingQuestion)
   const pendingApproval = parseNativePendingApproval(value.pendingApproval)
   const queue = parseNativeQueue(value.queue)
+  const goal = parseNativeGoal(value.goal)
   return {
     messages: value.messages.flatMap(x => { const message = parseNativeMessage(x); return message ? [message] : [] }),
     running: value.running,
@@ -153,6 +188,7 @@ export function parseNativeChatPage(value: unknown): NativeChatPage {
     ...(pendingQuestion ? { pendingQuestion } : {}),
     ...(pendingApproval ? { pendingApproval } : {}),
     ...(queue.length > 0 ? { queue } : {}),
+    ...(goal !== undefined ? { goal } : {}),
   }
 }
 
@@ -186,6 +222,10 @@ export function parseNativeChatEvent(value: unknown): NativeChatEvent | undefine
       ? { type: 'approval/resolved', eventId: value.eventId }
       : undefined
     case 'queue': return { type: 'queue', queue: parseNativeQueue(value.queue) }
+    case 'goal': {
+      const goal = parseNativeGoal(value.goal)
+      return goal !== undefined ? { type: 'goal', goal } : undefined
+    }
     case 'heartbeat': return { type: 'heartbeat' }
   }
 }
@@ -250,10 +290,10 @@ export async function readNativeChatEvents(endpoint: string, signal: AbortSignal
 
 export async function postNativeChat(
   endpoint: string,
-  action: 'prompt' | 'cancel' | 'respond' | 'queue',
+  action: 'prompt' | 'cancel' | 'respond' | 'queue' | 'goal',
   body: object,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<unknown> {
   const response = await fetch(`${endpoint}/${action}`, {
     ...BROWSER_REQUEST,
     signal,
@@ -261,9 +301,10 @@ export async function postNativeChat(
     headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify(body),
   })
-  if (response.status !== 202) throw new NativeChatError(response.status)
+  if (response.status !== 200 && response.status !== 202) throw new NativeChatError(response.status)
   const result: unknown = await response.json()
   if (!isRecord(result) || result.accepted !== true) throw new Error('主 Bot 未返回明确的受理结果。')
+  return result
 }
 
 export interface NativeModelSelection {

@@ -76,6 +76,18 @@ export type NativeQueueItem = {
   id: string
   placement: 'queued' | 'steering' | 'context'
   text: string
+  rpcId?: string
+}
+
+export type NativeGoalState = {
+  id: string
+  revision: number
+  objective: string
+  phase: 'active' | 'paused' | 'blocked' | 'complete'
+  activation?: 'armed' | 'disarmed'
+  blockedReason?: { code: string; message: string }
+  roundsStarted?: number
+  maxGoalRounds?: number
 }
 
 const queueMutationBodySchema = z.strictObject({
@@ -84,6 +96,17 @@ const queueMutationBodySchema = z.strictObject({
     z.strictObject({ kind: z.literal('edit'), text: z.string().trim().min(1).max(16_000) }),
     z.strictObject({ kind: z.literal('remove') }),
     z.strictObject({ kind: z.literal('steer') }),
+  ]),
+})
+
+const goalMutationBodySchema = z.strictObject({
+  id: z.string().min(1).max(160),
+  revision: z.number().int().positive(),
+  action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('edit'), objective: z.string().trim().min(1).max(16_000) }),
+    z.strictObject({ kind: z.literal('pause') }),
+    z.strictObject({ kind: z.literal('resume') }),
+    z.strictObject({ kind: z.literal('clear') }),
   ]),
 })
 
@@ -205,9 +228,45 @@ function projectNativeQueue(rawQueue: unknown): NativeQueueItem[] {
     if (placement !== 'queued' && placement !== 'steering' && placement !== 'context') continue
     if (placement === 'context') continue
     const text = blocks(entry.content)
-    items.push({ id: entry.id, placement, text })
+    items.push({
+      id: entry.id,
+      placement,
+      text,
+      ...(typeof entry.rpcId === 'string' && entry.rpcId ? { rpcId: entry.rpcId } : {}),
+    })
   }
   return items
+}
+
+function projectNativeGoal(projectionValue: unknown, liveView?: unknown): NativeGoalState | null {
+  const projObj = object(projectionValue)
+  const snapshot = object(projObj?.goal) ?? projObj
+  if (!snapshot || typeof snapshot.id !== 'string' || !snapshot.id) return null
+  const revision = seqOf(snapshot.revision)
+  if (!revision || typeof snapshot.objective !== 'string' || !snapshot.objective) return null
+  const phase = snapshot.phase
+  if (phase !== 'active' && phase !== 'paused' && phase !== 'blocked' && phase !== 'complete') return null
+  const blockedObj = object(snapshot.blockedReason)
+  const blockedReason = typeof blockedObj?.code === 'string' && typeof blockedObj?.message === 'string'
+    ? { code: blockedObj.code, message: blockedObj.message }
+    : undefined
+  const liveObj = object(liveView)
+  const rawActivation = liveObj && liveObj.id === snapshot.id && liveObj.revision === revision
+    ? liveObj.activation
+    : snapshot.activation
+  const activation = rawActivation === 'armed' || rawActivation === 'disarmed' ? rawActivation : undefined
+  const roundsStarted = seqOf(projObj?.roundsStarted ?? snapshot.roundsStarted)
+  const maxGoalRounds = seqOf(snapshot.maxGoalRounds)
+  return {
+    id: snapshot.id,
+    revision,
+    objective: snapshot.objective,
+    phase,
+    ...(activation ? { activation } : {}),
+    ...(blockedReason ? { blockedReason } : {}),
+    ...(roundsStarted !== undefined ? { roundsStarted } : {}),
+    ...(maxGoalRounds !== undefined ? { maxGoalRounds } : {}),
+  }
 }
 
 function shapePage(
@@ -217,6 +276,7 @@ function shapePage(
     pendingQuestion?: NativePendingQuestion
     pendingApproval?: NativePendingApproval
     queue?: NativeQueueItem[]
+    goal?: NativeGoalState | null
   },
 ) {
   if (!Array.isArray(raw.records)) throw new Error('DSH omitted chat records')
@@ -234,6 +294,7 @@ function shapePage(
     ...(pending?.pendingQuestion ? { pendingQuestion: pending.pendingQuestion } : {}),
     ...(pending?.pendingApproval ? { pendingApproval: pending.pendingApproval } : {}),
     ...(pending?.queue && pending.queue.length > 0 ? { queue: pending.queue } : {}),
+    ...(pending?.goal ? { goal: pending.goal } : {}),
   }
 }
 
@@ -422,17 +483,24 @@ export function registerNativeChatRoutes(
     const { sessionId } = target.runtime
     try {
       const signal = AbortSignal.timeout(12_000)
-      const [page, state] = await Promise.all([
+      const [page, state, projections, liveGoal] = await Promise.all([
         target.client.call<Record<string, unknown>>('session/page', {
           address: sessionAddress(sessionId),
           maxMessages,
           ...(query.data.beforeSeq !== undefined ? { beforeSeq: query.data.beforeSeq } : {}),
         }, signal),
         target.client.call<{ running?: boolean; queue?: unknown }>('session/state', { sessionId }, signal),
+        query.data.beforeSeq === undefined
+          ? target.client.call<{ values?: Record<string, unknown> } | null>('session/projections', { sessionId }, signal).catch(() => null)
+          : Promise.resolve(null),
+        query.data.beforeSeq === undefined
+          ? target.client.callDirect<Record<string, unknown> | undefined>('goals/get', { agentId: sessionId }, signal).catch(() => undefined)
+          : Promise.resolve(undefined),
       ])
       return shapePage(page, state.running === true, {
         ...ownerPendingSnapshot(target.owner, sessionId),
         queue: projectNativeQueue(state.queue),
+        goal: projectNativeGoal(projections?.values?.goal, liveGoal),
       })
     } catch {
       return unavailable(reply)
@@ -492,6 +560,38 @@ export function registerNativeChatRoutes(
       return reply.code(202).send({ accepted: true })
     } catch {
       return unavailable(reply)
+    } finally {
+      target.client.close()
+    }
+  })
+
+  app.post('/api/mais-bot/chat/goal', { bodyLimit: 100_000 }, async (request, reply) => {
+    const target = bound(request, reply)
+    if (!target) return reply
+    const parsed = goalMutationBodySchema.safeParse(request.body)
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'invalid_goal_mutation', message: '目标操作参数无效。' })
+    }
+    const { id, revision, action } = parsed.data
+    const agentId = target.runtime.sessionId
+    const ref = { id, revision }
+    try {
+      const signal = AbortSignal.timeout(12_000)
+      let result: unknown
+      if (action.kind === 'edit') {
+        result = await target.client.callDirect('goals/edit', { agentId, ref, request: { objective: action.objective } }, signal)
+      } else if (action.kind === 'pause') {
+        result = await target.client.callDirect('goals/pause', { agentId, ref }, signal)
+      } else if (action.kind === 'resume') {
+        result = await target.client.callDirect('goals/resume', { agentId, ref }, signal)
+      } else {
+        await target.client.callDirect('goals/clear', { agentId, ref }, signal)
+        return reply.code(200).send({ accepted: true, goal: null })
+      }
+      return reply.code(200).send({ accepted: true, goal: projectNativeGoal(result) })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '目标操作失败，请刷新后重试。'
+      return reply.code(503).send({ error: 'goal_mutation_failed', message })
     } finally {
       target.client.close()
     }
@@ -583,6 +683,7 @@ export function registerNativeChatRoutes(
     let bufferedQuestion: NativePendingQuestion | undefined
     let bufferedApproval: NativePendingApproval | undefined
     let latestQueue: NativeQueueItem[] = []
+    let latestGoal: NativeGoalState | null = null
 
     const finish = () => {
       if (ended) return
@@ -620,14 +721,35 @@ export function registerNativeChatRoutes(
     const followWsId = randomUUID()
     const eventsWsId = randomUUID()
     const stateWsId = randomUUID()
+    const projWsId = randomUUID()
+
+    const refreshGoalActivation = () => {
+      if (ended || !latestGoal || latestGoal.phase !== 'active') return
+      const targetGoal = latestGoal
+      void client.callDirect<Record<string, unknown> | undefined>('goals/get', { agentId: sessionId }, AbortSignal.timeout(6_000))
+        .then(liveView => {
+          if (ended || !latestGoal || latestGoal.id !== targetGoal.id || latestGoal.revision !== targetGoal.revision) return
+          const refreshed = projectNativeGoal(latestGoal, liveView)
+          if (refreshed && refreshed.activation !== latestGoal.activation) {
+            latestGoal = refreshed
+            if (sawSnapshot) emit({ type: 'goal', goal: latestGoal })
+          }
+        })
+        .catch(() => { /* goals/get is progressive */ })
+    }
 
     try {
       const signal = AbortSignal.timeout(8_000)
-      const state = await client.call<{ running?: boolean; queue?: unknown }>('session/state', { sessionId }, signal)
+      const [state, projections, liveGoal] = await Promise.all([
+        client.call<{ running?: boolean; queue?: unknown }>('session/state', { sessionId }, signal),
+        client.call<{ values?: Record<string, unknown> } | null>('session/projections', { sessionId }, signal).catch(() => null),
+        client.callDirect<Record<string, unknown> | undefined>('goals/get', { agentId: sessionId }, signal).catch(() => undefined),
+      ])
       const cookie = await client.proxyCookie(signal)
       if (ended) return reply
       running = state.running === true
       latestQueue = projectNativeQueue(state.queue)
+      latestGoal = projectNativeGoal(projections?.values?.goal, liveGoal)
       const wsBase = runtime.baseUrl.replace(/^http/, 'ws')
       socket = new WebSocket(`${wsBase}/api/remote.mux?interactions=answer`, {
         headers: cookie ? { cookie } : {},
@@ -651,6 +773,12 @@ export function registerNativeChatRoutes(
         }), () => { /* progressive state stream for queue synchronization */ })
         socket.send(JSON.stringify({
           type: 'open',
+          streamId: projWsId,
+          endpoint: 'session/observeProjections',
+          payload: { args: { request: { sessionId } } },
+        }), () => { /* progressive projection stream for goal synchronization */ })
+        socket.send(JSON.stringify({
+          type: 'open',
           streamId: followWsId,
           endpoint: 'session/follow',
           payload: { args: { request: { address: sessionAddress(sessionId), maxMessages, assistantStream: true } } },
@@ -668,6 +796,24 @@ export function registerNativeChatRoutes(
             if (!value || !('queue' in value)) return
             latestQueue = projectNativeQueue(value.queue)
             if (sawSnapshot) emit({ type: 'queue', queue: latestQueue })
+            return
+          }
+
+          if (carrier.streamId === projWsId) {
+            if (carrier.type !== 'item') return
+            const value = object(carrier.value)
+            if (!value || value.type !== 'projection' || !Array.isArray(value.changes)) return
+            for (const rawChange of value.changes) {
+              const change = object(rawChange)
+              if (change?.key !== 'goal') continue
+              const nextGoal = projectNativeGoal('val' in change ? change.val : change.value)
+              if (nextGoal && latestGoal && nextGoal.id === latestGoal.id && nextGoal.revision === latestGoal.revision && !nextGoal.activation && latestGoal.activation) {
+                nextGoal.activation = latestGoal.activation
+              }
+              latestGoal = nextGoal
+              if (sawSnapshot) emit({ type: 'goal', goal: latestGoal })
+              if (latestGoal?.phase === 'active') refreshGoalActivation()
+            }
             return
           }
 
@@ -745,6 +891,7 @@ export function registerNativeChatRoutes(
                 pendingQuestion: bufferedQuestion ?? snapshotPending.pendingQuestion,
                 pendingApproval: bufferedApproval ?? snapshotPending.pendingApproval,
                 queue: latestQueue,
+                goal: latestGoal,
               }),
             })
             bufferedQuestion = undefined
@@ -798,6 +945,7 @@ export function registerNativeChatRoutes(
                 partial = undefined
                 emitPartial()
               }
+              if (latestGoal?.phase === 'active') refreshGoalActivation()
             }
             const message = projectNativeMessage(value)
             if (message) emit({ type: 'message', message })

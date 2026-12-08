@@ -11,49 +11,21 @@ function createStore() {
   return useHubStore()
 }
 
-it('keeps the coordinator in the left panel and consumes streaming worker and reply frames', async () => {
-  vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
-  const encoder = new TextEncoder()
-  const fetch = vi.fn(async (_url: string, _init?: RequestInit) => new Response(new ReadableStream({
-    start(stream) {
-      stream.enqueue(encoder.encode('{"type":"worker","serverId":"worker","sessionId":"child-1","status":"running"}\n{"type":"tex'))
-      stream.enqueue(encoder.encode('t","text":"第一段"}\n{"type":"text","text":" 第二段"}\n{"type":"worker","serverId":"worker","sessionId":"child-1","status":"finished"}\n{"type":"done"}\n'))
-      stream.close()
-    },
-  }), { headers: { 'content-type': 'application/x-ndjson' } }))
-  vi.stubGlobal('fetch', fetch)
-  const store = createStore()
-  await store.sendCoordinatorDispatch('continue')
-  expect(fetch.mock.calls).toHaveLength(1)
-  expect(fetch.mock.calls[0]?.[0]).toBe('/api/coordinator/turn')
-  expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({ text: 'continue', requestId: expect.stringMatching(/^[A-Za-z0-9_-]+$/) })
-  expect(store.activeSession).toBeNull()
-  expect(store.coordinatorMessages.map(msg => msg.text)).toEqual(['continue', '第一段 第二段'])
-  expect(store.coordinatorDispatchedKeys.size).toBe(0)
-  expect(store.coordinatorBusy).toBe(false)
-})
-
-
-it('shows a read-only task board and sends a cancellation request for the active turn after reload', async () => {
+it('loads the read-only task board and persisted dispatch records', async () => {
   vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
   const task = { taskId: 'task-1', title: 'Check build', details: '', status: 'in_progress', updatedAt: 1,
     runs: [{ runId: 'run-1', kind: 'delegate', serverId: 'worker', sessionId: 'original', status: 'completed' }] }
-  const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+  const fetch = vi.fn(async (path: string) => {
     if (path === '/api/coordinator/tasks') return Response.json({ tasks: [task] })
-    if (path === '/api/coordinator/state') return Response.json({ turns: [], activeRequestId: 'active' })
-    if (path === '/api/coordinator/turn/active/cancel' && init?.method === 'POST') {
-      return Response.json({ requestId: 'active', cancellationRequested: true }, { status: 202 })
-    }
+    if (path === '/api/coordinator/state') return Response.json({ turns: [{ requestId: 'dispatch-1', status: 'completed' }], activeRequestId: null })
     throw new Error(`Unexpected path: ${path}`)
   })
   vi.stubGlobal('fetch', fetch)
   const store = createStore()
   await Promise.all([store.refreshCoordinatorTasks(), store.refreshCoordinatorRuns()])
   expect(store.coordinatorTasks).toEqual([task])
-  expect(store.coordinatorActiveId).toBe('active')
-  await store.cancelCoordinatorTurn()
-  expect(store.coordinatorCancelNotice).toContain('已请求取消')
-  expect(store.coordinatorActiveId).toBe('active')
+  expect(store.coordinatorState?.turns).toMatchObject([{ requestId: 'dispatch-1', status: 'completed' }])
+  expect(fetch.mock.calls).toEqual([['/api/coordinator/tasks', expect.anything()], ['/api/coordinator/state', expect.anything()]])
   expect(store.coordinatorTasks[0]?.status).toBe('in_progress')
 })
 

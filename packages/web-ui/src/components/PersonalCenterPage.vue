@@ -9,7 +9,6 @@ import {
 } from '../utils/appearance.js'
 import AddNodePanel from './AddNodePanel.vue'
 import HubSettingsPanel from './HubSettingsPanel.vue'
-import MaisBotModelSettings from './MaisBotModelSettings.vue'
 import ServerManagePanel from './ServerManagePanel.vue'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
 
@@ -62,7 +61,7 @@ function sectionSummary(id: CenterSection): string {
     case 'servers':
       return `${store.onlineNodesCount}/${store.nodes.length} 在线`
     case 'mais-bot':
-      return store.maisBotModelConfig?.selectedModel || store.maisBotModelConfig?.currentModel || '默认'
+      return store.maisNativeWeb.kind === 'native' ? 'DSH 原生设置' : '未绑定'
     case 'users':
       return `${store.usersList.length} 人`
     default:
@@ -627,7 +626,11 @@ async function handleLogout(): Promise<void> {
           </div>
         </div>
 
-        <MaisBotModelSettings v-else-if="activeSection === 'mais-bot'" />
+        <section v-else-if="activeSection === 'mais-bot'" class="space-y-3">
+          <p class="text-sm text-studio-muted">在 DSH 原生设置管理 Mais Bot 的模型提供商、地址和密钥。默认模型可在主 Bot 的右侧详情修改。</p>
+          <a v-if="store.maisNativeWeb.kind === 'native'" :href="store.maisNativeWeb.url" target="_blank" rel="noopener noreferrer" class="text-sm font-semibold text-studio-accent">打开 DSH 原生设置</a>
+          <p v-else class="text-sm text-studio-muted">当前主 Bot 原生设置不可用。</p>
+        </section>
 
         <!-- Server Management Section -->
         <ServerManagePanel

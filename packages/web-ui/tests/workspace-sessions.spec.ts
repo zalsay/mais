@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { createPinia, disposePinia } from 'pinia'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { useHubStore } from '../src/stores/hubStore.js'
@@ -67,4 +69,19 @@ it('does not open known subagents or fetch their history from a direct entry', a
 
   expect(fetchMock).not.toHaveBeenCalled()
   expect(store.activeSession?.sessionId).toBe('parent')
+})
+
+it('merges running execution status into the header capsule pill with loading animation', async () => {
+  const source = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/SessionChatView.vue'), 'utf8')
+  const headerStart = source.indexOf('<!-- Desktop Session context and actions -->')
+  const scrollIdx = source.indexOf('ref="scrollContainerEl"')
+  expect(headerStart).toBeGreaterThan(-1)
+  expect(scrollIdx).toBeGreaterThan(headerStart)
+  const headerSection = source.slice(headerStart, scrollIdx)
+  expect(headerSection).toContain('thinking-glass')
+  expect(headerSection).toContain('progress_activity')
+  expect(headerSection).toContain('animate-spin')
+  expect(headerSection).toContain('session.summaryText')
+  expect(headerSection).not.toContain('实时执行状态')
+  expect(headerSection).not.toContain('中断轮次')
 })

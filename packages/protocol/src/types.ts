@@ -173,8 +173,8 @@ export type HubDownlinkEvent =
       readonly notification: SessionNotification
     }
 
-/** Private coordinator turn stream: sent only on the initiating HTTP request. */
 export type CoordinatorExecutionStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'timed_out' | 'unconfirmed' | 'context_unavailable'
+/** Internal events used by background connectors and scheduling. */
 export type CoordinatorEvent =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'worker'; readonly serverId: string; readonly sessionId: string; readonly status: 'running' | 'finished'; readonly outcome?: CoordinatorExecutionStatus }
@@ -209,7 +209,7 @@ export interface CoordinatorTurnState {
 
 export const REASONING_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const
 export type ReasoningEffort = (typeof REASONING_EFFORT_LEVELS)[number]
-export const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'medium'
+export const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'high'
 
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
   return typeof value === 'string' && (REASONING_EFFORT_LEVELS as readonly string[]).includes(value)
@@ -218,39 +218,6 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
 export function normalizeReasoningEffort(value: unknown): ReasoningEffort {
   return isReasoningEffort(value) ? value : DEFAULT_REASONING_EFFORT
 }
-
-export interface MaisBotModel {
-  /** Exact ACP option value, not a provider endpoint. */
-  readonly id: string
-  readonly name: string
-  readonly provider?: string
-}
-
-export interface MaisBotModelPreference {
-  readonly id: string
-  readonly name?: string
-  readonly selectable: boolean
-}
-
-export interface MaisBotModelConfig {
-  readonly nativeSettingsUrl: string | null
-  readonly models: readonly (MaisBotModel & { readonly displayName?: string; readonly available: boolean; readonly selectable: boolean })[]
-  readonly defaultModel: string | null
-  readonly selectedModel: string | null
-  readonly serverDefaultModel: string | null
-  readonly currentModel: string | null
-  readonly reasoningEffort?: ReasoningEffort
-  readonly sessionExists: boolean
-  /** The persisted main session is currently attached to this Hub process. */
-  readonly sessionConnected: boolean
-  readonly canSelect: boolean
-  readonly canSave: boolean
-  readonly busy: boolean
-}
-
-export type MaisBotModelUpdate =
-  | { readonly action: 'preferences'; readonly models: readonly MaisBotModelPreference[]; readonly defaultModel: string | null }
-  | { readonly action: 'select'; readonly model: string | null; readonly reasoningEffort?: ReasoningEffort }
 
 export interface CoordinatorStatus {
   readonly main?: { readonly sessionId: string; readonly connected: boolean }

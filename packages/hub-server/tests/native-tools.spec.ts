@@ -36,7 +36,7 @@ it('exposes owner-scoped Mais tools to the native DSH instance and rejects every
           tokenEnv: 'NATIVE_TOOLS_TEST_LAUNCH_B', toolsTokenEnv: 'NATIVE_TOOLS_TEST_BOB' },
       ],
     },
-    coordinator: { transport: 'acp', command: '/bin/true', cwd: work, stateFile: join(work, 'coordinator.sqlite'),
+    coordinator: { stateFile: join(work, 'coordinator.sqlite'),
       workers: [{ serverId: 'worker-node-1', cwd: work }] },
   }))
   const endpoint = `${hub.url}/api/native-tools/mcp`

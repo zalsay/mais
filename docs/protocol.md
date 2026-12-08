@@ -63,18 +63,15 @@ Web UI 可通过向 `/api/events` 发送控制消息按需过滤事件：
 }
 ```
 
-## 服务端主 Agent 协调（默认关闭）
+## 服务端主 Agent 协调（原生 DSH）
 
-- 左侧消息调用 `POST /api/coordinator/turn`，请求为 `{ "text": "..." }`，必须使用个人账户会话，不接受共享 Web Token。默认响应为 `application/x-ndjson`；请求 `Accept: text/event-stream` 时使用同一鉴权和同一轮次状态输出 SSE（事件名为 `text`、`worker`、`done`、`error`）。`text` 是主 Agent 文本增量，`worker` 标识执行节点、子会话 ID 和运行状态。这些事件不发到公共 `/api/events`。
-- 每个登录账户在当前 Hub 进程里保留一个主 DSH 会话。每个节点有一个默认子会话；追派复用它，显式传入不同 `thread` 才会创建独立子会话。两层会话 ID 各自独立。完成任务的结果通过 MCP 工具返回主会话。不会回退到浏览器自动挑选目标。
-- 执行端复用 Hub 的 ACP 连接，仅允许配置里的节点与绝对工作目录。现有执行节点审批流程不变。浏览器断开不会自动中止执行；刷新不会显示本地面板的历史文本，但 Hub 进程仍在时可以继续同一主会话。**配置账本后，Hub 会保存原主／子会话绑定。** 恢复仅调用节点声明支持的 ACP `session/resume` 或 `session/load`；默认示例的 DSH ACP automation 运行时不声明这些能力，所以原主会话不可恢复时明确报错，不尝试用新会话替代。
-- Hub 配置 `coordinator.command`（ACP stdio 启动器）、`args`、隔离的 `cwd`、`passEnv`（必要的凭证环境变量名，不是值）及 `workers: [{ serverId, workerId?, cwd }]`。可选 `coordinator.model` 只在创建新主会话时选择 ACP 声明的 `model` 配置项；恢复旧会话不会偷偷换模型。`coordinator.policy.maxDelegationsPerTurn` 与 `maxChildren` 限制每轮派单和子会话上限；`taskBoard`、`schedules`、`memory` 可设为 `false` 禁用对应 Bot 工具，禁用 schedules 也会停止后台调度，但用户仍可查阅和清理已有数据。服务端本地工具端点动态监听回环地址，并为每个主进程单独密钥；不要把它代理到公网。兼容 DSH 组合见 `docs/examples/mais-coordinator.dsh.yml`；其中工具适配器在所需工具注册后确认 `/ready`，避免首条消息比工具先启动。用独立运行用户、数据目录和模型凭证部署，不复用其他 DSH 实例的配置或数据。
+- 网页主 Bot 只使用 `/api/mais-bot/chat` 及其子路径，通过 `nativeWeb.accounts` 绑定的原生 DSH 会话复用上下文。主对话、停止和模型管理不回退旧主会话，也不创建替代会话。完整配置见 [原生 DSH 部署指南](mais-native-web.md)。
+- `coordinator.workers` 只配置允许执行的远程 ACP 节点和工作目录；`coordinator.policy` 限制派单、子会话数量及任务板、计划、记忆工具权限。恢复子会话只调用节点声明支持的 ACP `session/resume` 或 `session/load`。
+- `coordinator.stateFile` 指向权限为 `0600` 的 SQLite 账本，CLI 默认 `./data/mais-coordinator.sqlite`；需支持 `node:sqlite` 的 Node.js，并由一个 Hub 进程独占。任务板、派单状态、用量、计划和记忆仍可通过 `/api/coordinator/tasks`、`state`、`usage`、`schedules` 和 `memory` 查询。用量只返回状态计数。
+- CLI 保留 `dsh-hub mais state [requestId]`、`tasks`、`schedules`、`schedule <activate|cancel> <scheduleId>` 及 `memory [key]`，通过 `MAIS_URL` 和个人 `MAIS_USER_TOKEN` 鉴权；不再支持 `mais send` 或旧主会话取消命令。协调账本不保存主聊天历史。
 
-- `coordinator.stateFile` 指向权限为 `0600` 的 SQLite 文件，CLI 配置默认 `./data/mais-coordinator.sqlite`；需支持 `node:sqlite` 的 Node.js，并由一个 Hub 进程独占。`POST /api/coordinator/turn` 可携带 `requestId`，重复 ID 不会重新发起任务；原状态通过 `GET /api/coordinator/state?requestId=…` 查询。省略 ID 时服务端生成，通过 `X-Coordinator-Request-Id` 返回。
-- CLI 可用 `dsh-hub mais send [requestId] < prompt.txt`、`dsh-hub mais state [requestId]`、`dsh-hub mais tasks`、`dsh-hub mais schedules`、`dsh-hub mais schedule <activate|cancel> <scheduleId>` 和 `dsh-hub mais cancel <requestId>`；`GET /api/coordinator/usage` 只返回按状态计数，不伪造 token/cost 用量。通过 `MAIS_URL` 与个人 `MAIS_USER_TOKEN` 复用同一 Web 鉴权，不创建第二套派单逻辑。命令只在明确收到 `done` 后结束；连接中断时先查 state，不能自动重试。
-- `POST /api/coordinator/turn/:requestId/cancel` 只接受同一账户发出的当前轮次，`202` 仅表示发出取消请求。仅 ACP 返回取消才记录为已取消；本地截止时间记为 `timed_out`，中断及未能核实结果记为 `unconfirmed`，不能视为任务停止或完成。重启不重放未确认轮次。对未确认的子会话，核实 DSH 节点空闲后才允许后续派单；不能核实则拒绝。账本不存主消息或回复正文。
 - Mais Bot 的私有工具包括 `list_workers`、`list_children`、`list_tasks`、`create_task`、`update_task`、`delegate`、`delegate_many` 和 `handoff`。模型只接触配置生成的 `workerId`，不直接使用 Hub 内部 `serverId`；`handoff` 必须复用 `list_children` 返回的原有子会话，不创建替代会话。任务板状态只能由 Mais Bot 更新；接受派单、远程执行结束、任务完成是三个不同事实，网页端只读展示。`delegate_many` 只允许不同子会话并行派单；单个子会话仍按“同一主 Agent 会话 + 同一命名子会话”复用上下文。
-- 计划工具包括 `list_schedules`、`create_schedule`、`cancel_schedule`。Mais Bot 创建的计划默认是 `paused` 草稿，必须由登录用户通过 Web/CLI 激活；首版支持未来一次执行或 1 分钟至 31 天的固定间隔，不接受任意 cron 或脚本。Hub 只在本地 SQLite 成功 claim 后执行，重启后按 `nextRunAt` 恢复，不补跑积压次数；已开始但回执丢失的执行不重放。主 Agent 忙时跳过本次，并在计划列表标记。计划仅保存最近一次的状态、轮次 ID 和最多 4000 字符的回复。取消只阻止后续触发，进行中的轮次仍使用普通轮次取消接口。
+- 计划工具包括 `list_schedules`、`create_schedule`、`cancel_schedule`。Mais Bot 创建的计划默认是 `paused` 草稿，必须由登录用户通过 Web/CLI 激活；首版支持未来一次执行或 1 分钟至 31 天的固定间隔，不接受任意 cron 或脚本。Hub 只在本地 SQLite 成功 claim 后执行，重启后按 `nextRunAt` 恢复，不补跑积压次数；已开始但回执丢失的执行不重放。主 Agent 忙时跳过本次，并在计划列表标记。计划仅保存最近一次的状态、轮次 ID 和最多 4000 字符的回复。取消计划只阻止后续触发，不停止进行中的轮次。
 - 显式记忆工具包括 `remember`、`recall`、`forget`；记忆按登录账户隔离，首版最多 100 条、单条 2000 字符，拒绝明显的凭证类键名（不是秘密扫描器）。个人账户可通过 `GET /api/coordinator/memory` 或 `dsh-hub mais memory [key]` 查看，通过 `DELETE /api/coordinator/memory/:key` 删除，不会自动归档聊天。
 - Web UI 已保留窄屏/键盘视口适配，并提供 `manifest.webmanifest`、192/512 图标和 standalone 安装入口；PWA 不缓存认证 API 响应，断线/登录失效仍由现有 Hub 鉴权和首页重定向处理。真正的远程浏览器/设备控制不等同于 PWA，仍需单独的受控通道。
 - 通用 IM/Webhook 入口为 `POST /api/connectors/:connectorId/webhook`，使用自定义 `application/vnd.mais.webhook+json` 原文体，必须带 `X-Mais-Timestamp`（Unix 秒或毫秒）和 `X-Mais-Signature: sha256=HMAC_SHA256(secret, connectorId + "." + timestamp + "." + rawBody)`。消息格式为 `{ eventId, senderId, conversationType: "direct", text }`；连接器通过 `user` 映射到一个已登录账户，可选 `senderAllowlist` 和 HTTPS `replyUrl`。相同连接器的相同 `eventId` 只会进入一次主 Agent 轮次，不同内容复用 ID 返回冲突。示例见 `docs/examples/mais-webhook.json`。
@@ -108,30 +105,5 @@ Web UI 可通过向 `/api/events` 发送控制消息按需过滤事件：
 
 ### Mais Bot 模型配置
 
-- 个人中心和 Mais Bot 对话区共用 `GET /api/mais-bot/model-config`；`GET /api/mais-bot/models` 返回模型目录及选择能力。写入使用 `PUT /api/mais-bot/model-config`，请求只接受 `{ "action": "preferences", "models": [{ "id": "…", "name": "…", "selectable": true }], "defaultModel": null }` 或 `{ "action": "select", "model": "…" }`。显示名称、是否可选、个人默认和选择按登录账户保存在 `coordinator.stateFile` 账本；不涉及凭据、服务地址、全局 DSH 或远程 Agent 的模型。
-- 可选服务端目录：`coordinator.models: [{ "id": "deepseek-v4-flash", "name": "DeepSeek V4 Flash", "provider": "deepseek-official" }]`。`id` 必须是 ACP 声明的选项值；`provider` 仅供展示，不改变 DSH 的 Provider 路由。配置目录后可在首次对话前选择，首次创建主会话时仍须获 ACP 确认；未配置目录则只展示当前 ACP 会话声明的选项。首轮使用手动选择、个人默认、`coordinator.model`、ACP 运行时默认的顺序；无可切换选项的 DSH 应在其 YAML 设定默认，不配置 Hub 的 ACP 强制选择项。
-- 已有主会话只在空闲时通过 ACP `session/set_config_option` 切换。未确认不更新个人选择、不重建或自动替换主会话；Hub 尚未恢复原主会话时，可先保存目录里的模型；下次恢复原会话后，显式选择须经运行时确认后才发送消息。`sessionExists` 表示存在绑定，`sessionConnected` 表示会话已在 Hub 接入，`currentModel` 不使用待应用的选择填充。DSH 运行时未声明模型选项时，界面会禁用切换；用户仍可使用服务器为该运行时设定的默认模型。
-
-### Mais Bot 原生 DSH 主 Agent
-
-- `coordinator.transport` 可设为 `dsh-native`，此时 `coordinator.dshNative.baseUrl` 指向 Mais Bot 专用 DSH Web Host 的 `/api` 服务；Hub 使用原生 HTTP RPC 的 `session/create`、`session/projections`、`session/selectModel`、`session/prompt`、`session/wait` 与 `session/cancel` 控制主 Agent。模型选择器按需从 `session/modelCatalog` 读取最新目录，原生设置保存后可直接刷新，无需重启 Hub。恢复时使用原会话 ID，不调用创建接口。远程 DSH 节点仍使用现有 ACP WebSocket，不受此开关影响。
-- `coordinator.dshNative.settingsUrl` 是个人中心打开的 DSH 原生配置页面地址。Provider、Base URL、API Key、模型目录和凭据均由该 DSH 实例的原生 settings/credentials 页面管理；Mais Hub 不复制或保存这些配置。
-- Native DSH 的配置和数据目录必须独立于其他 DSH 实例；`baseUrl` 只允许受保护的本机或专用内网服务。部署完成后需用真实 DSH Web Host 验证 session create、两轮同主会话 prompt、模型切换和取消，再切换生产 `transport`。
-
-### 原生 DSH 主 Agent 配置示例
-
-```json
-{
-  "coordinator": {
-    "transport": "dsh-native",
-    "cwd": "/srv/mais-bot/workspace",
-    "dshNative": {
-      "baseUrl": "http://127.0.0.1:3080",
-      "settingsUrl": "http://127.0.0.1:3080/"
-    },
-    "workers": []
-  }
-}
-```
-
-生产配置必须填写至少一个受控的远程 worker；示例中的 `workers: []` 只用于说明传输层。Native DSH 的 HTTP RPC 只应绑定本机或受保护内网，不能直接暴露到公网。
+- Provider、API Base URL、API Key 和模型目录由账号绑定的 DSH 原生设置管理；旧 `/api/mais-bot/models` 和 `/api/mais-bot/model-config` 已退役。
+- 主 Bot 右侧详情使用 `GET/PUT /api/mais-bot/chat/default-model`。修改默认值不主动切换当前会话。

@@ -101,8 +101,8 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2)
   if (argv[0] === 'mais') {
     await runMaisCli(argv.slice(1), {
-      env: process.env, stdin: process.stdin,
-      write: line => { process.stdout.write(line) }, notice: line => { process.stderr.write(line) },
+      env: process.env,
+      write: line => { process.stdout.write(line) },
     })
     return
   }

@@ -52,7 +52,7 @@ const emit = defineEmits<{
   'update:sendMode': [mode: 'queue' | 'steer']
   submit: [mode: 'queue' | 'steer', attachments: PendingAttachmentPayload[]]
   cancel: []
-  selectModel: [provider: string, model: string, reasoningEffort: ReasoningEffort]
+  selectModel: [provider: string, model: string, reasoningEffort?: ReasoningEffort | string]
   selectPreset: [presetId: string]
 }>()
 
@@ -381,7 +381,7 @@ const currentReasoningEffort = computed<ReasoningEffort>(() =>
 function onModelSelect(value: string): void {
   const sep = value.indexOf('::')
   if (sep <= 0) return
-  emit('selectModel', value.slice(0, sep), value.slice(sep + 2), currentReasoningEffort.value)
+  emit('selectModel', value.slice(0, sep), value.slice(sep + 2))
 }
 
 function onEffortChange(effort: ReasoningEffort): void {

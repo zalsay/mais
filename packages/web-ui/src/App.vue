@@ -47,8 +47,6 @@ const activeMobileTab = computed<MobileTabId>(() => {
 
 const hasRunningBot = computed(() =>
   store.nativeChat.running
-  || store.coordinatorBusy
-  || Boolean(store.coordinatorActiveId)
   || store.sessions.some(s => s.running || Boolean(s.pendingApproval) || Boolean(s.pendingQuestion)),
 )
 
@@ -275,7 +273,7 @@ onUnmounted(() => {
 
       <main v-show="!coordinatorExpanded" :inert="coordinatorOpen" class="dot-canvas relative flex min-w-0 flex-1 flex-col overflow-hidden">
         <SessionChatView v-if="store.activeSession" />
-        <AgentCardsCanvas v-else :anchor-el="desktopLeftOpen ? (leftPanelRef?.anchorEl ?? null) : null" @new-session="openNewSession" @open-coordinator="openCoordinator" />
+        <AgentCardsCanvas v-else :anchor-el="null" @new-session="openNewSession" @open-coordinator="openCoordinator" />
       </main>
     </div>
 

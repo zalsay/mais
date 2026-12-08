@@ -67,6 +67,19 @@ export interface QueuedMessageItem {
   readonly id: string
   readonly placement: 'queued' | 'steering' | 'context'
   readonly text: string
+  readonly rpcId?: string
+  readonly pending?: boolean
+}
+
+export interface BotGoalState {
+  readonly id: string
+  readonly revision: number
+  readonly objective: string
+  readonly phase: 'active' | 'paused' | 'blocked' | 'complete'
+  readonly activation?: 'armed' | 'disarmed'
+  readonly blockedReason?: { readonly code: string; readonly message: string }
+  readonly roundsStarted?: number
+  readonly maxGoalRounds?: number
 }
 
 export interface BackgroundJobItem {
@@ -126,6 +139,7 @@ export interface HubSessionView extends HubSessionSummary {
   readonly pendingApproval?: PendingApproval
   readonly pendingQuestion?: PendingQuestion
   readonly queue: QueuedMessageItem[]
+  readonly goal?: BotGoalState | null
   readonly jobs: BackgroundJobItem[]
   readonly todos: TodoEntry[]
   readonly messages: ChatTimelineNode[]

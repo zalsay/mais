@@ -1,4 +1,4 @@
-import type { ApiKeyInfo, CoordinatorEvent, CoordinatorStatus, CoordinatorUsage, HubDownlinkEvent, HubNodeInfo, HubSessionSummary, MaisTask, MaisTaskStatus, MaisSchedule, MaisBotModelConfig, MaisBotModelUpdate } from '@dsh-hub/protocol'
+import type { ApiKeyInfo, CoordinatorStatus, CoordinatorUsage, HubDownlinkEvent, HubNodeInfo, HubSessionSummary, MaisTask, MaisTaskStatus, MaisSchedule } from '@dsh-hub/protocol'
 import type { AuthStatusResponse, PublicUserView } from '../types.js'
 
 export interface HubClientConfig {
@@ -280,51 +280,6 @@ export class HubClient {
     return this.requestJson('/api/sessions')
   }
 
-  async runCoordinator(text: string, onEvent: (event: CoordinatorEvent) => void, signal: AbortSignal, requestId?: string): Promise<void> {
-    const res = await this.request('/api/coordinator/turn', {
-      method: 'POST', signal,
-      headers: { 'content-type': 'application/json', accept: 'application/x-ndjson' },
-      body: JSON.stringify({ text, ...(requestId ? { requestId } : {}) }),
-    })
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({})) as { error?: string; message?: string }
-      throw new HubApiError(res.status, body.message || '主 Agent 暂不可用。', body.error)
-    }
-    if (!res.body || !res.headers.get('content-type')?.includes('application/x-ndjson')) throw new Error('主 Agent 返回了无效的流。')
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    try {
-      for (;;) {
-        const next = await reader.read()
-        if (next.done) throw new Error('主 Agent 连接中断，未收到本轮结果。')
-        buffer += decoder.decode(next.value, { stream: true })
-        if (buffer.length > 256_000) throw new Error('主 Agent 响应超过限制。')
-        let end: number
-        while ((end = buffer.indexOf('\n')) !== -1) {
-          const line = buffer.slice(0, end)
-          buffer = buffer.slice(end + 1)
-          const event = JSON.parse(line) as CoordinatorEvent
-          if (event.type === 'error') throw new Error(event.message)
-          if (event.type === 'done') return
-          onEvent(event)
-        }
-      }
-    } finally {
-      await reader.cancel().catch(() => {})
-      reader.releaseLock()
-    }
-  }
-
-  async fetchMaisBotModelConfig(signal?: AbortSignal): Promise<MaisBotModelConfig> {
-    return this.requestJson<MaisBotModelConfig>('/api/mais-bot/model-config', { signal })
-  }
-
-  async updateMaisBotModelConfig(update: MaisBotModelUpdate, signal: AbortSignal): Promise<MaisBotModelConfig> {
-    return this.requestJson('/api/mais-bot/model-config', { method: 'PUT', signal,
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify(update) })
-  }
-
   async fetchCoordinatorTasks(signal: AbortSignal, status?: MaisTaskStatus): Promise<MaisTask[]> {
     const query = status ? `?status=${encodeURIComponent(status)}` : ''
     const data = await this.requestJson<{ tasks: MaisTask[] }>(`/api/coordinator/tasks${query}`, { signal })
@@ -348,10 +303,6 @@ export class HubClient {
   async fetchCoordinatorState(signal: AbortSignal, requestId?: string): Promise<CoordinatorStatus> {
     const query = requestId ? `?requestId=${encodeURIComponent(requestId)}` : ''
     return this.requestJson(`/api/coordinator/state${query}`, { signal })
-  }
-
-  async cancelCoordinatorTurn(requestId: string, signal: AbortSignal): Promise<void> {
-    await this.requestJson(`/api/coordinator/turn/${encodeURIComponent(requestId)}/cancel`, { method: 'POST', signal })
   }
 
   async callRpc<T = unknown>(serverId: string, method: string, payload: unknown = {}): Promise<T> {

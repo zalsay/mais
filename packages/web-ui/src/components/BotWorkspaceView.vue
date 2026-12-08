@@ -1,25 +1,24 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ReasoningEffort } from '@dsh-hub/protocol'
-import { normalizeReasoningEffort } from '../utils/reasoningEffort.js'
+import { formatModelSwitchError, normalizeReasoningEffort } from '../utils/reasoningEffort.js'
 import { useHubStore } from '../stores/hubStore.js'
-import type { HubSessionView, QueuedMessageItem, SessionStatusCategory, ToolCallEntry } from '../types.js'
+import type { BotGoalState, HubSessionView, QueuedMessageItem, SessionStatusCategory, ToolCallEntry } from '../types.js'
 import { botAccentStyle, botStatusDotStyle, effectiveBotColor, nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
-import { buildBotDisplayMessages, buildJoinedBotsList, formatCoordinatorThinkingLabel, type JoinedBotItem } from '../utils/botWorkspace.js'
+import { buildBotDisplayMessages, buildJoinedBotsList, type JoinedBotItem } from '../utils/botWorkspace.js'
 import { createMobilePaneSwipeHandlers } from '../utils/mobileSwipe.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
 import BotIcon from './BotIcon.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
+import MaisGoalBar from './MaisGoalBar.vue'
 import MaisInteractionCards from './MaisInteractionCards.vue'
 import MaisBotDefaultModelCard from './MaisBotDefaultModelCard.vue'
-import { maisNativeChatEndpoint } from '../api/maisNativeChat.js'
 import MaisNativeChatEntry from './MaisNativeChatEntry.vue'
 import MaisQueueDock from './MaisQueueDock.vue'
 import PersonalAgentAvatar from './PersonalAgentAvatar.vue'
 import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
-import type { NativeQuestionAnswerEntry } from '../api/maisNativeChat.js'
-import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
+import { maisNativeChatEndpoint, type NativeQuestionAnswerEntry } from '../api/maisNativeChat.js'
 import { useResizableSidebar } from '../utils/resizableSidebar.js'
 
 const props = withDefaults(defineProps<{
@@ -49,10 +48,9 @@ const syncMobileViewport = () => {
 }
 
 const selectedBotKey = ref<'main' | string>('main')
-const legacyMainChat = computed(() => store.maisNativeWeb.kind === 'legacy')
 const nativeMainChat = computed(() => store.maisNativeWeb.kind === 'native')
+const mainChatAvailable = nativeMainChat
 const mainDefaultModelEndpoint = computed(() => nativeMainChat.value ? maisNativeChatEndpoint(store.hubBaseUrl) : undefined)
-const mainChatAvailable = computed(() => legacyMainChat.value || nativeMainChat.value)
 let pagingMainHistory = false
 const localRosterOpenMobile = ref(false)
 const rosterOpenMobile = computed({
@@ -72,7 +70,6 @@ watch(() => props.mobileDetailsOpen, (open) => {
 const searchOpen = ref(false)
 const searchQuery = ref('')
 const draftText = ref('')
-const sendMode = ref<'queue' | 'steer'>('queue')
 const isMultiline = ref(false)
 const composerEl = ref<HTMLTextAreaElement | null>(null)
 const scrollContainerEl = ref<HTMLElement | null>(null)
@@ -204,7 +201,7 @@ const currentBotName = computed(() =>
 
 const isCurrentRunning = computed(() => {
   if (selectedBotKey.value === 'main') {
-    return nativeMainChat.value ? store.nativeChat.running : store.coordinatorBusy || Boolean(store.coordinatorActiveId)
+    return store.nativeChat.running
   }
   return Boolean(activeJoinedSession.value?.running)
 })
@@ -222,31 +219,36 @@ const currentQueueBusyId = computed(() =>
   selectedBotKey.value === 'main' && nativeMainChat.value ? store.nativeChat.updatingQueueId : null,
 )
 
-const showSendModeToggle = computed(() =>
+const currentGoal = computed<BotGoalState | null>(() => {
+  if (selectedBotKey.value === 'main') {
+    return nativeMainChat.value ? store.nativeChat.goal : null
+  }
+  return activeJoinedSession.value?.goal ?? null
+})
+
+const currentGoalBusy = computed(() =>
+  selectedBotKey.value === 'main' && nativeMainChat.value ? store.nativeChat.updatingGoal : false,
+)
+
+const supportsQueueWhileRunning = computed(() =>
   isCurrentRunning.value && (selectedBotKey.value !== 'main' || nativeMainChat.value),
 )
 
 const canSendToCurrent = computed(() => {
-  if (selectedBotKey.value === 'main') return nativeMainChat.value ? store.nativeChat.canSubmit : legacyMainChat.value && !store.maisBotModelSaving
+  if (selectedBotKey.value === 'main') return store.nativeChat.canSubmit
   const bot = activeJoinedBot.value
   return Boolean(bot && bot.online && bot.canSend)
 })
 
 const mainBotMood = computed(() =>
-  (nativeMainChat.value ? store.nativeChat.running : store.coordinatorBusy || Boolean(store.coordinatorActiveId)) ? 'running' : store.avatarMood,
+  (store.nativeChat.running) ? 'running' : store.avatarMood,
 )
 
 const mainThinkingActive = computed(() =>
-  nativeMainChat.value
-    ? (store.nativeChat.running || store.nativeChat.submitting)
-      && !store.nativeChat.pendingQuestion
-      && !store.nativeChat.pendingApproval
-    : store.coordinatorBusy || Boolean(store.coordinatorActiveId) || Boolean(store.coordinatorCancelNotice),
+  (store.nativeChat.running || store.nativeChat.submitting) && !store.nativeChat.pendingQuestion && !store.nativeChat.pendingApproval,
 )
-
 const mainThinkingLabel = computed(() =>
-  nativeMainChat.value ? (store.nativeChat.cancelRequested ? '已请求停止' : store.nativeChat.submitting ? '正在发送…' : 'Mais Bot 正在处理…') :
-    formatCoordinatorThinkingLabel(store.sessions, store.coordinatorDispatchedKeys, store.coordinatorCancelNotice),
+  store.nativeChat.cancelRequested ? '已请求停止' : store.nativeChat.submitting ? '正在发送…' : 'Mais Bot 正在处理…',
 )
 
 const openingTimeLabel = computed(() => {
@@ -259,27 +261,6 @@ const openingTimeLabel = computed(() => {
   const sameDay = d.toDateString() === today.toDateString()
   const hm = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
   return sameDay ? `今天 ${hm}` : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`
-})
-
-const mainModelSelector = computed(() => maisBotModelSelector(store.maisBotModelConfig))
-
-const mainModelDisabled = computed(() =>
-  store.maisBotModelSaving || store.maisBotModelLoading || isCurrentRunning.value || mainModelSelector.value.disabled,
-)
-
-const mainModelStatus = computed(() =>
-  maisBotModelStatusText(store.maisBotModelConfig, mainModelSelector.value, {
-    saving: store.maisBotModelSaving,
-    loading: store.maisBotModelLoading,
-  }),
-)
-
-const mainModelButtonTitle = computed(() => maisBotModelButtonTitle(mainModelSelector.value, mainModelStatus.value))
-
-const maisBotSelectedModelProvider = computed(() => {
-  const config = store.maisBotModelConfig
-  const id = mainModelSelector.value.selected || config?.defaultModel || config?.serverDefaultModel
-  return config?.models.find(m => m.id === id)?.provider
 })
 
 const joinedBotModelOptions = computed<StudioSelectOption[]>(() => {
@@ -310,10 +291,6 @@ const joinedBotModelDisplayOptions = computed<StudioSelectOption[]>(() =>
         label: activeJoinedSession.value?.historyLoading ? '正在加载模型…' : '暂无可用模型',
         disabled: true,
       }],
-)
-
-const mainReasoningEffort = computed<ReasoningEffort>(() =>
-  normalizeReasoningEffort(store.maisBotModelConfig?.reasoningEffort),
 )
 
 const joinedBotReasoningEffort = computed<ReasoningEffort>(() =>
@@ -508,10 +485,9 @@ async function dispatchCurrentBotPrompt(
   outgoingAttachments: PendingAttachment[] = [],
   mode?: 'queue' | 'steer',
 ): Promise<void> {
-  const effectiveMode = mode ?? (isCurrentRunning.value ? sendMode.value : 'queue')
+  const effectiveMode = mode ?? 'queue'
   if (selectedBotKey.value === 'main') {
-    if (nativeMainChat.value) await store.sendNativeMainMessage(text, effectiveMode)
-    else void store.sendCoordinatorDispatch(text)
+    await store.sendNativeMainMessage(text, effectiveMode)
     return
   }
   const bot = activeJoinedBot.value
@@ -556,6 +532,17 @@ function handleQueueRemove(itemId: string): void {
   void mutateCurrentQueue(itemId, { kind: 'remove' })
 }
 
+async function mutateCurrentGoal(
+  action: { kind: 'edit'; objective: string } | { kind: 'pause' } | { kind: 'resume' } | { kind: 'clear' },
+): Promise<void> {
+  if (selectedBotKey.value === 'main') {
+    if (nativeMainChat.value) await store.nativeChat.updateGoal(action)
+    return
+  }
+  const bot = activeJoinedBot.value
+  await store.updateSessionGoal(action, bot ? { serverId: bot.serverId, sessionId: bot.sessionId } : undefined)
+}
+
 async function submitEditUserMessage(): Promise<void> {
   if (selectedBotKey.value === 'main' && !mainChatAvailable.value) return
   const text = editingUserText.value.trim()
@@ -571,8 +558,7 @@ async function submitMessage(explicitMode?: 'queue' | 'steer'): Promise<void> {
 
   if (isCurrentRunning.value && !text && !hasAtt) {
     if (selectedBotKey.value === 'main') {
-      if (nativeMainChat.value) await store.nativeChat.cancel()
-      else await store.cancelCoordinatorTurn()
+      await store.nativeChat.cancel()
     }
     else await store.cancelActiveSession()
     return
@@ -597,11 +583,7 @@ function handleComposerKeydown(event: KeyboardEvent): void {
   }
   if (!event.shiftKey) {
     event.preventDefault()
-    const mode = isCurrentRunning.value
-      ? ((event.metaKey || event.ctrlKey)
-          ? (sendMode.value === 'queue' ? 'steer' : 'queue')
-          : sendMode.value)
-      : 'queue'
+    const mode = isCurrentRunning.value && (event.metaKey || event.ctrlKey) ? 'steer' : 'queue'
     void submitMessage(mode)
   }
 }
@@ -638,42 +620,6 @@ async function removeJoinedBot(bot: JoinedBotItem): Promise<void> {
   }
 }
 
-async function changeMainModel(nextValue: string): Promise<void> {
-  modelError.value = ''
-  try {
-    await store.updateMaisBotModelConfig({
-      action: 'select',
-      model: nextValue || null,
-      reasoningEffort: mainReasoningEffort.value,
-    })
-  } catch (err) {
-    modelError.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
-async function changeMainReasoningEffort(effort: ReasoningEffort): Promise<void> {
-  if (mainModelDisabled.value) return
-  const cfg = store.maisBotModelConfig
-  const connectedTarget = (
-    mainModelSelector.value.selected
-    || cfg?.currentModel
-    || cfg?.defaultModel
-    || cfg?.serverDefaultModel
-    || cfg?.models.find(m => m.available && m.selectable)?.id
-    || null
-  )
-  modelError.value = ''
-  try {
-    await store.updateMaisBotModelConfig({
-      action: 'select',
-      model: cfg?.sessionConnected ? connectedTarget : (mainModelSelector.value.selected || null),
-      reasoningEffort: effort,
-    })
-  } catch (err) {
-    modelError.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
 async function changeJoinedBotModel(nextValue: string): Promise<void> {
   const sep = nextValue.indexOf('::')
   if (sep <= 0) return
@@ -682,9 +628,9 @@ async function changeJoinedBotModel(nextValue: string): Promise<void> {
   if (!provider || !model) return
   modelError.value = ''
   try {
-    await store.selectModel(provider, model, activeJoinedSession.value?.key, joinedBotReasoningEffort.value)
+    await store.selectModel(provider, model, activeJoinedSession.value?.key)
   } catch (err) {
-    modelError.value = err instanceof Error ? err.message : String(err)
+    modelError.value = formatModelSwitchError(err)
   }
 }
 
@@ -703,7 +649,7 @@ async function changeJoinedBotReasoningEffort(effort: ReasoningEffort): Promise<
   try {
     await store.selectModel(provider, model, activeJoinedSession.value?.key, effort)
   } catch (err) {
-    modelError.value = err instanceof Error ? err.message : String(err)
+    modelError.value = formatModelSwitchError(err)
   }
 }
 
@@ -734,10 +680,6 @@ const mainQuickStarts = [
 watch(() => store.hubConnected, (connected) => {
   if (connected) void store.refreshMaisBotSessions()
 }, { immediate: true })
-
-watch([detailsOpen, selectedBotKey], ([open, key]) => {
-  if (open && key === 'main' && legacyMainChat.value && store.currentUser) void store.refreshMaisBotModelConfig()
-})
 
 const swipeHandlers = createMobilePaneSwipeHandlers({
   side: 'left',
@@ -1144,7 +1086,7 @@ onBeforeUnmount(() => {
               <template v-if="selectedBotKey === 'main'">
                 <button v-if="nativeMainChat && store.nativeChat.hasMore" type="button" class="mobile-tap self-center rounded-md px-3 py-1 text-xs text-studio-accent" :disabled="store.nativeChat.loadingOlder" @click="loadMainHistory">{{ store.nativeChat.loadingOlder ? '正在读取…' : '加载更早记录' }}</button>
                 <p v-if="nativeMainChat && !store.nativeChat.loaded && !store.nativeChat.syncNotice" role="status" class="text-sm text-studio-muted">正在读取主 Bot 会话…</p>
-                <div v-if="legacyMainChat && store.mainChatMessages.length === 0" class="dsb-welcome">
+                <div v-if="store.nativeChat.loaded && store.mainChatMessages.length === 0" class="dsb-welcome">
                   <div class="bt-bubble dsb-welcome-bubble">
                     <div class="bt-md">
                       <p>你好！我是 <strong>Mais Bot</strong>，你的团队总管。有需要派活、统筹或直接对话的事，找我就行。</p>
@@ -1489,14 +1431,25 @@ onBeforeUnmount(() => {
               {{ store.nativeChat.actionNotice || store.nativeChat.syncNotice }}
               <button v-if="store.nativeChat.syncNotice" type="button" class="mobile-tap px-2 text-studio-accent" @click="store.nativeChat.retryConnection()">重新连接</button>
             </p>
-            <p v-if="removeError || attachmentError || (selectedBotKey === 'main' && legacyMainChat && (modelError || store.maisBotModelError))" class="dsb-composer-error">
-              {{ removeError || attachmentError || modelError || store.maisBotModelError }}
+            <p v-if="removeError || attachmentError || modelError" class="dsb-composer-error">
+              {{ removeError || attachmentError || modelError }}
             </p>
+
+            <MaisGoalBar
+              v-if="currentGoal"
+              :goal="currentGoal"
+              :busy="currentGoalBusy"
+              @edit="objective => void mutateCurrentGoal({ kind: 'edit', objective })"
+              @pause="void mutateCurrentGoal({ kind: 'pause' })"
+              @resume="void mutateCurrentGoal({ kind: 'resume' })"
+              @clear="void mutateCurrentGoal({ kind: 'clear' })"
+            />
 
             <MaisQueueDock
               v-if="hasVisibleQueue"
               :items="currentQueue"
               :busy-item-id="currentQueueBusyId"
+              :running="isCurrentRunning"
               attached
               @edit="handleQueueEdit"
               @steer="handleQueueSteer"
@@ -1581,73 +1534,16 @@ onBeforeUnmount(() => {
                     :disabled="!canSendToCurrent"
                     :placeholder="!canSendToCurrent
                       ? '当前不可发送'
-                      : showSendModeToggle
-                        ? (sendMode === 'steer' ? '输入中途插话消息（Cmd/Ctrl+Enter 改为排队）…' : '输入排队消息（Cmd/Ctrl+Enter 改为插话）…')
+                      : supportsQueueWhileRunning
+                        ? '输入消息，将默认排队发送（在上方点击“引导”可插话）…'
                         : `给 ${currentBotName} 发消息`"
                     @keydown="handleComposerKeydown"
                   />
                 </div>
 
                 <div class="dsb-composer-trailing hidden md:flex">
-                  <button
-                    v-if="showSendModeToggle"
-                    type="button"
-                    class="dsb-mode-chip"
-                    :data-active="sendMode === 'steer' ? 'true' : undefined"
-                    title="切换排队发送或中途插话"
-                    @mousedown.prevent
-                    @click="sendMode = sendMode === 'queue' ? 'steer' : 'queue'"
-                  >
-                    {{ sendMode === 'steer' ? '中途插话' : '排队发送' }}
-                  </button>
                   <StudioSelect
-                    v-if="selectedBotKey === 'main' && legacyMainChat && (store.currentUser || store.maisBotModelConfig)"
-                    key="desktop-main-model"
-                    aria-label="Mais Bot 模型选择"
-                    variant="icon"
-                    icon="auto_awesome"
-                    placement="top"
-                    align="right"
-                    menu-min-width-class="min-w-[17rem] max-w-[20rem]"
-                    trigger-class="dsb-model-btn"
-                    :title="mainModelButtonTitle"
-                    :model-value="mainModelSelector.selected"
-                    :options="mainModelSelector.options"
-                    :options-disabled="mainModelDisabled"
-                    :active-indicator="Boolean(mainModelSelector.selected)"
-                    @update:model-value="changeMainModel"
-                  >
-                    <template #slider="{ openModels, selectedLabel }">
-                      <ReasoningEffortSlider
-                        :model-value="mainReasoningEffort"
-                        :model-label="selectedLabel"
-                        interactive-model
-                        :disabled="mainModelDisabled"
-                        @open-models="openModels"
-                        @update:model-value="changeMainReasoningEffort"
-                      />
-                    </template>
-                    <template #menu-actions>
-                      <button
-                        v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
-                        type="button"
-                        aria-label="刷新 Mais Bot 模型"
-                        title="刷新 Mais Bot 模型"
-                        class="mobile-tap inline-flex size-6 shrink-0 items-center justify-center rounded-md text-studio-muted hover:bg-studio-bg/60 hover:text-studio-ink"
-                        @mousedown.prevent
-                        @click.stop="store.refreshMaisBotModelConfig()"
-                      >
-                        <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
-                      </button>
-                    </template>
-                    <template #menu-header>
-                      <p v-if="mainModelStatus" role="status" class="px-2 pb-1 text-[11px] text-studio-muted">
-                        {{ mainModelStatus }}
-                      </p>
-                    </template>
-                  </StudioSelect>
-                  <StudioSelect
-                    v-else-if="activeJoinedBot"
+                    v-if="activeJoinedBot"
                     key="desktop-joined-model"
                     aria-label="Bot 模型选择"
                     variant="icon"
@@ -1674,6 +1570,14 @@ onBeforeUnmount(() => {
                         @open-models="openModels"
                         @update:model-value="changeJoinedBotReasoningEffort"
                       />
+                      <p v-if="modelError" class="mx-2 mb-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200">
+                        {{ modelError }}
+                      </p>
+                    </template>
+                    <template v-if="modelError" #menu-header>
+                      <p class="mx-2 mb-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200">
+                        {{ modelError }}
+                      </p>
                     </template>
                   </StudioSelect>
                   <button
@@ -1690,8 +1594,8 @@ onBeforeUnmount(() => {
                     v-else
                     type="button"
                     class="dsb-send"
-                    :aria-label="showSendModeToggle ? (sendMode === 'steer' ? '插话发送' : '排队发送') : '发送消息'"
-                    :title="showSendModeToggle ? (sendMode === 'steer' ? '插话发送' : '排队发送') : '发送消息'"
+                    :aria-label="supportsQueueWhileRunning ? '排队发送' : '发送消息'"
+                    :title="supportsQueueWhileRunning ? '排队发送' : '发送消息'"
                     :disabled="!canSendToCurrent || (!draftText.trim() && attachments.length === 0)"
                     @click="submitMessage()"
                   >
@@ -1712,62 +1616,11 @@ onBeforeUnmount(() => {
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">add</span>
                   </button>
-                  <button
-                    v-if="showSendModeToggle"
-                    type="button"
-                    class="dsb-mode-chip"
-                    :data-active="sendMode === 'steer' ? 'true' : undefined"
-                    title="切换排队发送或中途插话"
-                    @click="sendMode = sendMode === 'queue' ? 'steer' : 'queue'"
-                  >
-                    {{ sendMode === 'steer' ? '中途插话' : '排队发送' }}
-                  </button>
                 </div>
 
                 <div class="ml-auto flex shrink-0 items-center gap-2">
                   <StudioSelect
-                    v-if="selectedBotKey === 'main' && legacyMainChat && (store.currentUser || store.maisBotModelConfig)"
-                    key="mobile-main-model"
-                    aria-label="Mais Bot 模型选择"
-                    variant="icon"
-                    icon="auto_awesome"
-                    trigger-class="dsb-model-btn dsb-model-btn--mobile"
-                    :title="mainModelButtonTitle"
-                    :model-value="mainModelSelector.selected"
-                    :options="mainModelSelector.options"
-                    :options-disabled="mainModelDisabled"
-                    :active-indicator="Boolean(mainModelSelector.selected)"
-                    @update:model-value="changeMainModel"
-                  >
-                    <template #slider="{ openModels, selectedLabel }">
-                      <ReasoningEffortSlider
-                        :model-value="mainReasoningEffort"
-                        :model-label="selectedLabel"
-                        interactive-model
-                        :disabled="mainModelDisabled"
-                        @open-models="openModels"
-                        @update:model-value="changeMainReasoningEffort"
-                      />
-                    </template>
-                    <template #menu-actions>
-                      <button
-                        v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
-                        type="button"
-                        aria-label="刷新 Mais Bot 模型"
-                        class="mobile-header-disc"
-                        @click.stop="store.refreshMaisBotModelConfig()"
-                      >
-                        <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
-                      </button>
-                    </template>
-                    <template #menu-header>
-                      <p v-if="mainModelStatus" role="status" class="px-2 pb-1.5 text-xs text-studio-muted">
-                        {{ mainModelStatus }}
-                      </p>
-                    </template>
-                  </StudioSelect>
-                  <StudioSelect
-                    v-else-if="activeJoinedBot"
+                    v-if="activeJoinedBot"
                     key="mobile-joined-model"
                     aria-label="Bot 模型选择"
                     variant="icon"
@@ -1791,6 +1644,14 @@ onBeforeUnmount(() => {
                         @open-models="openModels"
                         @update:model-value="changeJoinedBotReasoningEffort"
                       />
+                      <p v-if="modelError" class="mx-2 mb-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200">
+                        {{ modelError }}
+                      </p>
+                    </template>
+                    <template v-if="modelError" #menu-header>
+                      <p class="mx-2 mb-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200">
+                        {{ modelError }}
+                      </p>
                     </template>
                   </StudioSelect>
                   <button
@@ -1806,7 +1667,7 @@ onBeforeUnmount(() => {
                     v-else
                     type="button"
                     class="dsb-send dsb-send--mobile"
-                    :aria-label="showSendModeToggle ? (sendMode === 'steer' ? '插话发送' : '排队发送') : '发送消息'"
+                    :aria-label="supportsQueueWhileRunning ? '排队发送' : '发送消息'"
                     :disabled="!canSendToCurrent || (!draftText.trim() && attachments.length === 0)"
                     @click="submitMessage()"
                   >
@@ -1956,37 +1817,6 @@ onBeforeUnmount(() => {
       <div class="bt-panel-body">
         <template v-if="selectedBotKey === 'main'">
           <MaisBotDefaultModelCard v-if="mainDefaultModelEndpoint" :endpoint="mainDefaultModelEndpoint" />
-          <div v-else-if="legacyMainChat && (store.currentUser || store.maisBotModelConfig)" class="bt-panel-sec">
-            <div class="bt-panel-label flex items-center justify-between">
-              模型
-              <button type="button" class="mobile-tap" aria-label="刷新 Mais Bot 模型"
-                :disabled="store.maisBotModelLoading || store.maisBotModelSaving" @click="store.refreshMaisBotModelConfig()">
-                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
-              </button>
-            </div>
-            <div class="bt-panel-card">
-              <StudioSelect
-                aria-label="Mais Bot 详情模型选择"
-                :model-value="mainModelSelector.selected"
-                :options="mainModelSelector.options"
-                :disabled="store.maisBotModelSaving || store.maisBotModelLoading || isCurrentRunning || mainModelSelector.disabled"
-                @update:model-value="changeMainModel"
-              />
-              <div class="mt-3 border-t border-studio-border/60 pt-2.5">
-                <ReasoningEffortSlider
-                  :model-value="mainReasoningEffort"
-                  :disabled="mainModelDisabled"
-                  compact
-                  @update:model-value="changeMainReasoningEffort"
-                />
-              </div>
-              <div v-if="maisBotSelectedModelProvider" class="bt-panel-card-sub">
-                {{ maisBotSelectedModelProvider }}
-              </div>
-              <p v-if="mainModelSelector.pending" class="bt-panel-card-sub" role="status">原会话将在下次对话时恢复</p>
-              <p v-if="modelError || store.maisBotModelError" class="dsb-composer-error" style="margin: 6px 0 0;">{{ modelError || store.maisBotModelError }}</p>
-            </div>
-          </div>
 
           <div class="bt-panel-sec">
             <div class="bt-panel-label">团队概览</div>
@@ -3207,7 +3037,6 @@ onBeforeUnmount(() => {
   max-width: min(748px, 100%);
 }
 
-.bt-panel-body :deep(.mais-bot-default-model-card .dsb-composer-error),
 .dsb-composer-error {
   margin: 0 0 6px 6px;
   font-size: 12px;
@@ -3233,34 +3062,7 @@ onBeforeUnmount(() => {
 }
 
 .dsb-composer-shell[data-docked="true"] {
-  border-radius: 14px 14px 22px 22px;
-}
-
-.dsb-mode-chip {
-  flex: none;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 0.5px solid var(--bt-line-2);
-  background: transparent;
-  color: var(--bt-ink-2);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
-}
-
-.dsb-mode-chip:hover {
-  background: var(--bt-hover);
-  color: var(--bt-ink);
-}
-
-.dsb-mode-chip[data-active="true"] {
-  background: color-mix(in srgb, var(--bt-accent) 18%, transparent);
-  border-color: color-mix(in srgb, var(--bt-accent) 45%, transparent);
-  color: var(--bt-ink);
+  border-radius: 16px 16px 22px 22px;
 }
 
 .dsb-attach-rail {
@@ -3550,14 +3352,12 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
-.bt-panel-body :deep(.mais-bot-default-model-card .bt-panel-label),
 .bt-panel-label {
   font-size: 12px;
   color: var(--bt-ink-3);
   padding: 0 4px;
 }
 
-.bt-panel-body :deep(.mais-bot-default-model-card .bt-panel-card),
 .bt-panel-card {
   border-radius: 12px;
   background: var(--bt-card);
@@ -3565,7 +3365,6 @@ onBeforeUnmount(() => {
   padding: 10px 12px;
 }
 
-.bt-panel-body :deep(.mais-bot-default-model-card .bt-panel-card-sub),
 .bt-panel-card-sub {
   margin-top: 6px;
   font-size: 11.5px;

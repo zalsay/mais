@@ -6,6 +6,7 @@ import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
 import { nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
 import BotIcon from './BotIcon.vue'
 import DshComposer, { type ComposerMenuItem, type PendingAttachmentPayload } from './DshComposer.vue'
+import MaisGoalBar from './MaisGoalBar.vue'
 import StatusDot from './StatusDot.vue'
 
 const store = useHubStore()
@@ -152,7 +153,7 @@ async function commitRename(): Promise<void> {
   }
 }
 
-function selectModelFromComposer(provider: string, model: string, reasoningEffort?: import('@dsh-hub/protocol').ReasoningEffort): void {
+function selectModelFromComposer(provider: string, model: string, reasoningEffort?: import('@dsh-hub/protocol').ReasoningEffort | string): void {
   void store.selectModel(provider, model, undefined, reasoningEffort)
 }
 
@@ -218,7 +219,21 @@ async function saveEditQueue(id: string): Promise<void> {
         @click="mobileActionSheetOpen = true"
       >
         <span class="mobile-topbar__title">{{ session.title || `Session ${session.sessionId.slice(0, 8)}` }}</span>
-        <span class="mobile-topbar__sub">{{ session.serverName }} · {{ statusText(session.statusCategory) }}</span>
+        <span
+          class="mobile-topbar__sub mt-0.5"
+          :class="session.statusCategory === 'running' ? 'inline-flex items-center justify-center gap-1' : undefined"
+        >
+          <span
+            v-if="session.statusCategory === 'running'"
+            class="material-symbols-outlined shrink-0 text-[12px] text-studio-accent animate-spin"
+          >progress_activity</span>
+          <span class="truncate">
+            <template v-if="session.statusCategory === 'running'">
+              {{ statusText(session.statusCategory) }}<template v-if="session.summaryText && session.summaryText !== '运行中…'"> · {{ session.summaryText }}</template>
+            </template>
+            <template v-else>{{ session.serverName }} · {{ statusText(session.statusCategory) }}</template>
+          </span>
+        </span>
       </button>
       <div v-else class="mobile-topbar__center px-1">
         <input
@@ -283,7 +298,7 @@ async function saveEditQueue(id: string): Promise<void> {
         </div>
 
         <div class="min-w-0">
-          <div class="flex items-center gap-2">
+          <div class="flex min-w-0 items-center gap-2">
             <input
               v-if="editingTitle"
               v-model="titleDraft"
@@ -294,13 +309,34 @@ async function saveEditQueue(id: string): Promise<void> {
             />
             <h2
               v-else
-              class="text-sm font-semibold text-studio-ink truncate cursor-pointer hover:text-studio-accent"
+              class="min-w-0 text-sm font-semibold text-studio-ink truncate cursor-pointer hover:text-studio-accent"
               title="点击重命名会话"
               @click="startRename"
             >
               {{ session.title || `Session ${session.sessionId.slice(0, 8)}` }}
             </h2>
             <span
+              v-if="session.statusCategory === 'running'"
+              class="thinking-glass inline-flex min-w-0 max-w-[22rem] items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-studio-ink"
+              :title="session.summaryText || statusText(session.statusCategory)"
+            >
+              <span class="relative z-10 material-symbols-outlined shrink-0 text-[14px] text-studio-accent animate-spin">progress_activity</span>
+              <span class="relative z-10 shrink-0 text-studio-accent">{{ statusText(session.statusCategory) }}</span>
+              <span
+                v-if="session.summaryText && session.summaryText !== '运行中…'"
+                class="relative z-10 min-w-0 truncate text-studio-muted"
+              >
+                · {{ session.summaryText }}
+              </span>
+              <span
+                v-if="session.jobs.length > 0"
+                class="relative z-10 shrink-0 rounded bg-studio-bg/80 border border-studio-border px-1 font-mono text-[10px] text-studio-ink"
+              >
+                {{ session.jobs.length }} 后台
+              </span>
+            </span>
+            <span
+              v-else
               class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium shrink-0"
               :class="badgeClass(session.statusCategory)"
             >
@@ -308,7 +344,7 @@ async function saveEditQueue(id: string): Promise<void> {
               <span>{{ statusText(session.statusCategory) }}</span>
             </span>
           </div>
-          <p class="text-[11px] text-studio-muted truncate font-mono">
+          <p class="mt-1.5 text-[11px] text-studio-muted truncate font-mono">
             {{ session.serverName }}
             <template v-if="session.cwd"> · {{ session.cwd }}</template>
           </p>
@@ -356,42 +392,11 @@ async function saveEditQueue(id: string): Promise<void> {
     <!-- Scrollable Message Stream & Live Status Panel -->
     <div ref="scrollContainerEl" :inert="store.isDrawerOpen" class="mobile-scroll-hidden min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 md:px-6 md:py-5 [overflow-wrap:anywhere]">
       <div class="max-w-3xl w-full mx-auto flex flex-col gap-5">
-        <!-- Live Status / Action Card -->
-        <div>
-          <!-- Running -->
-          <div v-if="session.statusCategory === 'running'" class="thinking-glass rounded-2xl p-4 flex flex-col gap-3">
-            <div class="relative z-10 flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2">
-                <span class="material-symbols-outlined text-studio-accent animate-spin">progress_activity</span>
-                <span class="text-xs font-semibold text-studio-ink">实时执行状态</span>
-              </div>
-              <div class="flex items-center gap-2">
-                <span class="font-mono text-[11px] text-studio-accent">{{ session.stepLabel }}</span>
-                <button
-                  type="button"
-                  class="px-2.5 py-1 rounded-md border border-rose-500/40 bg-rose-500/15 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
-                  @click="store.cancelActiveSession()"
-                >
-                  中断轮次
-                </button>
-              </div>
-            </div>
-            <p class="relative z-10 text-xs text-studio-muted leading-relaxed">{{ session.summaryText }}</p>
-            <div v-if="session.jobs.length > 0" class="relative z-10 flex flex-wrap gap-1.5">
-              <span
-                v-for="job in session.jobs"
-                :key="job.id"
-                class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-studio-bg/80 border border-studio-border font-mono text-[10px] text-studio-ink"
-              >
-                <span class="w-1.5 h-1.5 rounded-full bg-studio-accent" />
-                {{ job.command || job.id }}
-              </span>
-            </div>
-          </div>
-
+        <!-- Live Action / Summary Card -->
+        <div v-if="session.pendingApproval || session.pendingQuestion || session.statusCategory === 'error' || session.statusCategory !== 'running'">
           <!-- Pending Approval -->
           <div
-            v-else-if="session.pendingApproval"
+            v-if="session.pendingApproval"
             class="agent-liquid-glass-static rounded-2xl p-4 border-amber-500/40 flex flex-col gap-3"
           >
             <div class="flex items-center justify-between gap-2">
@@ -717,6 +722,15 @@ async function saveEditQueue(id: string): Promise<void> {
     <!-- Bottom Composer + QueueDock -->
     <div :inert="store.isDrawerOpen" class="mobile-safe-bottom shrink-0 bg-transparent px-3 pb-3 pt-1.5 md:px-6 md:pb-4">
       <div class="max-w-3xl mx-auto flex flex-col gap-2.5">
+        <MaisGoalBar
+          v-if="session.goal"
+          :goal="session.goal"
+          :inset="false"
+          @edit="objective => void store.updateSessionGoal({ kind: 'edit', objective })"
+          @pause="void store.updateSessionGoal({ kind: 'pause' })"
+          @resume="void store.updateSessionGoal({ kind: 'resume' })"
+          @clear="void store.updateSessionGoal({ kind: 'clear' })"
+        />
         <!-- QueueDock -->
         <div v-if="session.queue.length > 0" class="max-md:max-h-[min(8rem,24dvh)] max-md:overflow-y-auto max-md:overscroll-contain rounded-xl border border-studio-border bg-studio-bg/85 p-2.5 flex flex-col gap-1.5">
           <div class="text-[11px] font-semibold text-studio-muted flex items-center justify-between">
