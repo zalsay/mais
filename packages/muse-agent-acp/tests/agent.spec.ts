@@ -6,13 +6,17 @@ const silentLogger = { info: () => {}, warn: () => {}, error: () => {} }
 
 function fakeConnection() {
   const updates: SessionNotification[] = []
+  let closeFn!: () => void
+  const closed = new Promise<void>(resolve => {
+    closeFn = resolve
+  })
   const connection = {
     sessionUpdate: async (notification: SessionNotification) => {
       updates.push(notification)
     },
-    closed: new Promise<void>(() => {}),
+    closed,
   } as unknown as AgentSideConnection
-  return { connection, updates }
+  return { connection, updates, close: () => closeFn() }
 }
 
 function makeAgent(queue: WakeQueue, promptTimeoutMs = 5000) {
@@ -153,6 +157,63 @@ describe('MuseAgent', () => {
     updates.length = 0
     await agent.loadSession({ sessionId: 'fresh', cwd: '', mcpServers: [] })
     expect(updates).toEqual([])
+  })
+
+  it('keeps a queued prompt across a disconnect and delivers the reply on the next connection', async () => {
+    const queue = new WakeQueue()
+    const factory = createMuseAcpAgent({
+      queue,
+      nodeId: 'muse-main',
+      displayName: '竹子 · Muse',
+      logger: silentLogger,
+      promptTimeoutMs: 5000,
+    })
+    const a = fakeConnection()
+    const agentA = factory(a.connection)
+    const sessionId = await newSession(agentA)
+    const prompted = agentA.prompt({
+      sessionId,
+      prompt: [{ type: 'text', text: 'long task' }],
+    })
+    await tick()
+    expect(queue.size).toBe(1)
+
+    // The tunnel drops mid-task: the prompt must NOT be cancelled.
+    a.close()
+    await tick()
+    expect(queue.size).toBe(1)
+
+    // The agent finishes while no connection is live: the reply buffers.
+    queue.resolve(sessionId, { text: 'done anyway', state: 'completed' })
+    await expect(prompted).resolves.toEqual({ stopReason: 'end_turn' })
+
+    // On the next connection the buffered reply is flushed out.
+    const b = fakeConnection()
+    const agentB = factory(b.connection)
+    await agentB.initialize({ protocolVersion: 1, clientCapabilities: {} })
+    await tick()
+    const chunk = b.updates.find(u => u.update.sessionUpdate === 'agent_message_chunk')
+    expect(chunk?.update).toMatchObject({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'done anyway' },
+    })
+  })
+
+  it('joins a re-sent prompt to the in-flight turn instead of duplicating it', async () => {
+    const queue = new WakeQueue()
+    const { agent } = makeAgent(queue)
+    const sessionId = await newSession(agent)
+    const first = agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'same' }] })
+    await tick()
+    const second = agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'same' }] })
+    await tick()
+    expect(queue.size).toBe(1)
+    await expect(
+      agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'different' }] }),
+    ).rejects.toThrow('already has a prompt in flight')
+    queue.resolve(sessionId, { text: 'once', state: 'completed' })
+    await expect(first).resolves.toEqual({ stopReason: 'end_turn' })
+    await expect(second).resolves.toEqual({ stopReason: 'end_turn' })
   })
 
   it('rejects modes, config options and dsh extension methods', async () => {

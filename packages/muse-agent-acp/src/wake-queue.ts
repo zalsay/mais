@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http'
 import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 
 /**
  * Local wake queue: the execution backend of the Muse ACP node now that the
@@ -35,7 +36,7 @@ interface PendingEntry extends WakeItem {
   readonly reject: (error: Error) => void
 }
 
-interface WakeReply {
+export interface WakeReply {
   readonly messageId: string
   readonly text: string
 }
@@ -46,13 +47,78 @@ export interface TranscriptEntry {
   readonly messageId?: string
 }
 
+interface PersistedEntry {
+  readonly id: string
+  readonly sessionId: string
+  readonly text: string
+  readonly enqueuedAt: number
+  readonly requiresTaskId?: boolean
+}
+
+interface PersistedState {
+  readonly entries: PersistedEntry[]
+  readonly transcripts: Array<[string, TranscriptEntry[]]>
+}
+
 export class WakeQueue {
   private readonly visibilityMs: number
+  private readonly stateFile?: string
   private readonly entries = new Map<string, PendingEntry>()
   private readonly transcripts = new Map<string, TranscriptEntry[]>()
+  /**
+   * Replies for prompts restored from disk (their ACP connection died with
+   * the old process) are routed here so the agent can still emit them on
+   * whatever connection is live now.
+   */
+  detachedReplySink?: (sessionId: string, reply: WakeReply) => void
 
-  constructor(visibilityMs = 10 * 60 * 1000) {
+  constructor(visibilityMs = 10 * 60 * 1000, stateFile?: string) {
     this.visibilityMs = visibilityMs
+    this.stateFile = stateFile
+    if (stateFile) this.restore()
+  }
+
+  private restore(): void {
+    try {
+      if (!this.stateFile || !existsSync(this.stateFile)) return
+      const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8')) as PersistedState
+      for (const [sessionId, entries] of parsed.transcripts ?? []) {
+        this.transcripts.set(sessionId, [...entries])
+      }
+      for (const entry of parsed.entries ?? []) {
+        this.entries.set(entry.sessionId, {
+          ...entry,
+          // No ACP promise survives a restart: replies go to the detached
+          // sink instead, and the item is immediately pending again.
+          onReply: (reply) => this.detachedReplySink?.(entry.sessionId, reply),
+          resolve: () => {},
+          reject: () => {},
+        })
+      }
+    } catch {
+      // A corrupt state file must never stop the node from starting.
+    }
+  }
+
+  private save(): void {
+    if (!this.stateFile) return
+    try {
+      const state: PersistedState = {
+        entries: [...this.entries.values()].map(entry => ({
+          id: entry.id,
+          sessionId: entry.sessionId,
+          text: entry.text,
+          enqueuedAt: entry.enqueuedAt,
+          requiresTaskId: entry.requiresTaskId,
+        })),
+        transcripts: [...this.transcripts.entries()],
+      }
+      const tmp = `${this.stateFile}.tmp`
+      writeFileSync(tmp, JSON.stringify(state))
+      renameSync(tmp, this.stateFile)
+    } catch {
+      // Persistence is best-effort; the in-memory queue keeps working.
+    }
   }
 
   /** Enqueue a prompt; the returned promise settles when the agent resolves it. */
@@ -89,6 +155,7 @@ export class WakeQueue {
         })
       }
     }
+    if (ready.length > 0) this.save()
     return ready
   }
 
@@ -107,6 +174,7 @@ export class WakeQueue {
     if (!entry || (taskId === undefined ? entry.requiresTaskId : entry.id !== taskId)) return false
     this.entries.delete(sessionId)
     this.recordReply(entry, resolution.text, resolution.state !== 'failed')
+    this.save()
     entry.resolve(resolution)
     return true
   }
@@ -123,6 +191,7 @@ export class WakeQueue {
     const entry = this.entries.get(sessionId)
     if (!entry) return false
     this.entries.delete(sessionId)
+    this.save()
     entry.reject(new Error('cancelled'))
     return true
   }
@@ -143,6 +212,7 @@ export class WakeQueue {
     const list = this.transcripts.get(sessionId) ?? []
     list.push(entry)
     this.transcripts.set(sessionId, list)
+    this.save()
   }
 }
 

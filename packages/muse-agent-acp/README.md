@@ -78,6 +78,7 @@ node packages/muse-agent-acp/dist/cli.js   # 默认监听 ws://127.0.0.1:9481/ac
 | `MUSE_HUB_URL` / `MUSE_HUB_API_KEY` | — | 反向注册地址与 API Key |
 | `MUSE_WAKE_HOST` / `MUSE_WAKE_PORT` | `127.0.0.1` / `9482` | 唤醒控制口（PORT=0 关闭，关了 prompt 无人执行） |
 | `MUSE_WAKE_VISIBILITY_MS` | `600000` | 取走未回填任务的可见性窗口 |
+| `MUSE_WAKE_STATE_FILE` | — | 队列落盘文件（JSON）：待办 prompt 与会话记录持久化，进程重启后恢复，回复改走当前连接发出 |
 | `MUSE_PROMPT_TIMEOUT_MS` | `1800000` | 单条 prompt 最长等待（超时丢弃待办并报错） |
 
 ## 开发

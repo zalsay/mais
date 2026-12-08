@@ -25,6 +25,8 @@ export interface MuseNodeConfig {
   wakePort?: number
   /** How long a fetched prompt stays invisible before it is offered again (default 10 min). */
   wakeVisibilityMs?: number
+  /** Persist pending prompts + transcripts to this JSON file so they survive process restarts. */
+  wakeStateFile?: string
   /** Max wait per prompt (default 30 min). */
   promptTimeoutMs?: number
   /** Reverse tunnel reconnect backoff bounds (defaults 1000 / 30000). */
@@ -46,6 +48,7 @@ export interface ResolvedMuseNodeConfig {
   readonly wakeHost: string
   readonly wakePort: number
   readonly wakeVisibilityMs: number
+  readonly wakeStateFile?: string
   readonly promptTimeoutMs: number
   readonly reconnectMinMs: number
   readonly reconnectMaxMs: number
@@ -73,6 +76,7 @@ export function resolveMuseNodeConfig(raw: MuseNodeConfig): ResolvedMuseNodeConf
     wakeHost: raw.wakeHost?.trim() || '127.0.0.1',
     wakePort: raw.wakePort ?? 9482,
     wakeVisibilityMs: Math.max(1000, raw.wakeVisibilityMs ?? 10 * 60 * 1000),
+    wakeStateFile: raw.wakeStateFile?.trim() || undefined,
     promptTimeoutMs: Math.max(1000, raw.promptTimeoutMs ?? 30 * 60 * 1000),
     reconnectMinMs: Math.max(200, raw.reconnectMinMs ?? 1000),
     reconnectMaxMs: Math.max(1000, raw.reconnectMaxMs ?? 30000),
@@ -110,6 +114,7 @@ export function museNodeConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Mus
     wakeHost: env['MUSE_WAKE_HOST'],
     wakePort: parseNumber(env['MUSE_WAKE_PORT']),
     wakeVisibilityMs: parseNumber(env['MUSE_WAKE_VISIBILITY_MS']),
+    wakeStateFile: env['MUSE_WAKE_STATE_FILE'],
     promptTimeoutMs: parseNumber(env['MUSE_PROMPT_TIMEOUT_MS']),
     reconnectMinMs: parseNumber(env['MUSE_RECONNECT_MIN_MS']),
     reconnectMaxMs: parseNumber(env['MUSE_RECONNECT_MAX_MS']),

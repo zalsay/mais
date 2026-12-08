@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { startWakeControlServer, WakeQueue } from '@dsh-hub/muse-agent-acp'
 
 describe('WakeQueue', () => {
@@ -40,6 +43,35 @@ describe('WakeQueue', () => {
       { role: 'agent', text: 'answer', messageId: expect.any(String) },
     ])
     expect(queue.sessionIds()).toEqual(['s1'])
+  })
+  it('persists pending prompts and transcripts across restarts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wake-queue-'))
+    const stateFile = join(dir, 'state.json')
+    try {
+      const first = new WakeQueue(1000, stateFile)
+      void first.enqueue('s1', 'survive the restart')
+      const settled = first.enqueue('s2', 'finished before')
+      first.resolve('s2', { text: 'already answered', state: 'completed' })
+      await settled
+
+      // A fresh process on the same state file sees the pending prompt and
+      // the transcript; resolving it routes the reply to the detached sink.
+      const second = new WakeQueue(1000, stateFile)
+      const replies: Array<{ sessionId: string; text: string }> = []
+      second.detachedReplySink = (sessionId, reply) => {
+        replies.push({ sessionId, text: reply.text })
+      }
+      expect(second.listPending().map(item => item.text)).toEqual(['survive the restart'])
+      expect(second.transcript('s2')).toEqual([
+        { role: 'user', text: 'finished before' },
+        { role: 'agent', text: 'already answered', messageId: expect.any(String) },
+      ])
+      expect(second.resolve('s1', { text: 'late answer', state: 'completed' })).toBe(true)
+      expect(replies).toEqual([{ sessionId: 's1', text: 'late answer' }])
+      expect(second.size).toBe(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

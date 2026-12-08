@@ -26,6 +26,7 @@ import {
   type SetSessionConfigOptionResponse,
   type SetSessionModeRequest,
   type SetSessionModeResponse,
+  type SessionNotification,
   type StopReason,
 } from '@agentclientprotocol/sdk'
 import type { WakeQueue } from './wake-queue.js'
@@ -54,9 +55,12 @@ interface SessionRecord {
 }
 
 interface InflightPrompt {
+  readonly text: string
   cancelRequested: boolean
-  readonly resolve: (reason: StopReason) => void
-  readonly reject: (error: Error) => void
+  readonly waiters: Array<{
+    resolve: (reason: StopReason) => void
+    reject: (error: Error) => void
+  }>
 }
 
 const CHUNK_CHARS = 4000
@@ -98,13 +102,71 @@ export function promptBlocksToText(blocks: readonly ContentBlock[]): string {
  * Prompts land in the local wake queue; the Muse runtime's wake hook picks
  * them up, the agent does the work and posts the resolution back, and the
  * reply is streamed to the client as `agent_message_chunk` updates.
- * Disconnecting the Hub never cancels a queued prompt — the agent keeps
- * working, exactly like dsh nodes.
+ *
+ * The tunnel is treated as unreliable on purpose: a disconnect never
+ * cancels a queued prompt. Replies are emitted on whichever connection is
+ * live when they are ready (and buffered while none is), so a Hub restart
+ * or a tunnel flap mid-task costs a reconnect, not the user's message.
+ * A prompt the Hub re-sends after reconnecting joins the in-flight turn
+ * instead of starting the task twice.
  */
 export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnection) => AcpAgent {
   const promptTimeoutMs = deps.promptTimeoutMs ?? 30 * 60 * 1000
   const sessions = new Map<string, SessionRecord>()
   const inflight = new Map<string, InflightPrompt>()
+
+  // The connection replies are currently emitted on. Replaced on every new
+  // connection; cleared when it closes. Replies ready while no connection
+  // is live wait in outboundBuffer and flush on the next initialize.
+  let liveConn: AgentSideConnection | null = null
+  const outboundBuffer: Array<{ sessionId: string; update: SessionNotification['update'] }> = []
+
+  const sendUpdate = async (sessionId: string, update: SessionNotification['update']): Promise<void> => {
+    const target = liveConn
+    if (!target) {
+      outboundBuffer.push({ sessionId, update })
+      return
+    }
+    try {
+      await target.sessionUpdate({ sessionId, update })
+    } catch {
+      outboundBuffer.push({ sessionId, update })
+    }
+  }
+
+  const flushOutbound = async (): Promise<void> => {
+    while (outboundBuffer.length > 0 && liveConn) {
+      const next = outboundBuffer[0]!
+      try {
+        await liveConn.sessionUpdate(next)
+        outboundBuffer.shift()
+      } catch {
+        return
+      }
+    }
+  }
+
+  const emitReply = async (
+    sessionId: string,
+    text: string,
+    messageId: string,
+    shouldContinue: () => boolean = () => true,
+  ): Promise<void> => {
+    for (const chunk of chunkText(text)) {
+      if (!shouldContinue()) return
+      await sendUpdate(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        messageId,
+        content: { type: 'text', text: chunk },
+      })
+    }
+  }
+
+  // Prompts restored from the on-disk queue have no ACP caller left; their
+  // replies are simply emitted on the live connection like any other.
+  deps.queue.detachedReplySink = (sessionId, reply) => {
+    void emitReply(sessionId, reply.text, reply.messageId)
+  }
 
   const ensureSession = (sessionId: string, cwd?: string): SessionRecord => {
     let record = sessions.get(sessionId)
@@ -121,36 +183,29 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
   }
 
   return (conn: AgentSideConnection): AcpAgent => {
-    const ownedInflight = new Set<string>()
+    liveConn = conn
+    // `conn.closed` cannot be touched yet: the SDK calls this factory
+    // while the connection object is still being constructed.
+    queueMicrotask(() => {
+      void conn.closed.finally(() => {
+        if (liveConn === conn) liveConn = null
+        // Nothing else: queued prompts and in-flight turns survive the
+        // disconnect and deliver on the next connection (see factory docs).
+      })
+    })
 
     const settleInflight = (sessionId: string, reason: StopReason): void => {
       const entry = inflight.get(sessionId)
       if (!entry) return
       inflight.delete(sessionId)
-      ownedInflight.delete(sessionId)
-      entry.resolve(reason)
+      for (const waiter of entry.waiters) waiter.resolve(reason)
     }
 
     const rejectInflight = (sessionId: string, error: Error): void => {
       const entry = inflight.get(sessionId)
       if (!entry) return
       inflight.delete(sessionId)
-      ownedInflight.delete(sessionId)
-      entry.reject(error)
-    }
-
-    const emitText = async (sessionId: string, text: string, messageId: string, isActive: () => boolean): Promise<void> => {
-      for (const chunk of chunkText(text)) {
-        if (!isActive()) return
-        await conn.sessionUpdate({
-          sessionId,
-          update: {
-            sessionUpdate: 'agent_message_chunk',
-            messageId,
-            content: { type: 'text', text: chunk },
-          },
-        })
-      }
+      for (const waiter of entry.waiters) waiter.reject(error)
     }
 
     const runPrompt = async (sessionId: string, text: string): Promise<void> => {
@@ -169,7 +224,9 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
         let outbound = Promise.resolve()
         const resolution = await deps.queue.enqueue(sessionId, text, reply => {
           // HTTP calls may overlap; finish all accepted replies before end_turn.
-          outbound = outbound.then(() => emitText(sessionId, reply.text, reply.messageId, isActive)).catch(() => undefined)
+          outbound = outbound
+            .then(() => emitReply(sessionId, reply.text, reply.messageId, isActive))
+            .catch(() => undefined)
         })
         await outbound
         if (!isActive()) return
@@ -195,20 +252,9 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
       }
     }
 
-    queueMicrotask(() => {
-      void conn.closed.finally(() => {
-        // Transport went away: settle only this connection's prompt promises.
-        // Queued prompts are dropped too — without a client there is nobody
-        // to deliver the answer to.
-        for (const sessionId of [...ownedInflight]) {
-          deps.queue.cancel(sessionId)
-          settleInflight(sessionId, 'cancelled')
-        }
-      })
-    })
-
     return {
       async initialize(_params: InitializeRequest): Promise<InitializeResponse> {
+        void flushOutbound()
         return {
           protocolVersion: PROTOCOL_VERSION,
           agentInfo: {
@@ -299,12 +345,23 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
         if (!record) {
           throw RequestError.invalidParams(undefined, `Unknown session: ${params.sessionId}`)
         }
-        if (inflight.has(params.sessionId)) {
-          throw RequestError.invalidParams(undefined, `Session ${params.sessionId} already has a prompt in flight`)
-        }
         const text = promptBlocksToText(params.prompt)
         if (!text.trim()) {
           throw RequestError.invalidParams(undefined, 'Prompt contains no supported content blocks')
+        }
+        const existing = inflight.get(params.sessionId)
+        if (existing) {
+          // A re-send of the same prompt after a reconnect joins the
+          // in-flight turn; a different prompt while busy is an error.
+          if (existing.text !== text) {
+            throw RequestError.invalidParams(undefined, `Session ${params.sessionId} already has a prompt in flight`)
+          }
+          return new Promise<PromptResponse>((resolve, reject) => {
+            existing.waiters.push({
+              resolve: stopReason => resolve({ stopReason }),
+              reject,
+            })
+          })
         }
         if (!record.title) {
           record.title = text.replace(/\s+/g, ' ').trim().slice(0, 60) || null
@@ -319,11 +376,10 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
 
         return new Promise<PromptResponse>((resolve, reject) => {
           inflight.set(params.sessionId, {
+            text,
             cancelRequested: false,
-            resolve: stopReason => resolve({ stopReason }),
-            reject,
+            waiters: [{ resolve: stopReason => resolve({ stopReason }), reject }],
           })
-          ownedInflight.add(params.sessionId)
           void runPrompt(params.sessionId, text)
         })
       },
