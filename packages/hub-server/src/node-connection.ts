@@ -284,24 +284,35 @@ export class AcpNodeConnection {
           return { ok: true, value: { presets: [] } }
         case 'session.list': {
           const res = await this.listSessions({})
-          return {
-            ok: true,
-            value: {
-              items: res.sessions.map(s => {
-                const updatedAt = s.updatedAt ? Date.parse(s.updatedAt) : Date.now()
-                this.pureAcp.recordSessionMeta(s.sessionId, { cwd: s.cwd, title: s.title, updatedAt })
-                const title = s.title ?? this.pureAcp.getTitle(s.sessionId)
-                return {
-                  sessionId: s.sessionId,
-                  updatedAt,
-                  running: this.isPureAcpSessionRunning(s.sessionId),
-                  blank: false,
-                  cwd: s.cwd,
-                  projections: title ? { asOfSeq: 0, values: { title } } : undefined,
-                }
-              }),
-            },
+          const items = res.sessions.map(s => {
+            const updatedAt = s.updatedAt ? Date.parse(s.updatedAt) : Date.now()
+            this.pureAcp.recordSessionMeta(s.sessionId, { cwd: s.cwd, title: s.title, updatedAt })
+            const title = s.title ?? this.pureAcp.getTitle(s.sessionId)
+            return {
+              sessionId: s.sessionId,
+              updatedAt,
+              running: this.isPureAcpSessionRunning(s.sessionId),
+              blank: false,
+              cwd: s.cwd,
+              projections: title ? { asOfSeq: 0, values: { title } } : undefined,
+            }
+          })
+          // Sessions the Hub knows only from node-pushed updates (e.g. a
+          // node's proactive-message session) are surfaced too, so pushed
+          // messages are discoverable even if the node's list omits them.
+          const listed = new Set(items.map(item => item.sessionId))
+          for (const known of this.pureAcp.listKnownSessions()) {
+            if (listed.has(known.sessionId)) continue
+            items.push({
+              sessionId: known.sessionId,
+              updatedAt: known.updatedAt,
+              running: this.isPureAcpSessionRunning(known.sessionId),
+              blank: false,
+              cwd: known.cwd ?? '',
+              projections: known.title ? { asOfSeq: 0, values: { title: known.title } } : undefined,
+            })
           }
+          return { ok: true, value: { items } }
         }
         case 'session.create': {
           const cwd = typeof p['cwd'] === 'string' && p['cwd'].trim() ? p['cwd'] : process.cwd()

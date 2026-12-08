@@ -117,4 +117,53 @@ describe('wake control server', () => {
       await server.close()
     }
   })
+
+  it('posts proactive messages into a dedicated persisted session', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'muse-wake-proactive-'))
+    const stateFile = join(dir, 'wake-state.json')
+    const queue = new WakeQueue(60_000, stateFile)
+    const emitted: Array<{ sessionId: string; text: string }> = []
+    queue.onProactive = (sessionId, text) => { emitted.push({ sessionId, text }) }
+
+    const sessionId = queue.postProactive('heads up')
+    expect(sessionId).toBe(queue.proactiveSession)
+    expect(queue.ensureProactiveSession()).toBe(sessionId)
+    expect(emitted).toEqual([{ sessionId, text: 'heads up' }])
+    expect(queue.transcript(sessionId)).toEqual([{ role: 'agent', text: 'heads up' }])
+
+    const revived = new WakeQueue(60_000, stateFile)
+    expect(revived.proactiveSession).toBe(sessionId)
+    expect(revived.transcript(sessionId)).toEqual([{ role: 'agent', text: 'heads up' }])
+
+    queue.postProactive('second')
+    expect(queue.transcript(sessionId)).toHaveLength(2)
+  })
+
+  it('serves POST /proactive on the control server', async () => {
+    const queue = new WakeQueue()
+    const seen: string[] = []
+    queue.onProactive = (_sessionId, text) => { seen.push(text) }
+    const server = await startWakeControlServer(queue, '127.0.0.1', 0)
+    try {
+      const base = `http://127.0.0.1:${server.port}`
+      const bad = await fetch(`${base}/proactive`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      expect(bad.status).toBe(400)
+      const ok = await fetch(`${base}/proactive`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'sync this' }),
+      })
+      expect(ok.status).toBe(200)
+      const body = await ok.json() as { ok: boolean; sessionId: string }
+      expect(body.ok).toBe(true)
+      expect(body.sessionId).toBe(queue.proactiveSession)
+      expect(seen).toEqual(['sync this'])
+    } finally {
+      await server.close()
+    }
+  })
 })

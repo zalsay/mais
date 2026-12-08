@@ -28,6 +28,7 @@
 | `GET /pending` | 取待办 prompt（取走即进入可见性窗口） |
 | `POST /resolve` | `{ sessionId, taskId?, text, state? }` 发出消息或结束本轮，`state` ∈ `in-progress` / `completed` / `input-required` / `failed` |
 | `GET /healthz` | `{ status, pending }` |
+| `POST /proactive` | `{ text }` 主动消息：写入专属的「主动消息」会话并立即经隧道发出（断线时先落盘、重连后补发），不需要任何待办 prompt |
 
 多条回复使用 `/pending` 返回的同一个待办 `id` 作为 `taskId`：
 

@@ -58,6 +58,7 @@ interface PersistedEntry {
 interface PersistedState {
   readonly entries: PersistedEntry[]
   readonly transcripts: Array<[string, TranscriptEntry[]]>
+  readonly proactiveSessionId?: string
 }
 
 export class WakeQueue {
@@ -71,6 +72,12 @@ export class WakeQueue {
    * whatever connection is live now.
    */
   detachedReplySink?: (sessionId: string, reply: WakeReply) => void
+  /**
+   * Proactive messages the node itself initiates (see postProactive) are
+   * routed here so the agent can emit them on the live connection.
+   */
+  onProactive?: (sessionId: string, text: string) => void
+  private proactiveSessionId?: string
 
   constructor(visibilityMs = 10 * 60 * 1000, stateFile?: string) {
     this.visibilityMs = visibilityMs
@@ -82,6 +89,9 @@ export class WakeQueue {
     try {
       if (!this.stateFile || !existsSync(this.stateFile)) return
       const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8')) as PersistedState
+      if (typeof parsed.proactiveSessionId === 'string' && parsed.proactiveSessionId) {
+        this.proactiveSessionId = parsed.proactiveSessionId
+      }
       for (const [sessionId, entries] of parsed.transcripts ?? []) {
         this.transcripts.set(sessionId, [...entries])
       }
@@ -112,6 +122,7 @@ export class WakeQueue {
           requiresTaskId: entry.requiresTaskId,
         })),
         transcripts: [...this.transcripts.entries()],
+        proactiveSessionId: this.proactiveSessionId,
       }
       const tmp = `${this.stateFile}.tmp`
       writeFileSync(tmp, JSON.stringify(state))
@@ -119,6 +130,39 @@ export class WakeQueue {
     } catch {
       // Persistence is best-effort; the in-memory queue keeps working.
     }
+  }
+
+  /**
+   * The dedicated session this node speaks in unprompted. Created once and
+   * persisted, so proactive messages accumulate in one place and the Hub
+   * can list and replay the session like any other.
+   */
+  ensureProactiveSession(): string {
+    if (!this.proactiveSessionId) {
+      this.proactiveSessionId = randomUUID()
+      if (!this.transcripts.has(this.proactiveSessionId)) {
+        this.transcripts.set(this.proactiveSessionId, [])
+      }
+      this.save()
+    }
+    return this.proactiveSessionId
+  }
+
+  get proactiveSession(): string | undefined {
+    return this.proactiveSessionId
+  }
+
+  /**
+   * Record a proactive (node-initiated) message in the dedicated session
+   * and hand it to the agent for emission. The transcript entry is saved
+   * first, so the message survives a restart even if it cannot be emitted
+   * right now; the agent buffers the emission until a connection is live.
+   */
+  postProactive(text: string): string {
+    const sessionId = this.ensureProactiveSession()
+    this.appendTranscript(sessionId, { role: 'agent', text })
+    this.onProactive?.(sessionId, text)
+    return sessionId
   }
 
   /** Enqueue a prompt; the returned promise settles when the agent resolves it. */
@@ -244,6 +288,26 @@ export function startWakeControlServer(
     }
     if (req.method === 'GET' && req.url === '/pending') {
       send(200, { items: queue.listPending() })
+      return
+    }
+    if (req.method === 'POST' && req.url === '/proactive') {
+      const chunks: Buffer[] = []
+      req.on('data', chunk => chunks.push(chunk as Buffer))
+      req.on('end', () => {
+        let parsed: { text?: unknown } | null
+        try {
+          parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof parsed
+        } catch {
+          send(400, { ok: false, error: 'invalid JSON body' })
+          return
+        }
+        if (typeof parsed?.text !== 'string' || !parsed.text.trim()) {
+          send(400, { ok: false, error: 'text is required' })
+          return
+        }
+        const sessionId = queue.postProactive(parsed.text)
+        send(200, { ok: true, sessionId })
+      })
       return
     }
     if (req.method === 'POST' && req.url === '/resolve') {

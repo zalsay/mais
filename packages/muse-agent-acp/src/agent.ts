@@ -184,7 +184,19 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
 
   // Restore the session directory once from the transcripts loaded by the queue.
   for (const sessionId of deps.queue.sessionIds()) {
-    ensureSession(sessionId)
+    const record = ensureSession(sessionId)
+    if (sessionId === deps.queue.proactiveSession) record.title = '主动消息'
+  }
+
+  // Proactive messages live in a dedicated session the node itself speaks
+  // in, created lazily on the first post so idle nodes list no extra
+  // session. The queue persists it; here it gets its title and an emission
+  // path onto the live connection (buffered while disconnected).
+  deps.queue.onProactive = (sessionId, text) => {
+    const record = ensureSession(sessionId)
+    if (!record.title) record.title = '主动消息'
+    record.updatedAt = Date.now()
+    void emitReply(sessionId, text, randomUUID())
   }
 
   return (conn: AgentSideConnection): AcpAgent => {
