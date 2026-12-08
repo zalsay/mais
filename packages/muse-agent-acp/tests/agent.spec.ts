@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { AgentSideConnection, SessionNotification } from '@agentclientprotocol/sdk'
 import { createMuseAcpAgent, promptBlocksToText, WakeQueue } from '@dsh-hub/muse-agent-acp'
 
@@ -134,6 +137,38 @@ describe('MuseAgent', () => {
       agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'anyone?' }] }),
     ).rejects.toThrow('did not settle')
     expect(queue.size).toBe(0)
+  })
+
+  it('lists transcript sessions after the agent is recreated from persisted queue state', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'muse-agent-session-list-'))
+    const stateFile = join(dir, 'wake-state.json')
+    try {
+      const firstQueue = new WakeQueue(1000, stateFile)
+      const first = makeAgent(firstQueue)
+      const sessionId = await newSession(first.agent)
+      const prompted = first.agent.prompt({
+        sessionId,
+        prompt: [{ type: 'text', text: 'persist this session' }],
+      })
+      await tick()
+      expect(firstQueue.resolve(sessionId, { text: 'persisted reply', state: 'completed' })).toBe(true)
+      await prompted
+
+      const second = makeAgent(new WakeQueue(1000, stateFile))
+      const listed = await second.agent.listSessions!({})
+      expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId])
+
+      await second.agent.loadSession!({ sessionId, cwd: process.cwd(), mcpServers: [] })
+      expect(second.updates.map(({ update }) => update)).toMatchObject([
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'persist this session' } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'persisted reply' } },
+      ])
+
+      await second.agent.closeSession!({ sessionId })
+      expect((await second.agent.listSessions!({})).sessions).toEqual([])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('replays the transcript on loadSession; unknown sessions replay nothing', async () => {

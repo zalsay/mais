@@ -182,6 +182,11 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
     return record
   }
 
+  // Restore the session directory once from the transcripts loaded by the queue.
+  for (const sessionId of deps.queue.sessionIds()) {
+    ensureSession(sessionId)
+  }
+
   return (conn: AgentSideConnection): AcpAgent => {
     liveConn = conn
     // `conn.closed` cannot be touched yet: the SDK calls this factory
