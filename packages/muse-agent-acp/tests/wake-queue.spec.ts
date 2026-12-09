@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { startWakeControlServer, WakeQueue } from '@dsh-hub/muse-agent-acp'
 
 describe('WakeQueue', () => {
@@ -41,6 +44,35 @@ describe('WakeQueue', () => {
     ])
     expect(queue.sessionIds()).toEqual(['s1'])
   })
+  it('persists pending prompts and transcripts across restarts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wake-queue-'))
+    const stateFile = join(dir, 'state.json')
+    try {
+      const first = new WakeQueue(1000, stateFile)
+      void first.enqueue('s1', 'survive the restart')
+      const settled = first.enqueue('s2', 'finished before')
+      first.resolve('s2', { text: 'already answered', state: 'completed' })
+      await settled
+
+      // A fresh process on the same state file sees the pending prompt and
+      // the transcript; resolving it routes the reply to the detached sink.
+      const second = new WakeQueue(1000, stateFile)
+      const replies: Array<{ sessionId: string; text: string }> = []
+      second.detachedReplySink = (sessionId, reply) => {
+        replies.push({ sessionId, text: reply.text })
+      }
+      expect(second.listPending().map(item => item.text)).toEqual(['survive the restart'])
+      expect(second.transcript('s2')).toEqual([
+        { role: 'user', text: 'finished before' },
+        { role: 'agent', text: 'already answered', messageId: expect.any(String) },
+      ])
+      expect(second.resolve('s1', { text: 'late answer', state: 'completed' })).toBe(true)
+      expect(replies).toEqual([{ sessionId: 's1', text: 'late answer' }])
+      expect(second.size).toBe(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('wake control server', () => {
@@ -81,6 +113,82 @@ describe('wake control server', () => {
 
       const health = (await (await fetch(`${base}/healthz`)).json()) as { status: string; pending: number }
       expect(health).toEqual({ status: 'ok', pending: 0 })
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('posts proactive messages into a dedicated persisted session', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'muse-wake-proactive-'))
+    const stateFile = join(dir, 'wake-state.json')
+    const queue = new WakeQueue(60_000, stateFile)
+    const emitted: Array<{ sessionId: string; text: string }> = []
+    queue.onProactive = (sessionId, text) => { emitted.push({ sessionId, text }) }
+
+    const sessionId = queue.postProactive('heads up')
+    expect(sessionId).toBe(queue.proactiveSession)
+    expect(queue.ensureProactiveSession()).toBe(sessionId)
+    expect(emitted).toEqual([{ sessionId, text: 'heads up' }])
+    expect(queue.transcript(sessionId)).toEqual([{ role: 'agent', text: 'heads up', proactive: true }])
+
+    const revived = new WakeQueue(60_000, stateFile)
+    expect(revived.proactiveSession).toBe(sessionId)
+    expect(revived.transcript(sessionId)).toEqual([{ role: 'agent', text: 'heads up', proactive: true }])
+
+    queue.postProactive('second')
+    expect(queue.transcript(sessionId)).toHaveLength(2)
+  })
+
+  it('tracks unacked proactive messages across restarts until emission is acknowledged', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'muse-wake-proactive-ack-'))
+    const stateFile = join(dir, 'wake-state.json')
+    try {
+      const queue = new WakeQueue(60_000, stateFile)
+      queue.postProactive('one')
+      queue.postProactive('two')
+      expect(queue.unackedProactive()).toEqual(['one', 'two'])
+      queue.ackProactive(1)
+      expect(queue.unackedProactive()).toEqual(['two'])
+
+      const revived = new WakeQueue(60_000, stateFile)
+      expect(revived.unackedProactive()).toEqual(['two'])
+      revived.ackProactive(1)
+      expect(revived.unackedProactive()).toEqual([])
+
+      // Prompt replies inside the proactive session are delivered through
+      // the prompt path, never re-emitted as proactive messages.
+      const sessionId = revived.proactiveSession!
+      void revived.enqueue(sessionId, 'a question')
+      expect(revived.resolve(sessionId, { text: 'an answer', state: 'completed' })).toBe(true)
+      expect(revived.unackedProactive()).toEqual([])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('serves POST /proactive on the control server', async () => {
+    const queue = new WakeQueue()
+    const seen: string[] = []
+    queue.onProactive = (_sessionId, text) => { seen.push(text) }
+    const server = await startWakeControlServer(queue, '127.0.0.1', 0)
+    try {
+      const base = `http://127.0.0.1:${server.port}`
+      const bad = await fetch(`${base}/proactive`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      expect(bad.status).toBe(400)
+      const ok = await fetch(`${base}/proactive`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'sync this' }),
+      })
+      expect(ok.status).toBe(200)
+      const body = await ok.json() as { ok: boolean; sessionId: string }
+      expect(body.ok).toBe(true)
+      expect(body.sessionId).toBe(queue.proactiveSession)
+      expect(seen).toEqual(['sync this'])
     } finally {
       await server.close()
     }

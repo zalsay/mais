@@ -12,7 +12,9 @@
 | `@dsh-hub/muse-agent-acp` | [`packages/muse-agent-acp`](packages/muse-agent-acp) | Muse 个人智能体（竹子）的 ACP 节点：纯 ACP 节点接入 Hub（正向监听 / 反向注册），prompt 经本地唤醒队列由智能体运行时执行 |
 | `@dsh-hub/web-ui` | [`packages/web-ui`](packages/web-ui) | 基于 Vue 3 + Tailwind CSS 的绿色极光液态玻璃多服务器统一 Web 控制台 |
 
-详细协议与 Web UI 接口契约见 [docs/protocol.md](docs/protocol.md)。
+详细协议与 Web UI 接口契约见 [docs/protocol.md](docs/protocol.md)。主 Bot 的账号隔离、DSH 原生 Web 接入与切换验收见 [部署指南](docs/mais-native-web.md)。
+
+MiniMax Code 或其他支持 ACP stdio 的 CLI 可通过 [通用 stdio 桥接](docs/acp-stdio-bridge.md)作为正向节点接入。
 
 MiniMax Code 或其他支持 ACP stdio 的 CLI 可通过 [通用 stdio 桥接](docs/acp-stdio-bridge.md)作为正向节点接入。
 
@@ -93,6 +95,14 @@ node packages/hub-server/dist/cli.js --config hub.config.json
   ]
 }
 ```
+
+#### 可选：为 RPC 响应开启 gzip
+
+如果 Mais 由 Nginx 反向代理，可使用 [RPC gzip 配置片段](docs/examples/nginx/mais-rpc-gzip.inc)，只压缩 `/api/nodes/<serverId>/rpc` 的较大 JSON 响应。阈值为 4 KiB，不改请求体、接口格式、WebSocket 或流式路由。
+
+1. 在 Nginx 的 `http` 块定义 `upstream mais_hub_upstream { server 127.0.0.1:4080; }`。如果 Nginx 在容器里，改为容器能访问的 Hub 地址。
+2. 将片段放到 Nginx 可读取的目录，并在 Mais 的 HTTPS `server` 块内 `include`。不要在 `http` 块直接加载这个片段。如果已经有匹配 RPC 的 `location`，把四条 `gzip` 指令加到现有位置，不要重复配置路由。否则确认现有的 `location ^~` 不会拦截此匹配，并将 Hub 共用的代理头、超时等配置放在 `server` 层，以便该路由继承。
+3. 备份配置，运行 `nginx -t`，通过后再 `nginx -s reload`。用同一个已登录的只读 RPC（如 `session.list`）对比 `Accept-Encoding: gzip` 与 `Accept-Encoding: identity`：足够大的响应应分别返回 gzip 和原始 JSON；解压内容应一致。
 
 ### 4. 用户账号管理（YAML）
 
