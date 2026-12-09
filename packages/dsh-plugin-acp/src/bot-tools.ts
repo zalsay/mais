@@ -9,16 +9,17 @@ export const inject = ['tools'] as const
 export interface BotToolsConfig {
   hubUrl: string
   tokenEnv?: string
+  mode?: 'shared' | 'joined'
 }
 
 export const Config: Schema<BotToolsConfig> = Schema.object({
   hubUrl: Schema.string().required().description('Mais Hub HTTPS 地址，含部署子路径'),
-  tokenEnv: Schema.string().default('MAIS_BOT_SESSION_TOKEN').description('专用 Bot 令牌的环境变量名，不是令牌本身'),
+  tokenEnv: Schema.string().default('MAIS_BOT_SESSION_TOKEN').description('工具令牌的环境变量名，不是令牌本身'),
+  mode: Schema.union(['shared', 'joined']).default('shared').description('joined 使用当前 Mais 账号的原会话列表；shared 使用外部 Bot 的共享授权'),
 })
 
 const requestIdPattern = /^[A-Za-z0-9_-]{1,80}$/
 const sharePattern = /^[A-Za-z0-9_-]{1,64}$/
-const shareParam = { type: 'string', description: 'Share ID returned by mais_list_shared_sessions.' } as const
 const output: ToolDefinition['output'] = {
   schema: { type: 'object' },
   render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) ?? '{}' }],
@@ -72,8 +73,13 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
     throw new Error('Mais 工具需要 HTTPS；仅回环地址可使用 HTTP，URL 不能包含凭证、查询或片段。')
   }
   const token = process.env[config.tokenEnv ?? 'MAIS_BOT_SESSION_TOKEN']?.trim()
-  if (!token || !/^mais_share_[a-f0-9]{64}$/.test(token)) throw new Error('未配置有效的 Mais Bot 专用令牌。')
-  const api = base.href.replace(/\/+$/, '') + '/api/bot-sessions'
+  const joined = config.mode === 'joined'
+  if (!token || (joined ? token.length < 32 : !/^mais_share_[a-f0-9]{64}$/.test(token))) {
+    throw new Error('未配置有效的 Mais Bot 专用令牌。')
+  }
+  const listTool = joined ? 'mais_list_bots' : 'mais_list_shared_sessions'
+  const shareParam = { type: 'string', description: `Share ID from ${listTool}, not a workerId or serverId.` }
+  const api = base.href.replace(/\/+$/, '') + (joined ? '/api/native-tools/bots' : '/api/bot-sessions')
 
   async function request(path: string, signal: AbortSignal, message?: { text: string; requestId: string }): Promise<object> {
     const send = message !== undefined
@@ -83,7 +89,7 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
         headers: { authorization: `Bearer ${token}`, accept: 'application/json', ...(send ? { 'content-type': 'application/json' } : {}) },
         ...(send ? { body: JSON.stringify(message) } : {}),
       })
-      if (!response.ok) {
+      if (!response.ok && !joined) {
         await response.body?.cancel().catch(() => {})
         if (response.status === 401) return { error: 'Bot 会话凭证无效。' }
         if (response.status === 403) return { error: '此会话未授权发送消息。' }
@@ -93,8 +99,11 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
         throw new Error('Mais request failed')
       }
       const value = await readJson(response)
-      if (!value || typeof value !== 'object' || Array.isArray(value)
-        || (send && (response.status !== 202 || (value as { accepted?: unknown }).accepted !== true))) throw new Error('Invalid Mais response')
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Mais response')
+      if (!response.ok && 'error' in value && typeof value.error === 'string') return value
+      if (!response.ok || (send && (response.status !== 202 || !('accepted' in value) || value.accepted !== true))) {
+        throw new Error('Invalid Mais response')
+      }
       return value
     } catch {
       if (message) throw new Error(`未确认是否已入队（请求 ID：${message.requestId}）；请查询回执，不要自动重试。`)
@@ -105,7 +114,9 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
 
   const tools = ctx.tools
   tools.register({
-    name: 'mais_list_shared_sessions', description: 'List existing Mais remote sessions explicitly shared with this Bot.',
+    name: listTool, description: joined
+      ? 'List existing remote Bot sessions explicitly joined by the current Mais account. Use shareId to read or send. Online status and send permission are separate.'
+      : 'List existing Mais remote sessions explicitly shared with this Bot.',
     parameters: parameters({}), output,
     execute: (args, exec) => { input(args, []); return request('', exec.signal) },
   })
@@ -125,7 +136,7 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
     },
   })
   tools.register({
-    name: 'mais_send_message', description: 'Only when the human explicitly asks you to send it: queue one plain-text message in the same existing shared Mais session. Requires send permission; does not create a session, approve actions or allow slash commands. Never automatically retry an unconfirmed send.',
+    name: 'mais_send_message', description: 'Only when the human explicitly asks you to send it: queue one plain-text message in the same existing shared Mais session. Requires send permission and a live connection; does not create a session, approve actions or allow slash commands. Accepted means queued, not delivered or answered. Never automatically retry an unconfirmed send.',
     parameters: parameters({ shareId: shareParam, text: { type: 'string', minLength: 1, maxLength: 4000 }, requestId: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,80}$' } }, ['shareId', 'text']), output,
     execute: (args, exec) => {
       const params = input(args, ['shareId', 'text', 'requestId'])

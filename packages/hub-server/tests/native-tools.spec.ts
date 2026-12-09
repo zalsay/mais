@@ -61,7 +61,7 @@ it('exposes owner-scoped Mais tools to the native DSH instance and rejects every
     for (const name of ['list_bots', 'list_workers', 'delegate', 'delegate_many', 'handoff', 'list_children',
       'list_tasks', 'create_task', 'update_task', 'list_schedules', 'create_schedule', 'cancel_schedule',
       'remember', 'recall', 'forget']) expect(names).toContain(name)
-    expect(names).not.toContain('send_message')
+    expect(names).toContain('send_message')
     const workerTool = list.body.result.tools.find((tool: { name: string }) => tool.name === 'list_workers')
     expect(workerTool.description).toContain('NOT a Bot')
     const call = async (token: string, name: string, args: object, id: number) => {

@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { joinedMessageInput, type SendJoinedMessage } from './bot-session-access.js'
 import type { CoordinatorConfig } from './config.js'
 import type { Coordinator, CoordinatorTools, MaisBotSummary } from './coordinator.js'
 import { registerMaisTools, workerRoster } from './mais-tools.js'
@@ -25,6 +26,8 @@ export function registerNativeToolsRoutes(app: FastifyInstance, deps: {
   readonly coordinator: Coordinator | undefined
   readonly identity: (request: FastifyRequest) => string | undefined
   readonly config: CoordinatorConfig | undefined
+  readonly sendJoinedMessage: SendJoinedMessage
+  readonly isCurrentOwner: (owner: string) => boolean
   readonly joinedBots: { list(owner: string): MaisBotSummary[] }
 }): void {
   const seen = new Map<string, { lastSeen: number }>()
@@ -57,6 +60,13 @@ export function registerNativeToolsRoutes(app: FastifyInstance, deps: {
     }
     const mcp = new McpServer({ name: 'mais-native-tools', version: '0.1.0' })
     registerMaisTools(mcp, tools, roster)
+    mcp.registerTool('send_message', {
+      description: 'Only when the user explicitly asks to send a message: queue plain text in an existing joined Bot session. Use the shareId from list_bots, not a workerId or serverId. Requires send permission and a live connection; does not delegate or create sessions. An accepted receipt means queued, not delivered or answered. Never automatically retry an unconfirmed send.',
+      inputSchema: joinedMessageInput,
+    }, async ({ shareId, text, requestId }) => {
+      const { statusCode, body } = await deps.sendJoinedMessage(owner, shareId, { text, requestId }, () => deps.isCurrentOwner(owner))
+      return { isError: statusCode !== 202, content: [{ type: 'text', text: JSON.stringify(body) }] }
+    })
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
     reply.hijack()
     reply.raw.once('close', () => void mcp.close().catch(() => {}))

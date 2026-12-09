@@ -38,7 +38,7 @@ export function registerMaisTools(mcp: McpServer, tools: CoordinatorTools, roste
     catch (error) { return { isError: true, content: [{ type: 'text' as const, text: error instanceof Error ? error.message : 'Mais 操作失败' }] } }
   }
   mcp.registerTool('list_bots', {
-    description: 'List the sessions/agents the user explicitly joined into Mais Bot. These are the user’s Bots. A worker returned by list_workers is a remote execution server, not a Bot. Read-only.',
+    description: 'List the sessions/agents the user explicitly joined into Mais Bot. These are the user’s Bots. Use the shareId with send_message to route to the original joined session, not delegate. A worker returned by list_workers is a remote execution server, not a Bot. Read-only.',
     annotations: { readOnlyHint: true },
   }, async () => resultOf(() => ({ bots: tools.listBots() })))
   mcp.registerTool('list_workers', {

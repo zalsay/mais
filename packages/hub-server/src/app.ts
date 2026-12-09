@@ -261,10 +261,13 @@ export async function buildHubApp(
     await registry.closeAll()
   })
 
-  const scheduler = coordinator?.allows('schedules') && coordination?.journal ? new MaisScheduler(coordination.journal, coordinator, ownerKey => {
+  const isCurrentOwner = (ownerKey: string) => {
     const [username, createdAt] = JSON.parse(ownerKey) as [string, string]
     return userStore.getUser(username)?.createdAt === createdAt
-  }, error => app.log.error(error, 'Mais scheduler tick failed')) : undefined
+  }
+  const scheduler = coordinator?.allows('schedules') && coordination?.journal
+    ? new MaisScheduler(coordination.journal, coordinator, isCurrentOwner, error => app.log.error(error, 'Mais scheduler tick failed'))
+    : undefined
   const webhooks = await configureMaisWebhooks(app, config, userStore, coordinator, coordination?.journal)
   app.addHook('onListen', async () => { scheduler?.start() })
   app.addHook('preClose', async () => {
@@ -325,10 +328,6 @@ export async function buildHubApp(
   })
 
   registerNativeChatRoutes(app, nativeWebIdentity, owner => nativeWeb?.runtime(owner))
-  registerNativeToolsRoutes(app, {
-    nativeWeb, coordinator, identity: nativeWebIdentity, config: config.coordinator, joinedBots,
-  })
-
   app.get('/_mais_internal/native-web', async (request, reply) => {
     void reply.header('cache-control', 'no-store')
     if (!nativeWeb?.verifyProxy(headerString(request.headers['x-mais-native-proxy']))) {
@@ -701,7 +700,14 @@ export async function buildHubApp(
 
   // ---- Unified Web UI endpoints ----
 
-  await registerBotSessionRoutes(app, config, registry, personalOwner, list => { joinedBots.list = list })
+  const { sendJoinedMessage } = await registerBotSessionRoutes(app, config, registry, personalOwner, list => { joinedBots.list = list }, (request, reply) => {
+    const owner = nativeWeb?.ownerForToolsToken(extractBearerToken(request.headers.authorization))
+    if (owner && isCurrentOwner(owner)) return owner
+    void reply.code(401).send({ error: 'unauthorized', message: 'Mais Bot 工具令牌无效。' })
+  })
+  registerNativeToolsRoutes(app, {
+    nativeWeb, coordinator, identity: nativeWebIdentity, config: config.coordinator, joinedBots, sendJoinedMessage, isCurrentOwner,
+  })
 
   app.get('/api/nodes', async (request, reply) => {
     if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return

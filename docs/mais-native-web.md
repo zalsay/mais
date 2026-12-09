@@ -37,8 +37,22 @@ Mais 工作台仍管理节点、远程 Agent、任务和派单。已配置账号
 2. 定义切换前的数据边界：对 Hub 状态库和旧 DSH home 做一致备份，从 `coordinator_main` 找到该账号绑定的主会话；不复制其他账号的会话、全局 DSH 凭据或共享缓存。把该会话及其必要的附件资产迁入新实例，保留原会话 ID 和工作目录映射。不要在源会话仍有写入时做最终拷贝，不要用新建会话代替既有历史。新账号没有历史则事先在独立实例中创建主会话，再登记 ID。启用前用原生会话 API 验证历史、附件和身份一致性。Hub 启动时拒绝与其现有账号绑定冲突的 `mainSessionId`。
 3. 把 [Mais 原生 UI bundle](../bundles/mais-native-ui/README.md) 只安装到专用 DSH profile；按该版本的 Plugin Manager 流程安装。它只添加侧栏入口，既不接管聊天也不发送消息。用户进原生 Web 后可点 **Mais Bot** 打开主会话，不强制覆盖当前选中的会话。
 4. 用 [Nginx 模板](examples/nginx/mais-native-web.inc) 配置 `/mais-dsh/<routeId>/` 和鉴权子请求。原先的公网 `/mais-dsh/` 共享实例直连必须删除，不能作为 403、503 或其他错误的 fallback。上线前验证 Hub 的内部鉴权端点无法从公网直达（包括别名及重写路径）；普通用户不能经旧设置路由获得共享 token。供运维的共享 DSH 如需保留，使用受限的独立入口。
-5. 原生会话的 Bot 工具：Hub 暴露按账号授权的 MCP 端点 `/api/native-tools/mcp`（Bearer `toolsTokenEnv`），提供 `list_bots`、`list_workers`、`list_children`、`delegate`、`delegate_many`、`handoff`、`list_tasks`、`create_task`、`update_task`、`list_schedules`、`create_schedule`、`cancel_schedule`、`remember`、`recall`、`forget`。账号的 DSH profile 追加一行 `@deepseek-ai/dsh-mcp-client`：`serverName: mais`、`transport: streamable-http`、`url` 指向该端点、`headers.Authorization` 使用同一账号的 tools token、`failOnStartupError: true`、`toolCallTimeoutMs: 900000`。工具端点按登录账号和工具令牌双重绑定，不可跨账号复用；令牌只写入该账号 profile，不进入浏览器。`list_bots` 返回用户显式加入 Mais Bot 的会话（聊天里的“我的 Bot”）；`list_workers` 只列远端执行节点（服务器），工具描述明确标注 worker 不是 Bot。未配置 `toolsTokenEnv` 的账号不会获得工具，也不会影响聊天。
+5. 主 Bot 的原生 DSH 工具：使用下文的三个已加入 Bot 工具，按账号安装到专用 preset；不要同时加载旧 `mais` MCP 条目。
 6. 若启用了后台 connector、定时触发或预设业务工具，用候选账号分别回归。Hub 后台主会话使用同一账号的 `mainSessionId` 和实例；原生 Web 不经过旧的 Hub 聊天中转。不能将依赖旧聊天周期开启的工具当成已迁移，必须在候选原生 preset 上单独配置和核验。旧工作台的远程 Agent 管理保持原样。
+
+## 主 Bot 的原生工具
+
+在账号专用的 Mais Bot `agent.cordis.yml` 中添加 [原生工具插件配置](examples/mais-native-bot-preset/agent.cordis.yml)。插件复用 `@dsh-hub/dsh-plugin-acp/bot-tools`，必须设置 `mode: joined`，并把 Hub 为该账号配置的 `toolsTokenEnv` 对应值注入 DSH 进程环境（每账号使用不同令牌）。不把令牌写到 YAML、前端或日志，不全局启用插件。
+
+从该 preset 移除 `serverName: mais` 的旧 `@deepseek-ai/dsh-mcp-client` 条目，保留其他 MCP 和主会话 ID、历史。仅重新加载该 preset（或按运维流程重启该账号自己的 DSH 实例），不新建主会话。在同一主会话的下一轮模型请求里检查下列工具已实际注入，且不再有 `mcp__mais__*`；安装配置存在并不证明当前会话已加载。旧 Hub MCP 接口留给未切换的客户端，不作为原生工具的回退。
+
+| DSH 工具 | 行为 |
+| --- | --- |
+| `mais_list_bots` | 查看账号通过工作台加入的原会话，返回 `shareId`、名称、`online` 和 `canSend`。在线状态与发送权限相互独立。 |
+| `mais_read_session` | 用 `shareId` 读取会话状态和近期纯文本；用 `shareId` 和 `requestId` 查询已有发送回执。 |
+| `mais_send_message` | 仅在用户明确要求发送时，用 `shareId` 和 `text` 给原会话入队，不修改授权、不创建会话、不派单。`accepted` 不表示对方已收到或回复；结果不明时查询回执，不自动重发。 |
+
+建议把上表的调用规则放到主 Bot 的现有提示词中，移除指向旧 Mais MCP 工具的指令。主 Bot 不使用 DSH 子 Agent 的同名 `send_message` 给已加入 Bot 发消息。以上工具通过 `/api/native-tools/bots` HTTP 路由使用原账号成员列表、授权与回执，不依赖 MCP 工具发现；首版不注册派单、任务板、计划或记忆工具。外部 Bot 原有 `shared` 模式保持不变。
 
 ## 主 Bot 默认模型
 
