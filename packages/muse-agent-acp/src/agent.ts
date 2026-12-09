@@ -190,14 +190,43 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
 
   // Proactive messages live in a dedicated session the node itself speaks
   // in, created lazily on the first post so idle nodes list no extra
-  // session. The queue persists it; here it gets its title and an emission
-  // path onto the live connection (buffered while disconnected).
-  deps.queue.onProactive = (sessionId, text) => {
-    const record = ensureSession(sessionId)
-    if (!record.title) record.title = '主动消息'
-    record.updatedAt = Date.now()
-    void emitReply(sessionId, text, randomUUID())
+  // session. Emission is acknowledged per message in the queue only after
+  // the send actually succeeded, so messages posted while disconnected —
+  // or buffered when the process died — are re-emitted on the next
+  // connection instead of being silently dropped.
+  let proactiveFlushing = false
+  const flushProactive = async (): Promise<void> => {
+    if (proactiveFlushing) return
+    const conn = liveConn
+    const sessionId = deps.queue.proactiveSession
+    if (!conn || !sessionId) return
+    proactiveFlushing = true
+    try {
+      const record = ensureSession(sessionId)
+      if (!record.title) record.title = '主动消息'
+      for (const text of deps.queue.unackedProactive()) {
+        if (liveConn !== conn) break
+        const messageId = randomUUID()
+        for (const chunk of chunkText(text)) {
+          await conn.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId,
+              content: { type: 'text', text: chunk },
+            },
+          })
+        }
+        record.updatedAt = Date.now()
+        deps.queue.ackProactive(1)
+      }
+    } catch {
+      // Unacked messages stay in the queue and retry on the next flush.
+    } finally {
+      proactiveFlushing = false
+    }
   }
+  deps.queue.onProactive = () => { void flushProactive() }
 
   return (conn: AgentSideConnection): AcpAgent => {
     liveConn = conn
@@ -272,6 +301,7 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
     return {
       async initialize(_params: InitializeRequest): Promise<InitializeResponse> {
         void flushOutbound()
+        void flushProactive()
         return {
           protocolVersion: PROTOCOL_VERSION,
           agentInfo: {

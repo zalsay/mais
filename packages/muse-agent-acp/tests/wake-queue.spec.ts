@@ -129,14 +129,41 @@ describe('wake control server', () => {
     expect(sessionId).toBe(queue.proactiveSession)
     expect(queue.ensureProactiveSession()).toBe(sessionId)
     expect(emitted).toEqual([{ sessionId, text: 'heads up' }])
-    expect(queue.transcript(sessionId)).toEqual([{ role: 'agent', text: 'heads up' }])
+    expect(queue.transcript(sessionId)).toEqual([{ role: 'agent', text: 'heads up', proactive: true }])
 
     const revived = new WakeQueue(60_000, stateFile)
     expect(revived.proactiveSession).toBe(sessionId)
-    expect(revived.transcript(sessionId)).toEqual([{ role: 'agent', text: 'heads up' }])
+    expect(revived.transcript(sessionId)).toEqual([{ role: 'agent', text: 'heads up', proactive: true }])
 
     queue.postProactive('second')
     expect(queue.transcript(sessionId)).toHaveLength(2)
+  })
+
+  it('tracks unacked proactive messages across restarts until emission is acknowledged', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'muse-wake-proactive-ack-'))
+    const stateFile = join(dir, 'wake-state.json')
+    try {
+      const queue = new WakeQueue(60_000, stateFile)
+      queue.postProactive('one')
+      queue.postProactive('two')
+      expect(queue.unackedProactive()).toEqual(['one', 'two'])
+      queue.ackProactive(1)
+      expect(queue.unackedProactive()).toEqual(['two'])
+
+      const revived = new WakeQueue(60_000, stateFile)
+      expect(revived.unackedProactive()).toEqual(['two'])
+      revived.ackProactive(1)
+      expect(revived.unackedProactive()).toEqual([])
+
+      // Prompt replies inside the proactive session are delivered through
+      // the prompt path, never re-emitted as proactive messages.
+      const sessionId = revived.proactiveSession!
+      void revived.enqueue(sessionId, 'a question')
+      expect(revived.resolve(sessionId, { text: 'an answer', state: 'completed' })).toBe(true)
+      expect(revived.unackedProactive()).toEqual([])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('serves POST /proactive on the control server', async () => {

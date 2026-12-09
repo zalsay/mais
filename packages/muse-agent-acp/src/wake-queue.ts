@@ -45,6 +45,8 @@ export interface TranscriptEntry {
   readonly role: 'user' | 'agent'
   readonly text: string
   readonly messageId?: string
+  /** Set only for messages posted via postProactive (not prompt replies). */
+  readonly proactive?: boolean
 }
 
 interface PersistedEntry {
@@ -59,6 +61,7 @@ interface PersistedState {
   readonly entries: PersistedEntry[]
   readonly transcripts: Array<[string, TranscriptEntry[]]>
   readonly proactiveSessionId?: string
+  readonly proactiveAcked?: number
 }
 
 export class WakeQueue {
@@ -78,6 +81,7 @@ export class WakeQueue {
    */
   onProactive?: (sessionId: string, text: string) => void
   private proactiveSessionId?: string
+  private proactiveAcked = 0
 
   constructor(visibilityMs = 10 * 60 * 1000, stateFile?: string) {
     this.visibilityMs = visibilityMs
@@ -91,6 +95,9 @@ export class WakeQueue {
       const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8')) as PersistedState
       if (typeof parsed.proactiveSessionId === 'string' && parsed.proactiveSessionId) {
         this.proactiveSessionId = parsed.proactiveSessionId
+      }
+      if (typeof parsed.proactiveAcked === 'number' && parsed.proactiveAcked > 0) {
+        this.proactiveAcked = parsed.proactiveAcked
       }
       for (const [sessionId, entries] of parsed.transcripts ?? []) {
         this.transcripts.set(sessionId, [...entries])
@@ -123,6 +130,7 @@ export class WakeQueue {
         })),
         transcripts: [...this.transcripts.entries()],
         proactiveSessionId: this.proactiveSessionId,
+        proactiveAcked: this.proactiveAcked,
       }
       const tmp = `${this.stateFile}.tmp`
       writeFileSync(tmp, JSON.stringify(state))
@@ -160,9 +168,30 @@ export class WakeQueue {
    */
   postProactive(text: string): string {
     const sessionId = this.ensureProactiveSession()
-    this.appendTranscript(sessionId, { role: 'agent', text })
+    this.appendTranscript(sessionId, { role: 'agent', text, proactive: true })
     this.onProactive?.(sessionId, text)
     return sessionId
+  }
+
+  /**
+   * Proactive messages recorded but not yet confirmed emitted. Emission is
+   * acknowledged per message (ackProactive) only after the agent actually
+   * sent it, so a message posted while disconnected — or lost with an
+   * in-memory buffer in a process restart — is re-emitted on the next
+   * connection instead of being silently dropped.
+   */
+  unackedProactive(): string[] {
+    if (!this.proactiveSessionId) return []
+    const agentTexts = (this.transcripts.get(this.proactiveSessionId) ?? [])
+      .filter(entry => entry.role === 'agent' && entry.proactive === true)
+      .map(entry => entry.text)
+    return agentTexts.slice(this.proactiveAcked)
+  }
+
+  ackProactive(count: number): void {
+    if (count <= 0) return
+    this.proactiveAcked += count
+    this.save()
   }
 
   /** Enqueue a prompt; the returned promise settles when the agent resolves it. */
