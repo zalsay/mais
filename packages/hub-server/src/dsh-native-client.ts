@@ -11,6 +11,7 @@ export interface DshNativeClientConfig {
 export interface DshNativeModelSelection {
   readonly provider: string
   readonly model: string
+  readonly reasoningEffort?: string
 }
 
 export interface DshNativeModel extends DshNativeModelSelection {
@@ -18,10 +19,15 @@ export interface DshNativeModel extends DshNativeModelSelection {
   readonly description?: string
 }
 
+interface DshNativeModelReasoning {
+  readonly efforts: readonly { readonly id: string; readonly name: string }[]
+  readonly defaultEffort?: string
+}
+
 export interface DshNativeModelCatalog {
   readonly default?: DshNativeModelSelection
   readonly current?: DshNativeModel
-  readonly groups: readonly { readonly id: string; readonly name: string; readonly models: readonly { readonly id: string; readonly name: string; readonly description?: string; readonly reasoning?: { readonly defaultEffort?: string } }[] }[]
+  readonly groups: readonly { readonly id: string; readonly name: string; readonly models: readonly { readonly id: string; readonly name: string; readonly description?: string; readonly reasoning?: DshNativeModelReasoning }[] }[]
 }
 
 interface RpcEnvelope<T> {

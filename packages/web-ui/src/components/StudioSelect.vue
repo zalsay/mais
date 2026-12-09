@@ -23,6 +23,7 @@ const props = withDefaults(defineProps<{
   triggerClass?: string
   activeIndicator?: boolean
   optionsDisabled?: boolean
+  sliderAvailable?: boolean
   placement?: 'auto' | 'top' | 'bottom'
   align?: 'stretch' | 'left' | 'right'
   menuMinWidthClass?: string
@@ -34,6 +35,7 @@ const props = withDefaults(defineProps<{
   variant: 'field',
   icon: 'auto_awesome',
   optionsDisabled: false,
+  sliderAvailable: undefined,
   placement: 'auto',
   align: 'stretch',
   menuMinWidthClass: 'min-w-[11rem]',
@@ -46,7 +48,7 @@ const emit = defineEmits<{
 }>()
 
 const slots = useSlots()
-const hasSliderView = computed(() => Boolean(slots.slider))
+const hasSliderView = computed(() => Boolean(slots.slider) && props.sliderAvailable !== false)
 const panelThemeStyle = computed(() => serverThemeStyle(props.accentColor))
 
 const rootRef = ref<HTMLElement | null>(null)
@@ -144,6 +146,7 @@ function openMenu(): void {
 
 function openModelsView(): void {
   panelView.value = 'models'
+  triggerRef.value?.focus()
   const currentIdx = props.optionsDisabled
     ? -1
     : props.options.findIndex(opt => opt.value === props.modelValue && !opt.disabled)
@@ -201,6 +204,14 @@ function onTriggerKeydown(event: KeyboardEvent): void {
     return
   }
   if (event.key === 'Tab') {
+    if (!event.shiftKey && hasSliderView.value && panelView.value === 'slider') {
+      const control = listRef.value?.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled)')
+      if (control) {
+        event.preventDefault()
+        control.focus()
+        return
+      }
+    }
     closeMenu()
     return
   }
@@ -373,11 +384,12 @@ const menuPositionClasses = computed(() => {
       class="studio-dropdown-panel absolute z-50 flex max-h-80 flex-col overflow-hidden"
       :class="[
         menuPositionClasses,
-        hasSliderView ? 'studio-dropdown-panel--model min-w-[270px]' : undefined,
+        slots.slider ? 'studio-dropdown-panel--model' : undefined,
+        hasSliderView && align !== 'stretch' ? 'min-w-[270px]' : undefined,
       ]"
       :style="panelThemeStyle"
     >
-      <div v-if="hasSliderView && panelView === 'slider'" class="p-4">
+      <div v-if="hasSliderView && panelView === 'slider'" class="p-4" @keydown.esc.stop.prevent="closeMenu(true)">
         <slot
           name="slider"
           :open-models="openModelsView"
@@ -472,7 +484,7 @@ const menuPositionClasses = computed(() => {
         >
           <div class="mobile-sheet-handle" aria-hidden="true" />
 
-          <div v-if="hasSliderView && panelView === 'slider'" class="relative px-5 pt-2 pb-5">
+          <div v-if="hasSliderView && panelView === 'slider'" class="relative px-5 pt-2 pb-5" @keydown.esc.stop.prevent="closeMenu(true)">
             <button
               type="button"
               aria-label="关闭选项列表"

@@ -7,7 +7,11 @@ import { DshNativeClient, type DshNativeModelCatalog, type DshNativeModelSelecti
 
 const maxMessages = 50
 const maxText = 48_000
-const modelSelection = z.strictObject({ provider: z.string().min(1).max(256), model: z.string().min(1).max(256) })
+const modelSelection = z.strictObject({
+  provider: z.string().min(1).max(256),
+  model: z.string().min(1).max(256),
+  reasoningEffort: z.string().min(1).max(256).nullable().optional(),
+})
 const defaultModelNamespace = 'agent-default-model'
 const requestId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)
 const eventIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,120}$/)
@@ -423,12 +427,21 @@ export function registerNativeChatRoutes(
     ])
     const next = projections?.values?.modelSelection?.next
     const publicSelection = (selection?: DshNativeModelSelection | null) => selection
-      ? { provider: selection.provider, model: selection.model } : null
+      ? {
+          provider: selection.provider,
+          model: selection.model,
+          ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+        }
+      : null
     return {
       default: publicSelection(models.default),
       ...(next !== undefined ? { current: publicSelection(next) } : {}),
       models: models.groups.flatMap(group => group.models.map(model => ({
         provider: group.id, model: model.id, label: `${group.name} / ${model.name}`,
+        ...(model.reasoning?.efforts?.length ? { reasoning: {
+          efforts: model.reasoning.efforts.map(({ id, name }) => ({ id, name })),
+          defaultEffort: model.reasoning.defaultEffort,
+        } } : {}),
       }))),
     }
   }
@@ -442,26 +455,48 @@ export function registerNativeChatRoutes(
     finally { target.client.close() }
   })
 
-  app.put('/api/mais-bot/chat/default-model', { bodyLimit: 4096 }, async (request, reply) => {
+  const putModel = (scope: 'default' | 'session') => async (request: FastifyRequest, reply: FastifyReply) => {
     const target = bound(request, reply)
     if (!target) return reply
     const { client, runtime } = target
     try {
       if (!request.headers['content-type']?.startsWith('application/json')) return reply.code(415).send({ error: 'json_required' })
       const selection = modelSelection.safeParse(request.body)
-      if (!selection.success) return reply.code(400).send({ error: 'invalid_default_model', message: '请选择有效的默认模型。' })
-      const { provider, model } = selection.data
+      const invalidModel = scope === 'default' ? 'invalid_default_model' : 'invalid_session_model'
+      if (!selection.success) return reply.code(400).send({ error: invalidModel, message: '请选择有效的模型。' })
+      const { provider, model, reasoningEffort: requestedEffort } = selection.data
       const signal = AbortSignal.timeout(15_000)
       const catalog = await client.call<DshNativeModelCatalog>('session/modelCatalog', undefined, signal)
       const entry = catalog.groups.find(group => group.id === provider)?.models.find(item => item.id === model)
-      if (!entry) return reply.code(400).send({ error: 'invalid_default_model', message: '该模型不在专用 DSH 的可用目录中，请刷新后重试。' })
+      if (!entry) return reply.code(400).send({ error: invalidModel, message: '该模型不在专用 DSH 的可用目录中，请刷新后重试。' })
+      if (typeof requestedEffort === 'string' && !entry.reasoning?.efforts?.some(({ id }) => id === requestedEffort)) {
+        return reply.code(400).send({ error: 'invalid_reasoning_effort', message: '该模型不支持此思考深度。' })
+      }
+      if (scope === 'session') {
+        const savedEffort = catalog.default?.provider === provider && catalog.default.model === model
+          ? catalog.default.reasoningEffort : undefined
+        const reasoningEffort = requestedEffort === undefined
+          ? savedEffort ?? entry.reasoning?.defaultEffort : requestedEffort ?? undefined
+        await client.call('session/selectModel', {
+          sessionId: runtime.sessionId, provider, model,
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        }, signal)
+        // DSH persists the new default asynchronously; only confirm the session projection here.
+        const result = await modelDetails(client, runtime.sessionId, signal)
+        if (result.current?.provider === provider && result.current.model === model
+          && result.current.reasoningEffort === reasoningEffort) return result
+        throw new Error('DSH session selection was not reflected in the projection')
+      }
       const settings = await client.callDirect<{ writable: boolean; namespaces: { ns: string; revision: number }[] }>('settings/describe', {}, signal)
       const descriptor = settings.namespaces.find(item => item.ns === defaultModelNamespace)
       if (!settings.writable || !descriptor) {
         return reply.code(409).send({ error: 'default_model_read_only', message: '专用 DSH 的默认模型配置不可写。' })
       }
-      if (catalog.default?.provider !== provider || catalog.default.model !== model) {
-        const reasoningEffort = entry.reasoning?.defaultEffort
+      const sameModel = catalog.default?.provider === provider && catalog.default.model === model
+      const reasoningEffort = requestedEffort === undefined
+        ? sameModel ? catalog.default?.reasoningEffort : entry.reasoning?.defaultEffort
+        : requestedEffort ?? undefined
+      if (!sameModel || catalog.default?.reasoningEffort !== reasoningEffort) {
         await client.callDirect('settings/replace', {
           ns: defaultModelNamespace,
           section: { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) },
@@ -469,11 +504,16 @@ export function registerNativeChatRoutes(
         }, signal)
       }
       const result = await modelDetails(client, runtime.sessionId, signal)
-      if (result.default?.provider === provider && result.default.model === model) return result
+      if (result.default?.provider === provider && result.default.model === model
+        && result.default.reasoningEffort === reasoningEffort) return result
     } catch { /* A write may have committed before the response was interrupted. */ }
     finally { client.close() }
-    return reply.code(503).send({ error: 'default_model_unconfirmed', message: '未能确认默认模型是否保存，请刷新后查看。' })
-  })
+    return reply.code(503).send(scope === 'session'
+      ? { error: 'session_model_unconfirmed', message: '未能确认当前会话模型是否切换，请刷新后查看。' }
+      : { error: 'default_model_unconfirmed', message: '未能确认默认模型是否保存，请刷新后查看。' })
+  }
+  app.put('/api/mais-bot/chat/default-model', { bodyLimit: 4096 }, putModel('default'))
+  app.put('/api/mais-bot/chat/session-model', { bodyLimit: 4096 }, putModel('session'))
 
   app.get('/api/mais-bot/chat', async (request, reply) => {
     const target = bound(request, reply)

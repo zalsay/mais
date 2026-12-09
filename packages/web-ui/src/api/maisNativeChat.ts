@@ -310,26 +310,39 @@ export async function postNativeChat(
 export interface NativeModelSelection {
   readonly provider: string
   readonly model: string
+  readonly reasoningEffort?: string
 }
+
+export interface NativeDefaultModelOption extends NativeModelSelection {
+  readonly label: string
+  readonly reasoning?: {
+    readonly efforts: readonly { readonly id: string; readonly name: string }[]
+    readonly defaultEffort?: string
+  }
+}
+
+export type NativeDefaultModelUpdate = Omit<NativeModelSelection, 'reasoningEffort'> & { readonly reasoningEffort?: string | null }
 
 export interface NativeDefaultModelDetails {
   readonly default: NativeModelSelection | null
   readonly current?: NativeModelSelection | null
-  readonly models: readonly (NativeModelSelection & { readonly label: string })[]
+  readonly models: readonly NativeDefaultModelOption[]
 }
 
-export async function requestNativeDefaultModel(
-  endpoint: string, signal: AbortSignal, selection?: NativeModelSelection,
+export type NativeModelTarget = 'default-model' | 'session-model'
+
+export async function requestNativeModel(
+  endpoint: string, signal: AbortSignal, update?: { target: NativeModelTarget; selection: NativeDefaultModelUpdate },
 ): Promise<NativeDefaultModelDetails> {
-  const response = await fetch(`${endpoint}/default-model`, {
+  const response = await fetch(`${endpoint}/${update?.target ?? 'default-model'}`, {
     ...BROWSER_REQUEST, signal,
-    headers: { accept: 'application/json', ...(selection ? { 'content-type': 'application/json' } : {}) },
-    ...(selection ? { method: 'PUT', body: JSON.stringify(selection) } : {}),
+    headers: { accept: 'application/json', ...(update ? { 'content-type': 'application/json' } : {}) },
+    ...(update ? { method: 'PUT', body: JSON.stringify(update.selection) } : {}),
   })
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null)
     const message = isRecord(body) && typeof body.message === 'string' ? body.message : undefined
-    throw new Error(message || (response.status === 401 ? '登录已失效，请重新登录。' : '暂时无法读取或保存主 Bot 的默认模型。'))
+    throw new Error(message || (response.status === 401 ? '登录已失效，请重新登录。' : '暂时无法读取或更新主 Bot 的模型。'))
   }
   return response.json() as Promise<NativeDefaultModelDetails>
 }

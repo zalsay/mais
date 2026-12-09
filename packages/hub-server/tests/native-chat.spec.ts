@@ -564,15 +564,18 @@ describe('native-chat Ask-User & Approval bridge', () => {
   })
 })
 
-it('saves only the signed-in owner’s DSH default and does not switch the bound session', async () => {
+it('keeps default edits separate and switches the signed-in owner’s bound session through DSH', async () => {
   const token = 'test-native-dsh-credential-long-enough'
   const boundId = 'session-11111111-1111-4111-8111-111111111111'
   vi.stubEnv('NATIVE_CHAT_TEST_TOKEN', token)
   vi.stubEnv('NATIVE_CHAT_TEST_PROXY', 'test-private-nginx-admission-secret')
   const tmp = await mkdtemp(join(tmpdir(), 'native-default-model-'))
   const current = { provider: 'first', model: 'shared-model' }
-  let stored = { ...current }
+  let projected: typeof current & { reasoningEffort?: string } = current
+  let lastSessionSelection: unknown
+  let stored: { provider: string; model: string; reasoningEffort?: string } = { ...current, reasoningEffort: 'high' }
   let persist = true
+  let deferNativeDefault = false
   const calls: string[] = []
   const native = createServer(async (req, res) => {
     if (req.url === `/?token=${token}`) { res.writeHead(303, { 'set-cookie': 'native=authorized; Path=/' }).end(); return }
@@ -583,9 +586,21 @@ it('saves only the signed-in owner’s DSH default and does not switch the bound
     calls.push(method)
     let value: object
     if (method === 'session/modelCatalog') value = { default: stored, groups: ['first', 'second'].map(id => ({
-      id, name: id, models: [{ id: 'shared-model', name: 'Shared', reasoning: { defaultEffort: 'high' } }],
+      id, name: id, models: [
+        { id: 'shared-model', name: 'Shared', reasoning: { defaultEffort: 'high', efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }] } },
+        { id: 'plain-model', name: 'Plain' },
+      ],
     })) }
-    else if (method === 'session/projections' && args.request.sessionId === boundId) value = { values: { modelSelection: { next: current } } }
+    else if (method === 'session/projections' && args.request.sessionId === boundId) value = { values: { modelSelection: { next: projected } } }
+    else if (method === 'session/selectModel' && args.request.sessionId === boundId) {
+      lastSessionSelection = args.request
+      const { sessionId: _sessionId, ...selection } = args.request
+      if (persist) {
+        projected = selection
+        if (!deferNativeDefault) stored = selection // DSH owns updating the default after a session switch.
+      }
+      value = { selected: selection }
+    }
     else if (method === 'settings/describe') value = { writable: true, namespaces: [{ ns: 'agent-default-model', autoGenerate: false, revision: 2 }], private: 'must not leak' }
     else if (method === 'settings/replace' && args.ns === 'agent-default-model' && args.expectedRevision === 2) {
       if (persist) stored = args.section
@@ -611,7 +626,7 @@ it('saves only the signed-in owner’s DSH default and does not switch the bound
       return res.headers.get('set-cookie')!.split(';')[0]!
     }
     const owner = await login('alice'), other = await login('bob')
-    const put = (cookie: string, model: object, origin?: string) => fetch(url, { method: 'PUT',
+    const put = (cookie: string, model: object, origin?: string, target = url) => fetch(target, { method: 'PUT',
       headers: { cookie, 'content-type': 'application/json', ...(origin ? { origin } : {}) }, body: JSON.stringify(model) })
     const next = { provider: 'second', model: 'shared-model' }
     expect((await fetch(url)).status).toBe(401)
@@ -619,7 +634,13 @@ it('saves only the signed-in owner’s DSH default and does not switch the bound
     expect((await put(owner, next, 'https://other.invalid')).status).toBe(403)
     const before = await fetch(url, { headers: { cookie: owner } })
     expect(before.status, JSON.stringify(calls)).toBe(200)
-    expect(await before.json()).toMatchObject({ default: current, current })
+    expect(await before.json()).toMatchObject({
+      default: { ...current, reasoningEffort: 'high' }, current,
+      models: [{ reasoning: { defaultEffort: 'high', efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }] } }, { model: 'plain-model' }, {}, {}],
+    })
+    expect((await put(owner, { ...current, reasoningEffort: 'medium' })).status).toBe(400)
+    expect((await put(owner, { ...current, model: 'plain-model', reasoningEffort: 'high' })).status).toBe(400)
+    expect(calls).not.toContain('settings/replace')
     expect((await put(owner, { ...next, model: 'not-advertised' })).status).toBe(400)
     persist = false
     expect((await put(owner, next)).status).toBe(503)
@@ -629,8 +650,45 @@ it('saves only the signed-in owner’s DSH default and does not switch the bound
     expect(await response.json()).toMatchObject({ default: next, current })
     expect(stored).toEqual({ ...next, reasoningEffort: 'high' })
     expect(await (await fetch(url, { headers: { cookie: owner } })).json()).toMatchObject({ default: next, current })
+    persist = false
+    expect((await put(owner, { ...next, reasoningEffort: 'max' })).status).toBe(503)
+    persist = true
+    const depth = await put(owner, { ...next, reasoningEffort: 'max' })
+    expect(depth.status).toBe(200)
+    expect(await depth.json()).toMatchObject({ default: { ...next, reasoningEffort: 'max' }, current })
+    expect(stored).toEqual({ ...next, reasoningEffort: 'max' })
+    const previousWriteCount = calls.filter(call => call === 'settings/replace').length
+    expect((await put(owner, next)).status).toBe(200)
+    expect(calls.filter(call => call === 'settings/replace')).toHaveLength(previousWriteCount)
+    expect(stored.reasoningEffort).toBe('max')
+    expect((await put(owner, { ...next, reasoningEffort: null })).status).toBe(200)
+    expect(stored).toEqual(next)
     expect(calls).not.toContain('session/selectModel')
+    const sessionUrl = `${service.url}/api/mais-bot/chat/session-model`
+    expect((await put('', next, undefined, sessionUrl)).status).toBe(401)
+    expect((await put(other, next, undefined, sessionUrl)).status).toBe(404)
+    expect((await put(owner, next, 'https://other.invalid', sessionUrl)).status).toBe(403)
+    expect((await put(owner, { ...next, sessionId: 'unbound-session' }, undefined, sessionUrl)).status).toBe(400)
+    expect((await put(owner, { ...next, model: 'unknown' }, undefined, sessionUrl)).status).toBe(400)
+    expect((await put(owner, { ...next, reasoningEffort: 'medium' }, undefined, sessionUrl)).status).toBe(400)
+    expect(calls).not.toContain('session/selectModel')
+    expect((await put(owner, { ...next, reasoningEffort: 'max' })).status).toBe(200)
+    const beforeSwitch = calls.length
+    const switched = await put(owner, next, undefined, sessionUrl)
+    expect(switched.status, JSON.stringify(calls)).toBe(200)
+    const chosen = { ...next, reasoningEffort: 'max' }
+    expect(lastSessionSelection).toEqual({ ...chosen, sessionId: boundId })
+    expect(await switched.json()).toMatchObject({ default: chosen, current: chosen })
+    expect(calls.slice(beforeSwitch)).not.toContain('settings/replace')
+    deferNativeDefault = true
+    const cleared = await put(owner, { ...next, reasoningEffort: null }, undefined, sessionUrl)
+    expect(cleared.status).toBe(200)
+    expect(await cleared.json()).toMatchObject({ default: chosen, current: next })
+    expect(lastSessionSelection).toEqual({ ...next, sessionId: boundId })
+    persist = false
+    expect((await put(owner, current, undefined, sessionUrl)).status).toBe(503)
     expect(calls).not.toContain('session/create')
+    expect(calls).not.toContain('session/fork')
   } finally {
     await service?.close()
     await new Promise<void>(resolve => native.close(() => resolve()))
