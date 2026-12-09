@@ -61,6 +61,15 @@ export interface StaticForwardNodeConfig {
   readonly tags?: readonly string[]
 }
 
+/** The account tool bindings in the native DSH profile configuration. */
+interface NativeBotToolsConfig {
+  readonly accounts: readonly {
+    readonly username: string
+    readonly userCreatedAt: string
+    readonly toolsTokenEnv?: string
+  }[]
+}
+
 export interface HubServerConfig {
   readonly host: string
   readonly port: number
@@ -79,6 +88,7 @@ export interface HubServerConfig {
   /** Optional path to built @dsh-hub/web-ui dist directory for serving the SPA. */
   readonly webDistDir?: string
   readonly coordinator?: CoordinatorConfig
+  readonly nativeWeb?: NativeBotToolsConfig
   readonly botSessionAccess: readonly BotSessionAccess[]
   readonly botDispatchLedgerFile?: string
   /** Optional JSON file path for persisting dynamically added/removed forward and trusted nodes. */
@@ -106,6 +116,7 @@ export interface RawHubConfigFile {
   reconnectMaxMs?: number
   webDistDir?: string
   coordinator?: CoordinatorConfig
+  nativeWeb?: NativeBotToolsConfig
   botSessionAccess?: BotSessionAccess[]
   botDispatchLedgerFile?: string
   nodesFile?: string
@@ -150,6 +161,7 @@ export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
     reconnectMaxMs: Math.max(1000, raw.reconnectMaxMs ?? 30000),
     webDistDir: raw.webDistDir,
     coordinator: raw.coordinator,
+    nativeWeb: raw.nativeWeb,
     botSessionAccess: raw.botSessionAccess ?? [],
     botDispatchLedgerFile: raw.botDispatchLedgerFile,
     nodesFile: raw.nodesFile,

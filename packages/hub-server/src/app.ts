@@ -12,6 +12,7 @@ import {
   MAIS_TASK_STATUSES,
   NODE_HEADERS,
   REASONING_EFFORT_LEVELS,
+  sha256Hex,
   verifyTokenAgainstDigests,
   type CoordinatorEvent,
   type DshRespondExtParams,
@@ -235,6 +236,30 @@ export async function buildHubApp(
   readonly userStore: UserStore
   readonly apiKeyStore: ApiKeyStore
 }> {
+  const nativeToolDigests: TokenDigestEntry[] = []
+  const nativeAccounts = z.array(z.object({
+    username: z.string().min(1),
+    userCreatedAt: z.iso.datetime(),
+    toolsTokenEnv: z.string().regex(/^[A-Za-z_][A-Za-z_0-9]*$/).optional(),
+  })).parse(config.nativeWeb?.accounts ?? [])
+  const reservedToolDigests = new Set([
+    ...config.webTokenDigests.map(entry => entry.sha256.toLowerCase()),
+    ...config.apiKeyDigests.map(entry => entry.sha256.toLowerCase()),
+    ...config.nodeTokenDigests.map(entry => entry.sha256.toLowerCase()),
+    ...config.botSessionAccess.map(entry => entry.sha256.toLowerCase()),
+  ])
+  for (const account of nativeAccounts) {
+    if (!account.toolsTokenEnv) continue
+    const token = process.env[account.toolsTokenEnv]?.trim()
+    if (!token || token.length < 32) throw new Error('Mais native tool token must be at least 32 characters')
+    const id = JSON.stringify([account.username, account.userCreatedAt])
+    const sha256 = sha256Hex(token)
+    if (reservedToolDigests.has(sha256) || nativeToolDigests.some(entry => entry.id === id)) {
+      throw new Error('Mais native tools require distinct account bindings and credentials')
+    }
+    reservedToolDigests.add(sha256)
+    nativeToolDigests.push({ id, sha256 })
+  }
   const coordination = config.coordinator ? await createCoordinator(config.coordinator, registry) : undefined
   const coordinator = coordination?.coordinator
   const userStore = new UserStore(config.usersFile)
@@ -256,10 +281,13 @@ export async function buildHubApp(
     await registry.closeAll()
   })
 
-  const scheduler = coordinator?.allows('schedules') && coordination?.journal ? new MaisScheduler(coordination.journal, coordinator, ownerKey => {
+  const isCurrentOwner = (ownerKey: string) => {
     const [username, createdAt] = JSON.parse(ownerKey) as [string, string]
     return userStore.getUser(username)?.createdAt === createdAt
-  }, error => app.log.error(error, 'Mais scheduler tick failed')) : undefined
+  }
+  const scheduler = coordinator?.allows('schedules') && coordination?.journal
+    ? new MaisScheduler(coordination.journal, coordinator, isCurrentOwner, error => app.log.error(error, 'Mais scheduler tick failed'))
+    : undefined
   const webhooks = await configureMaisWebhooks(app, config, userStore, coordinator, coordination?.journal)
   app.addHook('onListen', async () => { scheduler?.start() })
   app.addHook('preClose', async () => {
@@ -746,7 +774,11 @@ export async function buildHubApp(
 
   // ---- Unified Web UI endpoints ----
 
-  await registerBotSessionRoutes(app, config, registry, personalOwner)
+  await registerBotSessionRoutes(app, config, registry, personalOwner, (request, reply) => {
+    const owner = verifyTokenAgainstDigests(extractBearerToken(request.headers.authorization), nativeToolDigests)?.id
+    if (owner && isCurrentOwner(owner)) return owner
+    void reply.code(401).send({ error: 'unauthorized', message: 'Mais Bot 工具令牌无效。' })
+  })
 
   app.get('/api/nodes', async (request, reply) => {
     if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return

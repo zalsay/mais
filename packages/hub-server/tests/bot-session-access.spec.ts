@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module'
-import { apply as mountBotTools, inject as botToolsInject } from '../../dsh-plugin-acp/src/bot-tools.js'
+import { apply as mountBotTools, Config as botToolsConfig, inject as botToolsInject } from '../../dsh-plugin-acp/src/bot-tools.js'
 import { AgentSideConnection, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import { createWebSocketMessageStream, sha256Hex } from '@dsh-hub/protocol'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -9,6 +9,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
 import { resolveHubConfig, startHubServer } from '../src/index.js'
 import { BotDispatchLedger } from '../src/bot-dispatch-ledger.js'
+import { UserStore } from '../src/user-store.js'
 
 const writeToken = `mais_share_${'a'.repeat(64)}`
 const readToken = `mais_share_${'b'.repeat(64)}`
@@ -17,7 +18,7 @@ const paths = '/api/bot-sessions'
 const cleanups: Array<() => Promise<unknown>> = []
 afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop() })
 
-async function setup(mode: boolean | 'builtin' = false) {
+async function setup(mode: boolean | 'builtin' = false, extraConfig?: (usersFile: string) => Parameters<typeof resolveHubConfig>[0]) {
   const managed = mode === true
   const builtin = mode === 'builtin'
   const ledgerDir = await mkdtemp(join(tmpdir(), 'mais-bot-http-'))
@@ -57,15 +58,17 @@ async function setup(mode: boolean | 'builtin' = false) {
   await new Promise(resolve => wss.once('listening', resolve))
   const address = wss.address() as { port: number }
   const shared = { shareId: 'my-task', serverId: 'node-a', sessionId: 'existing', label: 'Test task' }
+  const usersFile = join(ledgerDir, 'users.yaml')
   const config = resolveHubConfig({ host: '127.0.0.1', port: 0,
     webTokens: [{ id: 'web', token: 'web-only' }],
-    ...(managed || builtin ? { usersFile: join(ledgerDir, 'users.yaml') } : {}),
+    ...(managed || builtin ? { usersFile } : {}),
     staticNodes: [{ serverId: 'node-a', url: `ws://127.0.0.1:${address.port}`, token: '' }],
     ...(!builtin ? { botDispatchLedgerFile: join(ledgerDir, 'dispatch.sqlite'), botSessionAccess: [
       { id: 'writer', sha256: sha256Hex(writeToken), sessions: [{ ...shared, canSend: true }] },
       { id: 'reader', sha256: sha256Hex(readToken), ...(managed ? { manageFromWeb: true } : {}), sessions: [{ ...shared, shareId: 'read-task' }] },
       { id: 'other', sha256: sha256Hex(otherToken), sessions: [{ ...shared, shareId: 'expired', expiresAt: '2000-01-01T00:00:00.000Z' }] },
     ] } : {}),
+    ...extraConfig?.(usersFile),
   })
   const legacyGrant = managed ? await (async () => {
     const ledger = await BotDispatchLedger.open(config.botDispatchLedgerFile!)
@@ -75,7 +78,13 @@ async function setup(mode: boolean | 'builtin' = false) {
   let hub = await startHubServer(config)
   cleanups.push(() => hub.close())
   await vi.waitFor(() => expect(hub.registry.getConnection('node-a')?.isDshNode).toBe(true))
-  return { seen, url: hub.url, legacyGrant, restart: async () => {
+  return { seen, url: hub.url, legacyGrant, disconnectNode: async () => {
+    await new Promise<void>((resolve, reject) => {
+      wss.close(error => error ? reject(error) : resolve())
+      for (const socket of wss.clients) socket.terminate()
+    })
+    await vi.waitFor(() => expect(hub.registry.getConnection('node-a')).toBeUndefined())
+  }, restart: async () => {
     await hub.close()
     hub = await startHubServer(config)
     await vi.waitFor(() => expect(hub.registry.getConnection('node-a')?.isDshNode).toBe(true))
@@ -123,8 +132,7 @@ it('returns recent plain-text history and queues only to the bound existing sess
 })
 
 
-it('executes the three tools through the native DSH registry, Hub and ACP without starting a new session', async () => {
-  const { seen, url } = await setup()
+async function mountNativeTools(url: string, token: string, mode: 'joined' | 'shared' = 'shared') {
   const requireFromPlugin = createRequire(new URL('../../dsh-plugin-acp/package.json', import.meta.url))
   const toolsPath = requireFromPlugin.resolve('@deepseek-ai/dsh-tools')
   const requireFromTools = createRequire(toolsPath)
@@ -135,22 +143,28 @@ it('executes the three tools through the native DSH registry, Hub and ACP withou
   cleanups.push(() => ctx.fiber.dispose())
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  vi.stubEnv('MAIS_TEST_NATIVE_TOKEN', writeToken)
-  try {
-    const plugin = await ctx.plugin({ inject: botToolsInject, apply: mountBotTools }, { hubUrl: url, tokenEnv: 'MAIS_TEST_NATIVE_TOKEN' })
-    const invoke = async (name: string, args: object) => {
-      const result = await (ctx.get('tools') as { execute(input: unknown): Promise<{ isError?: boolean; content: Array<{ text: string }> }> }).execute({ name, arguments: args, callId: name, signal: new AbortController().signal })
-      expect(result.isError).not.toBe(true)
-      return JSON.parse(result.content[0].text)
-    }
-    expect((await invoke('mais_list_shared_sessions', {})).sessions[0].shareId).toBe('my-task')
-    expect((await invoke('mais_read_session', { shareId: 'my-task' })).messages.at(-1).text).toBe('answer')
-    expect(await invoke('mais_send_message', { shareId: 'my-task', text: 'from native DSH' })).toMatchObject({ accepted: true })
-    expect(seen.at(-1)).toEqual({ method: 'session.prompt', payload: { sessionId: 'existing', mode: 'queue', content: [{ type: 'text', text: 'from native DSH' }] } })
-    await plugin.dispose()
-    expect(ctx.tools.get('mais_send_message')).toBeUndefined()
-  } finally { vi.unstubAllEnvs() }
+  vi.stubEnv('MAIS_TEST_NATIVE_TOKEN', token)
+  cleanups.push(async () => { vi.unstubAllEnvs() })
+  const plugin = await ctx.plugin({ inject: botToolsInject, Config: botToolsConfig, apply: mountBotTools }, { hubUrl: url, tokenEnv: 'MAIS_TEST_NATIVE_TOKEN', mode })
+  const invoke = async (name: string, args: object) => {
+    const result = await ctx.tools.execute({ name, arguments: args, callId: name, signal: new AbortController().signal })
+    expect(result.isError).not.toBe(true)
+    return JSON.parse(result.content[0].text)
+  }
+  return { ctx, plugin, invoke }
+}
+
+it('executes the three tools through the native DSH registry, Hub and ACP without starting a new session', async () => {
+  const { seen, url } = await setup()
+  const { ctx, plugin, invoke } = await mountNativeTools(url, writeToken)
+  expect((await invoke('mais_list_shared_sessions', {})).sessions[0].shareId).toBe('my-task')
+  expect((await invoke('mais_read_session', { shareId: 'my-task' })).messages.at(-1).text).toBe('answer')
+  expect(await invoke('mais_send_message', { shareId: 'my-task', text: 'from native DSH' })).toMatchObject({ accepted: true })
+  expect(seen.at(-1)).toEqual({ method: 'session.prompt', payload: { sessionId: 'existing', mode: 'queue', content: [{ type: 'text', text: 'from native DSH' }] } })
+  await plugin.dispose()
+  expect(ctx.tools.get('mais_send_message')).toBeUndefined()
 })
+
 
 
 it('deduplicates concurrent sends, returns saved receipts after restart and rejects ID reuse', async () => {
@@ -287,4 +301,65 @@ it('joins the built-in Mais Bot with only a personal account, isolates members, 
     ],
   })
   expect(await (await request(mentionUrl, freshAdminToken)).json()).toEqual({ items: [] })
+})
+
+it('serves only joined Bot list, read and send to native tools without MCP or a coordinator', async () => {
+  const alice = { username: 'native-alice', password: 'test-password' }
+  const bob = { username: 'native-bob', password: 'test-password' }
+  const tokens = { ALICE: 'x'.repeat(48), BOB: 'y'.repeat(48), STALE: 'z'.repeat(48) }
+  for (const [key, value] of Object.entries(tokens)) vi.stubEnv(`JOINED_NATIVE_${key}`, value)
+  cleanups.push(async () => { vi.unstubAllEnvs() })
+  const { url, request, seen, disconnectNode } = await setup('builtin', usersFile => {
+    const users = new UserStore(usersFile)
+    const accounts = ([[alice, 'ALICE'], [bob, 'BOB']] as const).map(([user, key]) => {
+      return { username: user.username, userCreatedAt: users.createUser({ ...user, role: 'admin' }).createdAt,
+        toolsTokenEnv: `JOINED_NATIVE_${key}` }
+    })
+    accounts.push({ username: alice.username, userCreatedAt: '2000-01-01T00:00:00.000Z', toolsTokenEnv: 'JOINED_NATIVE_STALE' })
+    return { nativeWeb: { accounts } }
+  })
+  const { token } = await (await request('/api/auth/login', undefined, alice)).json() as { token: string }
+  const target = { serverId: 'node-a', sessionId: 'existing' }
+  const roster = '/api/mais-bot/session-access'
+  expect((await request(roster, tokens.ALICE, target)).status).toBe(401)
+  const joined = await request(roster, token, target)
+  expect(joined.status).toBe(200)
+  const { shareId } = await joined.json() as { shareId: string }
+  const path = '/api/native-tools/bots'
+  const remote = `${path}/${shareId}`
+  const msg = { text: 'original session only', requestId: 'native-http-1' }
+  const receipt = `${remote}/messages/${msg.requestId}`
+  expect((await request(path)).status).toBe(401)
+  expect((await request(path, token)).status).toBe(401)
+  expect((await request(path, tokens.STALE)).status).toBe(401)
+  expect((await request(path, 'web-only')).status).toBe(401)
+  expect((await request('/api/native-tools/mcp', tokens.ALICE, {})).status).toBe(404)
+  expect(await (await request(path, tokens.BOB)).json()).toEqual({ bots: [] })
+  expect(await (await request(path, tokens.ALICE)).json()).toEqual({ bots: [{ shareId, label: expect.any(String), online: true, canSend: true }] })
+  expect((await request(remote, tokens.BOB)).status).toBe(404)
+  expect((await request(`${remote}/messages`, tokens.BOB, msg)).status).toBe(404)
+  expect((await request(`${remote}/messages`, tokens.ALICE, { ...msg, text: '/reset' })).status).toBe(400)
+  const { ctx, plugin, invoke } = await mountNativeTools(url, tokens.ALICE, 'joined')
+  expect(ctx.tools.get('mcp__mais__send_message')).toBeUndefined()
+  expect(ctx.tools.get('mais_delegate')).toBeUndefined()
+  expect(ctx.tools.get('mais_list_shared_sessions')).toBeUndefined()
+  expect(await invoke('mais_list_bots', {})).toEqual({ bots: [{ shareId, label: expect.any(String), online: true, canSend: true }] })
+  expect(await invoke('mais_read_session', { shareId, limit: 7 })).toMatchObject({
+    running: true, messages: [{ role: 'user', text: 'hello' }, { role: 'assistant', text: 'answer' }],
+  })
+  expect(await invoke('mais_send_message', { shareId, ...msg })).toMatchObject({ shareId, requestId: msg.requestId, accepted: true })
+  expect(await invoke('mais_read_session', { shareId, requestId: msg.requestId })).toMatchObject({ shareId, requestId: msg.requestId, status: 'accepted' })
+  expect((await request(receipt, tokens.BOB)).status).toBe(404)
+  expect((await request(`/api/mais-bot/sessions/${shareId}/messages`, token, msg)).status).toBe(202)
+  expect(seen.filter(call => call.method === 'session.prompt').map(call => call.payload)).toEqual([
+    { sessionId: 'existing', mode: 'queue', content: [{ type: 'text', text: msg.text }] },
+  ])
+  await disconnectNode()
+  expect(await invoke('mais_list_bots', {})).toMatchObject({ bots: [{ online: false, canSend: true }] })
+  expect(await invoke('mais_send_message', { shareId, ...msg, requestId: 'offline' })).toMatchObject({ error: 'node_offline' })
+  expect(seen.filter(call => call.method === 'session.prompt')).toHaveLength(1)
+  expect((await request(`${roster}/revoke`, token, target)).status).toBe(200)
+  expect((await request(receipt, tokens.ALICE)).status).toBe(404)
+  await plugin.dispose()
+  expect(ctx.tools.get('mais_send_message')).toBeUndefined()
 })

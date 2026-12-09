@@ -82,7 +82,7 @@ interface SessionRoster {
 }
 
 export async function registerBotSessionRoutes(app: FastifyInstance, config: HubServerConfig, registry: NodeRegistry,
-  authorizeOwner: OwnerAuthorizer): Promise<void> {
+  authorizeOwner: OwnerAuthorizer, authorizeToolsOwner: OwnerAuthorizer): Promise<void> {
   const bots = access.parse(config.botSessionAccess ?? [])
   if (bots.length && !config.usersFile?.trim() && config.webTokenDigests.length === 0) {
     throw new Error('Bot session access requires authentication on the Hub web/API endpoints')
@@ -182,9 +182,9 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
 
   const prefix = '/api/mais-bot'
   const managePath = `${prefix}/session-access`
-  function authorizeBuiltInRoster(request: FastifyRequest, reply: FastifyReply): SessionRoster | undefined {
+  function authorizeBuiltInRoster(request: FastifyRequest, reply: FastifyReply, authorize: OwnerAuthorizer = authorizeOwner): SessionRoster | undefined {
     void reply.header('cache-control', 'no-store')
-    const owner = authorizeOwner(request, reply)
+    const owner = authorize(request, reply)
     if (!owner) return
     if (!ledger) {
       void reply.code(503).send({ error: 'dispatch_ledger_unavailable', message: 'Mais Bot 会话存储不可用。' })
@@ -193,33 +193,45 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     return { id: `${builtinPrefix}${sha256Hex(owner)}`, sessions: [], manageFromWeb: true }
   }
 
-  app.get<{ Params: { shareId: string }; Querystring: unknown }>(`${prefix}/sessions/:shareId`, async (request, reply) => {
-    const bot = authorizeBuiltInRoster(request, reply)
-    if (!bot) return
-    const grant = findGrant(bot, request.params.shareId, reply)
-    if (!grant) return
-    return readFromGrant(bot, grant, request.query, reply, () => authorizeBuiltInRoster(request, reply)?.id === bot.id)
-  })
-
-  app.get(`${prefix}/sessions`, async (request, reply) => {
-    const bot = authorizeBuiltInRoster(request, reply)
-    if (!bot) return
-    return {
-      botId: 'mais-bot',
-      sessions: grants(bot)
+  function registerJoinedRoutes(path: string, authorize: OwnerAuthorizer, native: boolean) {
+    const roster = (request: FastifyRequest, reply: FastifyReply) => authorizeBuiltInRoster(request, reply, authorize)
+    app.get<{ Params: { shareId: string }; Querystring: unknown }>(`${path}/:shareId`, async (request, reply) => {
+      const bot = roster(request, reply)
+      if (!bot) return
+      const grant = findGrant(bot, request.params.shareId, reply)
+      if (!grant) return
+      return readFromGrant(bot, grant, request.query, reply, () => roster(request, reply)?.id === bot.id)
+    })
+    app.get(path, async (request, reply) => {
+      const bot = roster(request, reply)
+      if (!bot) return
+      const sessions = grants(bot)
         .filter(grant => active(grant) && (grant.canRead !== false || grant.canSend === true))
-        .map(serializeGrant),
-    }
-  })
-  app.post<{ Params: { shareId: string } }>(`${prefix}/sessions/:shareId/messages`, { bodyLimit: 32_000 }, async (request, reply) => {
-    const bot = authorizeBuiltInRoster(request, reply)
-    if (!bot) return
-    const parsedShare = shareId.safeParse(request.params.shareId)
-    if (!parsedShare.success) return reply.code(400).send({ error: 'invalid_share_id' })
-    const grant = grants(bot).find(entry => entry.shareId === parsedShare.data && active(entry))
-    if (!grant) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话未加入 Mais Bot 或授权已过期。' })
-    return sendToGrant(bot, grant, request.body, reply, () => authorizeBuiltInRoster(request, reply)?.id === bot.id)
-  })
+        .map(serializeGrant)
+      if (native) return { bots: sessions.map(({ shareId, label, online, canSend }) => ({ shareId, label, online, canSend })) }
+      return { botId: 'mais-bot', sessions }
+    })
+    app.post<{ Params: { shareId: string } }>(`${path}/:shareId/messages`, { bodyLimit: 32_000 }, async (request, reply) => {
+      const bot = roster(request, reply)
+      if (!bot) return
+      const parsedShare = shareId.safeParse(request.params.shareId)
+      if (!parsedShare.success) return reply.code(400).send({ error: 'invalid_share_id' })
+      const grant = grants(bot).find(entry => entry.shareId === parsedShare.data && active(entry))
+      if (!grant) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话未加入 Mais Bot 或授权已过期。' })
+      return sendToGrant(bot, grant, request.body, reply, () => roster(request, reply)?.id === bot.id)
+    })
+    if (native) app.get<{ Params: { shareId: string; requestId: string } }>(`${path}/:shareId/messages/:requestId`, async (request, reply) => {
+      const bot = roster(request, reply)
+      if (!bot) return
+      const grant = findGrant(bot, request.params.shareId, reply)
+      if (!grant) return
+      return dispatchReceipt(bot, grant, request.params.requestId, reply)
+    })
+  }
+
+  registerJoinedRoutes(`${prefix}/sessions`, authorizeOwner, false)
+  registerJoinedRoutes('/api/native-tools/bots', authorizeToolsOwner, true)
+
   app.get(managePath, async (request, reply) => {
     const bot = authorizeBuiltInRoster(request, reply)
     if (!bot) return
@@ -368,16 +380,18 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     return replyForReceipt(reply, shareId, lookup.receipt)
   }
 
-  app.get<{ Params: { shareId: string; requestId: string } }>('/api/bot-sessions/:shareId/messages/:requestId', async (request, reply) => {
-    const access = grantFor(request, reply)
-    if (!access) return
-    const { bot, grant } = access
+  function dispatchReceipt(bot: SessionRoster, grant: BotSessionGrant, requestId: string, reply: FastifyReply) {
     if (grant.canRead === false && grant.canSend !== true) return reply.code(404).send({ error: 'dispatch_not_found' })
-    const { requestId } = request.params
     if (!requestIdShape.safeParse(requestId).success) return reply.code(400).send({ error: 'invalid_request_id' })
     const receipt = ledger?.read({ ...grant, botId: bot.id, requestId })
     if (!receipt) return reply.code(404).send({ error: 'dispatch_not_found' })
     return { shareId: grant.shareId, ...receipt, accepted: receipt.status === 'accepted' }
+  }
+
+  app.get<{ Params: { shareId: string; requestId: string } }>('/api/bot-sessions/:shareId/messages/:requestId', async (request, reply) => {
+    const access = grantFor(request, reply)
+    if (!access) return
+    return dispatchReceipt(access.bot, access.grant, request.params.requestId, reply)
   })
 
   app.post<{ Params: { shareId: string } }>('/api/bot-sessions/:shareId/messages', { bodyLimit: 32_000 }, async (request, reply) => {

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { apply } from '../src/bot-tools.js'
+import { apply, type BotToolsConfig } from '../src/bot-tools.js'
 
 const token = `mais_share_${'a'.repeat(64)}`
 const config = { hubUrl: 'https://mais.example/dsh-hub/', tokenEnv: 'MAIS_TEST_BOT_TOKEN' }
@@ -9,14 +9,14 @@ const exec = { signal: new AbortController().signal } as ToolRunContext
 
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals() })
 
-function mount() {
-  vi.stubEnv('MAIS_TEST_BOT_TOKEN', token)
+function mount(overrides: Partial<BotToolsConfig> = {}, credential = token) {
+  vi.stubEnv('MAIS_TEST_BOT_TOKEN', credential)
   const tools = new Map<string, ToolDefinition>()
   const context = { tools: { register(tool: ToolDefinition) {
     tools.set(tool.name, tool)
     return () => tools.delete(tool.name)
   } } } as unknown as Context
-  apply(context, config)
+  apply(context, { ...config, ...overrides })
   const execute = async (tool: string, args: unknown) => tools.get(tool)!.execute(args, exec)
   return { tools, execute }
 }
@@ -53,4 +53,30 @@ it('rejects crafted params and does not retry an unconfirmed send', async () => 
   expect(fetchMock).not.toHaveBeenCalled()
   await expect(execute('mais_send_message', { shareId: 'task', text: 'next step' })).rejects.toThrow(/不要自动重试/)
   expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+
+it('registers only the three joined Bot tools, with account-scoped HTTP and clear offline errors', async () => {
+  const credential = 'account-tools-fixture-'.repeat(3)
+  const { tools, execute } = mount({ mode: 'joined' }, credential)
+  expect([...tools.keys()]).toEqual(['mais_list_bots', 'mais_read_session', 'mais_send_message'])
+  expect(tools.get('mais_send_message')?.parameters).toMatchObject({ required: ['shareId', 'text'], additionalProperties: false })
+  const offline = { error: 'node_offline', message: '远程节点离线。' }
+  const fetchMock = vi.fn(async (_url: string, options: RequestInit) => options.method === 'POST'
+    ? Response.json(offline, { status: 503 })
+    : Response.json({}))
+  vi.stubGlobal('fetch', fetchMock)
+  await execute('mais_list_bots', {})
+  await execute('mais_read_session', { shareId: 'original' })
+  await expect(execute('mais_send_message', { shareId: 'original', text: 'status?', requestId: 'one' })).resolves.toEqual(offline)
+  await execute('mais_read_session', { shareId: 'original', requestId: 'one' })
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+    'https://mais.example/dsh-hub/api/native-tools/bots',
+    'https://mais.example/dsh-hub/api/native-tools/bots/original?limit=15',
+    'https://mais.example/dsh-hub/api/native-tools/bots/original/messages',
+    'https://mais.example/dsh-hub/api/native-tools/bots/original/messages/one',
+  ])
+  for (const [, options] of fetchMock.mock.calls) {
+    expect(new Headers(options.headers).get('authorization')).toBe(`Bearer ${credential}`)
+  }
 })
