@@ -1,0 +1,18 @@
+{
+  "botDispatchLedgerFile": "./data/mais-bot-dispatch.sqlite",
+  "botSessionAccess": [
+    {
+      "id": "mais-bot-assistant",
+      "sha256": "REPLACE_WITH_THE_64_CHARACTER_SHA256_DIGEST_OF_THE_BOT_TOKEN",
+      "sessions": [
+        {
+          "shareId": "current-work",
+          "label": "Current development session",
+          "serverId": "REPLACE_WITH_MAIS_NODE_ID",
+          "sessionId": "REPLACE_WITH_EXISTING_DSH_SESSION_ID",
+          "canSend": false
+        }
+      ]
+    }
+  ]
+}

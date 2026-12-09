@@ -1,12 +1,56 @@
 import { readFileSync } from 'node:fs'
-import { sha256Hex, type TokenDigestEntry } from '@dsh-hub/protocol'
+import { sha256Hex, type MaisBotModel, type TokenDigestEntry } from '@dsh-hub/protocol'
+
+export interface BotSessionGrant {
+  readonly shareId: string
+  readonly serverId: string
+  readonly sessionId: string
+  readonly label?: string
+  readonly alias?: string
+  readonly canRead?: boolean
+  readonly canSend?: boolean
+  readonly expiresAt?: string
+}
+
+export interface BotSessionAccess {
+  readonly id: string
+  readonly sha256: string
+  readonly manageFromWeb?: boolean
+  readonly sessions: readonly BotSessionGrant[]
+}
+
+interface MaisConnectorBase {
+  readonly id: string
+  readonly secretEnv: string
+  readonly user: string
+  readonly userCreatedAt: string
+  readonly senderAllowlist: readonly string[]
+}
+
+export type MaisWebhookConnectorConfig = MaisConnectorBase & (
+  | { readonly provider?: 'generic'; readonly replyUrl?: string; readonly replyAuthEnv?: string }
+  | { readonly provider: 'telegram'; readonly botTokenEnv: string }
+  | { readonly provider: 'feishu'; readonly appId: string; readonly appSecretEnv: string; readonly verificationTokenEnv: string }
+)
 
 export interface CoordinatorConfig {
-  readonly command: string
+  readonly transport?: 'acp' | 'dsh-native'
+  readonly command?: string
   readonly args?: readonly string[]
   readonly cwd: string
   readonly passEnv?: readonly string[]
-  readonly workers: readonly { serverId: string; cwd: string }[]
+  readonly workers: readonly { serverId: string; cwd: string; workerId?: string }[]
+  readonly stateFile?: string
+  readonly model?: string
+  readonly dshNative?: { readonly baseUrl: string; readonly tokenEnv?: string; readonly settingsUrl?: string }
+  readonly models?: readonly MaisBotModel[]
+  readonly policy?: {
+    readonly maxDelegationsPerTurn?: number
+    readonly maxChildren?: number
+    readonly taskBoard?: boolean
+    readonly schedules?: boolean
+    readonly memory?: boolean
+  }
 }
 
 export interface StaticForwardNodeConfig {
@@ -35,12 +79,15 @@ export interface HubServerConfig {
   /** Optional path to built @dsh-hub/web-ui dist directory for serving the SPA. */
   readonly webDistDir?: string
   readonly coordinator?: CoordinatorConfig
+  readonly botSessionAccess: readonly BotSessionAccess[]
+  readonly botDispatchLedgerFile?: string
   /** Optional JSON file path for persisting dynamically added/removed forward and trusted nodes. */
   readonly nodesFile?: string
   /** Optional YAML file path for user accounts & passwords (`users.yaml`). */
   readonly usersFile?: string
   /** Optional YAML file path for persistent node registration API keys (`api-keys.yaml`). */
   readonly apiKeysFile?: string
+  readonly webhookConnectors: readonly MaisWebhookConnectorConfig[]
 }
 
 export interface RawHubConfigFile {
@@ -59,9 +106,12 @@ export interface RawHubConfigFile {
   reconnectMaxMs?: number
   webDistDir?: string
   coordinator?: CoordinatorConfig
+  botSessionAccess?: BotSessionAccess[]
+  botDispatchLedgerFile?: string
   nodesFile?: string
   usersFile?: string
   apiKeysFile?: string
+  webhookConnectors?: MaisWebhookConnectorConfig[]
 }
 
 export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
@@ -100,9 +150,12 @@ export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
     reconnectMaxMs: Math.max(1000, raw.reconnectMaxMs ?? 30000),
     webDistDir: raw.webDistDir,
     coordinator: raw.coordinator,
+    botSessionAccess: raw.botSessionAccess ?? [],
+    botDispatchLedgerFile: raw.botDispatchLedgerFile,
     nodesFile: raw.nodesFile,
     usersFile: raw.usersFile,
     apiKeysFile: raw.apiKeysFile,
+    webhookConnectors: raw.webhookConnectors ?? [],
   }
 }
 
@@ -117,6 +170,7 @@ export function loadHubConfigFromEnv(configPath?: string): HubServerConfig {
 
   return resolveHubConfig({
     ...fileRaw,
+    coordinator: fileRaw.coordinator ? { ...fileRaw.coordinator, stateFile: fileRaw.coordinator.stateFile ?? './data/mais-coordinator.sqlite' } : undefined,
     host: process.env['DSH_HUB_HOST'] ?? fileRaw.host,
     port: process.env['DSH_HUB_PORT'] ? Number(process.env['DSH_HUB_PORT']) : fileRaw.port,
     nodesFile: process.env['DSH_HUB_NODES_FILE'] ?? fileRaw.nodesFile ?? './data/nodes.json',

@@ -1,9 +1,46 @@
-import type { ApiKeyInfo, CoordinatorEvent, HubDownlinkEvent, HubNodeInfo, HubSessionSummary } from '@dsh-hub/protocol'
-import type { AuthStatusResponse, PublicUserView } from '../types.js'
+import type { ApiKeyInfo, CoordinatorEvent, CoordinatorStatus, CoordinatorUsage, HubDownlinkEvent, HubNodeInfo, HubSessionSummary, MaisTask, MaisTaskStatus, MaisSchedule, MaisBotModelConfig, MaisBotModelUpdate } from '@dsh-hub/protocol'
+import type { AuthStatusResponse, CoordinatorMessage, PublicUserView } from '../types.js'
 
 export interface HubClientConfig {
   baseUrl: string
   token: string
+}
+
+export interface MaisBotSessionTarget {
+  serverId: string
+  sessionId: string
+}
+
+export interface MaisBotSessionAccess {
+  botId: string
+  shareId: string | null
+  canSend: boolean
+  source: 'config' | 'web' | null
+  session?: MaisBotJoinedSession
+}
+
+export interface MaisBotJoinedSession {
+  shareId: string
+  serverId: string
+  sessionId: string
+  label: string
+  readonly alias?: string
+  online: boolean
+  canSend: boolean
+  source: 'config' | 'web'
+}
+
+export interface MaisBotJoinedSessionsResponse {
+  botId: string
+  sessions: MaisBotJoinedSession[]
+}
+
+export interface MaisBotSendResult {
+  shareId: string
+  requestId: string
+  status: 'sending' | 'accepted' | 'unconfirmed'
+  updatedAt: number
+  accepted: boolean
 }
 
 export interface RpcEnvelope {
@@ -75,7 +112,7 @@ export class HubClient {
     })
     if (
       res.status === 401
-      && token === this.token && url === this.url(path)
+      && !init?.signal?.aborted && token === this.token && url === this.url(path)
       && !['/api/auth/login', '/api/auth/setup', '/api/auth/logout'].includes(path)
     ) {
       this.onAuthExpired?.()
@@ -90,6 +127,70 @@ export class HubClient {
       throw new HubApiError(res.status, body.message || body.error || res.statusText, body.error)
     }
     return res.json() as Promise<T>
+  }
+
+  async setMaisBotSessionMembership(target: MaisBotSessionTarget, joined: boolean, signal: AbortSignal): Promise<MaisBotSessionAccess> {
+    const path = '/api/mais-bot/session-access' + (joined ? '' : '/revoke')
+    return this.requestJson(path, {
+      method: 'POST', signal, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ serverId: target.serverId, sessionId: target.sessionId }),
+    })
+  }
+
+  async renameMaisBotSession(target: MaisBotSessionTarget, name: string, signal?: AbortSignal): Promise<MaisBotSessionAccess> {
+    return this.requestJson('/api/mais-bot/session-access', {
+      method: 'PATCH',
+      signal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ serverId: target.serverId, sessionId: target.sessionId, name }),
+    })
+  }
+
+  async fetchMaisBotSessions(signal: AbortSignal): Promise<MaisBotJoinedSessionsResponse> {
+    return this.requestJson('/api/mais-bot/sessions', { signal })
+  }
+
+  async fetchMaisBotMentionHistory(signal?: AbortSignal): Promise<{ readonly items: readonly CoordinatorMessage[] }> {
+    return this.requestJson('/api/mais-bot/mention-history', { signal })
+  }
+
+  async saveMaisBotMentionRecords(items: readonly CoordinatorMessage[], signal?: AbortSignal): Promise<{ readonly ok: boolean }> {
+    return this.requestJson('/api/mais-bot/mention-history', {
+      method: 'PUT',
+      signal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ items }),
+    })
+  }
+
+  async getMaisBotSessionMessages(
+    shareId: string,
+    limit = 15,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly shareId: string
+    readonly label: string
+    readonly running: boolean
+    readonly messages: ReadonlyArray<{ readonly seq: number; readonly role: 'user' | 'assistant'; readonly text: string }>
+    readonly hasMore: boolean
+  }> {
+    return this.requestJson(`/api/mais-bot/sessions/${encodeURIComponent(shareId)}?limit=${encodeURIComponent(String(limit))}`, {
+      signal,
+    })
+  }
+
+  async sendMaisBotSessionMessage(
+    shareId: string,
+    text: string,
+    signal: AbortSignal,
+    requestId?: string,
+  ): Promise<MaisBotSendResult> {
+    return this.requestJson(`/api/mais-bot/sessions/${encodeURIComponent(shareId)}/messages`, {
+      method: 'POST',
+      signal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text, ...(requestId ? { requestId } : {}) }),
+    })
   }
 
   async checkHealth(): Promise<{ status: string }> {
@@ -168,13 +269,20 @@ export class HubClient {
     return data.node
   }
 
-  async renameNode(serverId: string, displayName: string): Promise<HubNodeInfo> {
+  async updateNode(
+    serverId: string,
+    patch: { displayName?: string; botShape?: string | null; botColor?: string | null },
+  ): Promise<HubNodeInfo> {
     const data = await this.requestJson<{ node: HubNodeInfo }>(`/api/nodes/${encodeURIComponent(serverId)}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ displayName }),
+      body: JSON.stringify(patch),
     })
     return data.node
+  }
+
+  async renameNode(serverId: string, displayName: string): Promise<HubNodeInfo> {
+    return this.updateNode(serverId, { displayName })
   }
 
   async removeNode(serverId: string): Promise<void> {
@@ -211,11 +319,11 @@ export class HubClient {
     return this.requestJson('/api/sessions')
   }
 
-  async runCoordinator(text: string, onEvent: (event: CoordinatorEvent) => void, signal: AbortSignal): Promise<void> {
+  async runCoordinator(text: string, onEvent: (event: CoordinatorEvent) => void, signal: AbortSignal, requestId?: string): Promise<void> {
     const res = await this.request('/api/coordinator/turn', {
       method: 'POST', signal,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text }),
+      headers: { 'content-type': 'application/json', accept: 'application/x-ndjson' },
+      body: JSON.stringify({ text, ...(requestId ? { requestId } : {}) }),
     })
     if (!res.ok) {
       const body = await res.json().catch(() => ({})) as { error?: string; message?: string }
@@ -245,6 +353,44 @@ export class HubClient {
       await reader.cancel().catch(() => {})
       reader.releaseLock()
     }
+  }
+
+  async fetchMaisBotModelConfig(signal?: AbortSignal): Promise<MaisBotModelConfig> {
+    return this.requestJson<MaisBotModelConfig>('/api/mais-bot/model-config', { signal })
+  }
+
+  async updateMaisBotModelConfig(update: MaisBotModelUpdate, signal: AbortSignal): Promise<MaisBotModelConfig> {
+    return this.requestJson('/api/mais-bot/model-config', { method: 'PUT', signal,
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(update) })
+  }
+
+  async fetchCoordinatorTasks(signal: AbortSignal, status?: MaisTaskStatus): Promise<MaisTask[]> {
+    const query = status ? `?status=${encodeURIComponent(status)}` : ''
+    const data = await this.requestJson<{ tasks: MaisTask[] }>(`/api/coordinator/tasks${query}`, { signal })
+    return data.tasks
+  }
+
+  async fetchCoordinatorSchedules(signal: AbortSignal): Promise<MaisSchedule[]> {
+    const data = await this.requestJson<{ schedules: MaisSchedule[] }>('/api/coordinator/schedules', { signal })
+    return data.schedules
+  }
+
+  async updateCoordinatorSchedule(scheduleId: string, action: 'activate' | 'cancel', signal: AbortSignal): Promise<MaisSchedule> {
+    const data = await this.requestJson<{ schedule: MaisSchedule }>(`/api/coordinator/schedules/${encodeURIComponent(scheduleId)}/${action}`, { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: '{}' })
+    return data.schedule
+  }
+
+  async fetchCoordinatorUsage(signal: AbortSignal): Promise<CoordinatorUsage> {
+    return this.requestJson('/api/coordinator/usage', { signal })
+  }
+
+  async fetchCoordinatorState(signal: AbortSignal, requestId?: string): Promise<CoordinatorStatus> {
+    const query = requestId ? `?requestId=${encodeURIComponent(requestId)}` : ''
+    return this.requestJson(`/api/coordinator/state${query}`, { signal })
+  }
+
+  async cancelCoordinatorTurn(requestId: string, signal: AbortSignal): Promise<void> {
+    await this.requestJson(`/api/coordinator/turn/${encodeURIComponent(requestId)}/cancel`, { method: 'POST', signal })
   }
 
   async callRpc<T = unknown>(serverId: string, method: string, payload: unknown = {}): Promise<T> {

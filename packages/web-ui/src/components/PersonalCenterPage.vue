@@ -9,15 +9,66 @@ import {
 } from '../utils/appearance.js'
 import AddNodePanel from './AddNodePanel.vue'
 import HubSettingsPanel from './HubSettingsPanel.vue'
+import MaisBotModelSettings from './MaisBotModelSettings.vue'
 import ServerManagePanel from './ServerManagePanel.vue'
+import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
 
-const emit = defineEmits<{ close: [] }>()
+const uiFontSelectOptions: ReadonlyArray<StudioSelectOption> = UI_FONT_OPTIONS.map(f => ({ value: f.value, label: f.label }))
+const codeFontSelectOptions: ReadonlyArray<StudioSelectOption> = CODE_FONT_OPTIONS.map(f => ({ value: f.value, label: f.label }))
+const userRoleOptions: ReadonlyArray<StudioSelectOption> = [
+  { value: 'user', label: '普通用户' },
+  { value: 'admin', label: '管理员' },
+]
+
+const props = withDefaults(defineProps<{
+  mobileSubOpen?: boolean
+}>(), {
+  mobileSubOpen: false,
+})
+
+const emit = defineEmits<{
+  close: []
+  'update:mobileSubOpen': [open: boolean]
+}>()
 
 const store = useHubStore()
 const { settings, resetTypography, resetEditingTheme, resetAllAppearance } = useAppearanceSettings()
 
-type CenterSection = 'appearance' | 'servers' | 'add-node' | 'connection' | 'security' | 'users'
+type CenterSection = 'appearance' | 'mais-bot' | 'servers' | 'add-node' | 'connection' | 'security' | 'users'
 const activeSection = ref<CenterSection>('appearance')
+const localMobileSubOpen = ref(false)
+const mobileDetailOpen = computed({
+  get: () => props.mobileSubOpen || localMobileSubOpen.value,
+  set: (val: boolean) => {
+    localMobileSubOpen.value = val
+    emit('update:mobileSubOpen', val)
+  },
+})
+
+function openMobileSection(id: CenterSection): void {
+  activeSection.value = id
+  mobileDetailOpen.value = true
+}
+
+const onlineNodesPercent = computed(() => {
+  if (store.nodes.length === 0) return 0
+  return Math.round((store.onlineNodesCount / store.nodes.length) * 100)
+})
+
+function sectionSummary(id: CenterSection): string {
+  switch (id) {
+    case 'appearance':
+      return settings.value.displayMode === 'light' ? '浅色' : settings.value.displayMode === 'dark' ? '深色' : '跟随系统'
+    case 'servers':
+      return `${store.onlineNodesCount}/${store.nodes.length} 在线`
+    case 'mais-bot':
+      return store.maisBotModelConfig?.selectedModel || store.maisBotModelConfig?.currentModel || '默认'
+    case 'users':
+      return `${store.usersList.length} 人`
+    default:
+      return ''
+  }
+}
 
 const navItems = computed(() => {
   const items: Array<{ id: CenterSection; label: string; icon: string }> = [
@@ -26,6 +77,7 @@ const navItems = computed(() => {
     { id: 'add-node', label: '接入服务器', icon: 'dns' },
     { id: 'connection', label: '连接设置', icon: 'tune' },
   ]
+  if (store.currentUser) items.splice(1, 0, { id: 'mais-bot', label: 'Mais Bot 模型', icon: 'smart_toy' })
   if (store.currentUser || store.userAuthEnabled) {
     items.push({ id: 'security', label: '账号与安全', icon: 'shield_person' })
   }
@@ -139,9 +191,9 @@ async function handleLogout(): Promise<void> {
 </script>
 
 <template>
-  <div class="workspace-viewport flex flex-col bg-studio-bg text-studio-ink overflow-hidden md:flex-row">
-    <!-- Left Settings Navigation Sidebar -->
-    <aside class="w-full md:w-60 shrink-0 bg-studio-panel border-b md:border-b-0 md:border-r border-studio-border flex flex-col justify-between">
+  <div class="workspace-viewport flex flex-col dot-canvas text-studio-ink overflow-hidden md:flex-row">
+    <!-- Left Settings Navigation Sidebar (Desktop) -->
+    <aside class="hidden md:flex w-60 shrink-0 bg-studio-panel/80 backdrop-blur-xl border-r border-studio-border flex-col justify-between">
       <div>
         <div class="h-14 px-4 border-b border-studio-border bg-studio-header flex items-center justify-between gap-2 transition-colors">
           <button
@@ -149,13 +201,13 @@ async function handleLogout(): Promise<void> {
             class="studio-header-btn mobile-tap border border-studio-border aurora-surface font-medium text-studio-ink hover:border-studio-accent/60 transition-colors"
             @click="emit('close')"
           >
-            <span class="material-symbols-outlined text-base">arrow_back</span>
+            <span class="material-symbols-outlined">arrow_back</span>
             <span>返回工作台</span>
           </button>
           <span class="text-xs font-semibold text-studio-muted">个人中心</span>
         </div>
 
-        <nav class="p-2.5 flex md:flex-col gap-1 overflow-x-auto">
+        <nav class="p-2.5 flex flex-col gap-1 overflow-x-auto">
           <button
             v-for="item in navItems"
             :key="item.id"
@@ -166,14 +218,14 @@ async function handleLogout(): Promise<void> {
               : 'text-studio-muted hover:text-studio-ink hover:bg-studio-bg/50 border border-transparent'"
             @click="activeSection = item.id"
           >
-            <span class="material-symbols-outlined text-[17px]" :class="activeSection === item.id ? 'text-studio-accent' : ''">{{ item.icon }}</span>
+            <span class="material-symbols-outlined" :class="activeSection === item.id ? 'text-studio-accent' : ''">{{ item.icon }}</span>
             <span>{{ item.label }}</span>
           </button>
         </nav>
       </div>
 
       <!-- Current User Footer -->
-      <div v-if="store.currentUser" class="hidden md:flex flex-col gap-2 p-3 border-t border-studio-border">
+      <div v-if="store.currentUser" class="flex flex-col gap-2 p-3 border-t border-studio-border">
         <div class="flex items-center justify-between gap-2 px-1">
           <div class="min-w-0">
             <div class="text-xs font-medium text-studio-ink truncate">{{ store.currentUser.displayName }}</div>
@@ -193,26 +245,108 @@ async function handleLogout(): Promise<void> {
       </div>
     </aside>
 
-    <!-- Right Content Pane -->
-    <div class="flex-1 flex flex-col min-w-0 min-h-0">
-      <header class="h-14 px-6 border-b border-studio-border bg-studio-header flex items-center justify-between shrink-0 transition-colors">
-        <div class="flex items-center gap-2 text-sm font-semibold text-studio-ink">
-          <span class="material-symbols-outlined text-[19px] text-studio-accent">{{ activeNav.icon }}</span>
-          <span>{{ activeNav.label }}</span>
+    <!-- Mobile Root Index: cc-sandbox MobileAccountSummary + Grouped Menu -->
+    <div v-if="!mobileDetailOpen" class="flex flex-1 flex-col min-h-0 md:hidden">
+      <header class="mobile-topbar">
+        <div class="mobile-topbar__side" />
+        <div class="mobile-topbar__center">
+          <span class="mobile-topbar__title">我的</span>
         </div>
-        <div v-if="store.currentUser" class="flex items-center gap-2 md:hidden">
-          <span class="text-xs text-studio-muted">{{ store.currentUser.displayName }}</span>
+        <div class="mobile-topbar__side mobile-topbar__side--right" />
+      </header>
+
+      <div class="mobile-scroll-hidden flex-1 overflow-y-auto overscroll-contain px-4 pb-6 pt-2 flex flex-col gap-4">
+        <!-- MobileAccountSummary-style Card -->
+        <section aria-label="账户概览" class="rounded-2xl border border-studio-border bg-studio-panel/85 p-4 flex flex-col gap-3.5">
+          <div class="flex items-center gap-3">
+            <div class="flex size-12 shrink-0 items-center justify-center rounded-full bg-studio-accent-soft border border-studio-accent/30 text-base font-semibold text-studio-accent">
+              {{ (store.currentUser?.displayName || store.currentUser?.username || 'M').slice(0, 1).toUpperCase() }}
+            </div>
+            <div class="min-w-0 flex-1">
+              <div class="truncate text-base font-semibold text-studio-ink">
+                {{ store.currentUser?.displayName || '本地访问' }}
+              </div>
+              <div class="truncate font-mono text-xs text-studio-muted">
+                {{ store.currentUser ? `@${store.currentUser.username}` : (store.hubConnected ? '已连接 Hub' : '未连接') }}
+              </div>
+            </div>
+            <span
+              class="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium"
+              :class="store.hubConnected ? 'bg-studio-accent-soft text-studio-accent' : 'bg-studio-bg text-studio-muted border border-studio-border'"
+            >
+              {{ store.currentUser?.role === 'admin' ? '管理员' : (store.hubConnected ? '在线' : '离线') }}
+            </span>
+          </div>
+
+          <div class="flex flex-col gap-1.5">
+            <div class="flex items-center justify-between text-xs text-studio-muted">
+              <span>在线服务器节点 ({{ store.onlineNodesCount }}/{{ store.nodes.length }})</span>
+              <strong class="font-mono text-studio-ink">{{ onlineNodesPercent }}%</strong>
+            </div>
+            <div class="h-1.5 w-full overflow-hidden rounded-full bg-studio-bg">
+              <div class="h-full rounded-full bg-studio-accent transition-all" :style="{ width: `${onlineNodesPercent}%` }" />
+            </div>
+          </div>
+        </section>
+
+        <!-- Grouped Settings List -->
+        <section aria-label="设置项" class="rounded-2xl border border-studio-border bg-studio-panel/80 divide-y divide-studio-border/60 overflow-hidden">
+          <button
+            v-for="item in navItems"
+            :key="item.id"
+            type="button"
+            class="flex w-full min-h-[52px] items-center justify-between gap-3 px-4 py-3 text-left active:bg-studio-bg/60"
+            @click="openMobileSection(item.id)"
+          >
+            <span class="flex min-w-0 items-center gap-3">
+              <span aria-hidden="true" class="material-symbols-outlined text-studio-accent">{{ item.icon }}</span>
+              <span class="truncate text-sm font-medium text-studio-ink">{{ item.label }}</span>
+            </span>
+            <span class="flex shrink-0 items-center gap-1 text-xs text-studio-muted">
+              <span v-if="sectionSummary(item.id)">{{ sectionSummary(item.id) }}</span>
+              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">chevron_right</span>
+            </span>
+          </button>
+        </section>
+
+        <button
+          v-if="store.currentUser"
+          type="button"
+          class="min-h-[48px] w-full rounded-2xl border border-rose-500/35 bg-rose-500/10 text-sm font-medium text-rose-300 active:opacity-80"
+          @click="handleLogout"
+        >
+          退出登录
+        </button>
+      </div>
+    </div>
+
+    <!-- Right Content Pane (Desktop always visible, Mobile when a section is pushed) -->
+    <div class="flex-1 flex-col min-w-0 min-h-0" :class="mobileDetailOpen ? 'flex' : 'hidden md:flex'">
+      <header class="mobile-topbar border-b border-studio-border/60 bg-studio-header md:hidden">
+        <div class="mobile-topbar__side">
           <button
             type="button"
-            class="studio-header-btn border border-rose-500/35 text-rose-300"
-            @click="handleLogout"
+            aria-label="返回我的"
+            class="mobile-header-disc"
+            @click="mobileDetailOpen = false"
           >
-            退出
+            <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">chevron_left</span>
           </button>
+        </div>
+        <div class="mobile-topbar__center">
+          <span class="mobile-topbar__title">{{ activeNav.label }}</span>
+        </div>
+        <div class="mobile-topbar__side mobile-topbar__side--right" />
+      </header>
+
+      <header class="hidden md:flex h-14 px-6 border-b border-studio-border bg-studio-header items-center justify-between shrink-0 transition-colors">
+        <div class="flex items-center gap-2 text-sm font-semibold text-studio-ink">
+          <span class="material-symbols-outlined text-studio-accent">{{ activeNav.icon }}</span>
+          <span>{{ activeNav.label }}</span>
         </div>
       </header>
 
-      <main class="flex-1 overflow-y-auto px-5 py-6 md:px-10 md:py-8">
+      <main class="mobile-scroll-hidden mobile-safe-bottom flex-1 overflow-y-auto px-4 py-5 md:px-10 md:py-8">
         <!-- Appearance Settings -->
         <div v-if="activeSection === 'appearance'" class="max-w-3xl mx-auto flex flex-col gap-8">
           <!-- Section 1: 主题模式 -->
@@ -261,7 +395,7 @@ async function handleLogout(): Promise<void> {
               <div class="flex items-center gap-1.5">
                 <span class="text-sm text-studio-ink">界面字号</span>
                 <span
-                  class="material-symbols-outlined text-[15px] text-studio-muted cursor-help"
+                  class="material-symbols-outlined ui-icon-sm text-studio-muted cursor-help"
                   title="调整工作台界面的基础字体大小（12px–20px）"
                 >
                   help
@@ -284,7 +418,7 @@ async function handleLogout(): Promise<void> {
               <div class="flex items-center gap-1.5">
                 <span class="text-sm text-studio-ink">代码字号</span>
                 <span
-                  class="material-symbols-outlined text-[15px] text-studio-muted cursor-help"
+                  class="material-symbols-outlined ui-icon-sm text-studio-muted cursor-help"
                   title="调整代码块与等宽文本的字体大小（11px–18px）"
                 >
                   help
@@ -352,7 +486,7 @@ async function handleLogout(): Promise<void> {
               <div class="flex items-center gap-1.5">
                 <span class="text-sm text-studio-ink">强调色</span>
                 <span
-                  class="material-symbols-outlined text-[15px] text-studio-muted cursor-help"
+                  class="material-symbols-outlined ui-icon-sm text-studio-muted cursor-help"
                   title="用于主按钮、高亮边框与交互焦点"
                 >
                   help
@@ -379,7 +513,7 @@ async function handleLogout(): Promise<void> {
               <div class="flex items-center gap-1.5">
                 <span class="text-sm text-studio-ink">背景</span>
                 <span
-                  class="material-symbols-outlined text-[15px] text-studio-muted cursor-help"
+                  class="material-symbols-outlined ui-icon-sm text-studio-muted cursor-help"
                   title="画布及页面主背景色"
                 >
                   help
@@ -406,7 +540,7 @@ async function handleLogout(): Promise<void> {
               <div class="flex items-center gap-1.5">
                 <span class="text-sm text-studio-ink">前景</span>
                 <span
-                  class="material-symbols-outlined text-[15px] text-studio-muted cursor-help"
+                  class="material-symbols-outlined ui-icon-sm text-studio-muted cursor-help"
                   title="正文文本与主要前景元素颜色"
                 >
                   help
@@ -431,27 +565,29 @@ async function handleLogout(): Promise<void> {
             <!-- 界面字体 -->
             <div class="py-4 flex flex-wrap items-center justify-between gap-4 border-b border-studio-border/50">
               <span class="text-sm text-studio-ink">界面字体</span>
-              <select
-                v-model="settings.themes[settings.editingTheme].uiFont"
-                class="rounded-lg border border-studio-border aurora-surface px-3 py-1.5 text-xs text-studio-ink focus:border-studio-accent focus:outline-none"
-              >
-                <option v-for="font in UI_FONT_OPTIONS" :key="font.value" :value="font.value">
-                  {{ font.label }}
-                </option>
-              </select>
+              <div class="w-44">
+                <StudioSelect
+                  v-model="settings.themes[settings.editingTheme].uiFont"
+                  :options="uiFontSelectOptions"
+                  variant="compact"
+                  align="right"
+                  aria-label="界面字体"
+                />
+              </div>
             </div>
 
             <!-- 代码字体 -->
             <div class="py-4 flex flex-wrap items-center justify-between gap-4 border-b border-studio-border/50">
               <span class="text-sm text-studio-ink">代码字体</span>
-              <select
-                v-model="settings.themes[settings.editingTheme].codeFont"
-                class="rounded-lg border border-studio-border aurora-surface px-3 py-1.5 text-xs text-studio-ink focus:border-studio-accent focus:outline-none"
-              >
-                <option v-for="font in CODE_FONT_OPTIONS" :key="font.value" :value="font.value">
-                  {{ font.label }}
-                </option>
-              </select>
+              <div class="w-44">
+                <StudioSelect
+                  v-model="settings.themes[settings.editingTheme].codeFont"
+                  :options="codeFontSelectOptions"
+                  variant="compact"
+                  align="right"
+                  aria-label="代码字体"
+                />
+              </div>
             </div>
 
             <!-- 对比度 -->
@@ -459,7 +595,7 @@ async function handleLogout(): Promise<void> {
               <div class="flex items-center gap-1.5">
                 <span class="text-sm text-studio-ink">对比度</span>
                 <span
-                  class="material-symbols-outlined text-[15px] text-studio-muted cursor-help"
+                  class="material-symbols-outlined ui-icon-sm text-studio-muted cursor-help"
                   title="调节边框、次要文字与面板表面的对比强度（75%–130%）"
                 >
                   help
@@ -485,11 +621,13 @@ async function handleLogout(): Promise<void> {
               class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-studio-border bg-studio-bg text-xs font-medium text-studio-ink hover:border-studio-accent hover:text-studio-accent transition-colors"
               @click="resetAllAppearance"
             >
-              <span class="material-symbols-outlined text-[16px]">restart_alt</span>
+              <span class="material-symbols-outlined">restart_alt</span>
               <span>恢复默认</span>
             </button>
           </div>
         </div>
+
+        <MaisBotModelSettings v-else-if="activeSection === 'mais-bot'" />
 
         <!-- Server Management Section -->
         <ServerManagePanel
@@ -587,10 +725,7 @@ async function handleLogout(): Promise<void> {
             </div>
             <div class="grid grid-cols-1 gap-2.5 md:grid-cols-2">
               <input v-model="newUserPassword" type="password" placeholder="初始密码" class="rounded-lg border border-studio-border aurora-surface px-3 py-2 text-xs text-studio-ink focus:border-studio-accent focus:outline-none" />
-              <select v-model="newUserRole" class="rounded-lg border border-studio-border aurora-surface px-3 py-2 text-xs text-studio-ink focus:border-studio-accent focus:outline-none">
-                <option value="user">普通用户</option>
-                <option value="admin">管理员</option>
-              </select>
+              <StudioSelect v-model="newUserRole" :options="userRoleOptions" aria-label="用户角色" />
             </div>
             <p v-if="userErr" class="text-xs text-rose-300">{{ userErr }}</p>
             <div class="flex justify-end pt-1">

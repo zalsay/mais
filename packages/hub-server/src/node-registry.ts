@@ -16,7 +16,7 @@ import {
 } from '@dsh-hub/protocol'
 import type { HubServerConfig, StaticForwardNodeConfig } from './config.js'
 import { AcpNodeConnection } from './node-connection.js'
-import { NodeStore, type PersistedTrustedNodeRecord } from './node-store.js'
+import { NodeStore, type NodeAppearanceRecord, type PersistedTrustedNodeRecord } from './node-store.js'
 
 interface ManagedNodeEntry {
   readonly serverId: string
@@ -50,6 +50,7 @@ export class NodeRegistry {
   private readonly removedStaticIds = new Set<string>()
   private readonly trustedNodes = new Map<string, PersistedTrustedNodeRecord>()
   private readonly displayNameOverrides = new Map<string, string>()
+  private readonly appearanceOverrides = new Map<string, NodeAppearanceRecord>()
   private closed = false
 
   constructor(config: HubServerConfig, store: NodeStore = new NodeStore(config.nodesFile)) {
@@ -72,6 +73,21 @@ export class NodeRegistry {
     for (const [serverId, name] of Object.entries(persisted.displayNameOverrides ?? {})) {
       if (typeof name === 'string' && name.trim()) {
         this.displayNameOverrides.set(serverId, name.trim())
+      }
+    }
+    for (const [serverId, appearance] of Object.entries(persisted.nodeAppearances ?? {})) {
+      if (!appearance || typeof appearance !== 'object') continue
+      const botShape = typeof appearance.botShape === 'string' && appearance.botShape.trim()
+        ? appearance.botShape.trim()
+        : undefined
+      const botColor = typeof appearance.botColor === 'string' && appearance.botColor.trim()
+        ? appearance.botColor.trim()
+        : undefined
+      if (botShape || botColor) {
+        this.appearanceOverrides.set(serverId, {
+          ...(botShape ? { botShape } : {}),
+          ...(botColor ? { botColor } : {}),
+        })
       }
     }
 
@@ -113,6 +129,9 @@ export class NodeRegistry {
       ...(this.displayNameOverrides.size > 0
         ? { displayNameOverrides: Object.fromEntries(this.displayNameOverrides.entries()) }
         : {}),
+      ...(this.appearanceOverrides.size > 0
+        ? { nodeAppearances: Object.fromEntries(this.appearanceOverrides.entries()) }
+        : {}),
     })
   }
 
@@ -143,6 +162,7 @@ export class NodeRegistry {
 
   private toNodeInfo(entry: ManagedNodeEntry): HubNodeInfo {
     const conn = entry.connection
+    const appearance = this.appearanceOverrides.get(entry.serverId)
     return {
       serverId: entry.serverId,
       displayName: this.resolveNodeDisplayName(entry),
@@ -150,6 +170,8 @@ export class NodeRegistry {
       status: entry.status,
       url: entry.url,
       tags: entry.tags,
+      ...(appearance?.botShape ? { botShape: appearance.botShape } : {}),
+      ...(appearance?.botColor ? { botColor: appearance.botColor } : {}),
       rttMs: conn?.rttMs,
       lastSeenAt: conn?.lastSeenAt ?? entry.lastSeenAt,
       connectedAt: conn?.connectedAt,
@@ -552,26 +574,59 @@ export class NodeRegistry {
     this.emitNodeStatus(entry)
   }
 
-  renameNode(serverId: string, newDisplayName: string): HubNodeInfo | undefined {
+  updateNode(
+    serverId: string,
+    patch: {
+      readonly displayName?: string
+      readonly botShape?: string | null
+      readonly botColor?: string | null
+    },
+  ): HubNodeInfo | undefined {
     const entry = this.nodes.get(serverId)
     if (!entry) return undefined
-    const trimmed = newDisplayName.trim()
-    if (!trimmed) {
-      throw new Error('Display name cannot be empty')
+
+    if (patch.displayName !== undefined) {
+      const trimmed = patch.displayName.trim()
+      if (!trimmed) {
+        throw new Error('Display name cannot be empty')
+      }
+      entry.displayName = trimmed
+      this.displayNameOverrides.set(serverId, trimmed)
+      const trusted = this.trustedNodes.get(serverId)
+      if (trusted) {
+        this.trustedNodes.set(serverId, { ...trusted, displayName: trimmed })
+      }
+      const dynamic = this.dynamicNodes.get(serverId)
+      if (dynamic) {
+        this.dynamicNodes.set(serverId, { ...dynamic, displayName: trimmed })
+      }
     }
-    entry.displayName = trimmed
-    this.displayNameOverrides.set(serverId, trimmed)
-    const trusted = this.trustedNodes.get(serverId)
-    if (trusted) {
-      this.trustedNodes.set(serverId, { ...trusted, displayName: trimmed })
+
+    if (patch.botShape !== undefined || patch.botColor !== undefined) {
+      const prev = this.appearanceOverrides.get(serverId) ?? {}
+      const nextShape = patch.botShape === undefined
+        ? prev.botShape
+        : patch.botShape?.trim() || undefined
+      const nextColor = patch.botColor === undefined
+        ? prev.botColor
+        : patch.botColor?.trim() || undefined
+      if (nextShape || nextColor) {
+        this.appearanceOverrides.set(serverId, {
+          ...(nextShape ? { botShape: nextShape } : {}),
+          ...(nextColor ? { botColor: nextColor } : {}),
+        })
+      } else {
+        this.appearanceOverrides.delete(serverId)
+      }
     }
-    const dynamic = this.dynamicNodes.get(serverId)
-    if (dynamic) {
-      this.dynamicNodes.set(serverId, { ...dynamic, displayName: trimmed })
-    }
+
     this.persistStore()
     this.emitNodeStatus(entry)
     return this.toNodeInfo(entry)
+  }
+
+  renameNode(serverId: string, newDisplayName: string): HubNodeInfo | undefined {
+    return this.updateNode(serverId, { displayName: newDisplayName })
   }
 
   removeNode(serverId: string): boolean {
@@ -584,7 +639,8 @@ export class NodeRegistry {
     const hadDynamic = this.dynamicNodes.delete(serverId)
     const hadTrusted = this.trustedNodes.delete(serverId)
     const hadOverride = this.displayNameOverrides.delete(serverId)
-    if (hadDynamic || hadTrusted || hadOverride || this.staticIds.has(serverId)) {
+    const hadAppearance = this.appearanceOverrides.delete(serverId)
+    if (hadDynamic || hadTrusted || hadOverride || hadAppearance || this.staticIds.has(serverId)) {
       if (this.staticIds.has(serverId)) {
         this.removedStaticIds.add(serverId)
       }
@@ -599,13 +655,13 @@ export class NodeRegistry {
   }
 
   /** Aggregate session lists across all currently online nodes. */
-  async listAllSessions(): Promise<{
+  async listAllSessions(serverId?: string): Promise<{
     readonly items: HubSessionSummary[]
     readonly errors: Array<{ serverId: string; message: string }>
   }> {
     const online = [...this.nodes.values()].filter(
       (entry): entry is ManagedNodeEntry & { connection: AcpNodeConnection } =>
-        entry.status === 'online' && entry.connection !== undefined,
+        (serverId === undefined || entry.serverId === serverId) && entry.status === 'online' && entry.connection !== undefined,
     )
 
     const items: HubSessionSummary[] = []
@@ -643,15 +699,21 @@ export class NodeRegistry {
           const res = await entry.connection.listSessions({})
           for (const s of res.sessions) {
             const dshMeta = (s._meta?.[DSH_META_KEY] as Record<string, unknown> | undefined) ?? {}
+            const running = Boolean(dshMeta['running']) || entry.connection.isPureAcpSessionRunning(s.sessionId)
+            const title = s.title ?? entry.connection.getPureAcpSessionTitle(s.sessionId)
             items.push({
               serverId: entry.serverId,
               serverName,
               sessionId: s.sessionId,
               updatedAt: s.updatedAt ? Date.parse(s.updatedAt) : Date.now(),
-              running: Boolean(dshMeta['running']),
+              running,
               blank: Boolean(dshMeta['blank']),
-              title: s.title ?? undefined,
+              title,
               cwd: s.cwd,
+              ...(typeof dshMeta['agentPreset'] === 'string' ? { agentPreset: dshMeta['agentPreset'] } : {}),
+              ...(typeof dshMeta['parentSessionId'] === 'string' ? { parentSessionId: dshMeta['parentSessionId'] } : {}),
+              ...(dshMeta['origin'] === 'subagent' ? { origin: 'subagent' as const } : {}),
+              ...(dshMeta['projections'] !== undefined ? { projections: dshMeta['projections'] } : {}),
             })
           }
         }

@@ -267,7 +267,6 @@ export function startReverseTunnelConnector(
     const headers: Record<string, string> = {
       authorization: `Bearer ${activeTrust.connectionToken}`,
       [NODE_HEADERS.nodeId]: config.nodeId,
-      [NODE_HEADERS.nodeName]: config.displayName,
       [NODE_HEADERS.trustId]: activeTrust.trustId,
       [NODE_HEADERS.pluginVersion]: pluginVersion,
     }
@@ -287,7 +286,12 @@ export function startReverseTunnelConnector(
       if (res.statusCode === 401 || res.statusCode === 403) {
         trustedCred = undefined
         logger.warn(`dsh-plugin-acp trusted connection rejected (status=${res.statusCode}); will re-register with apiKey`)
+      } else {
+        logger.warn(`dsh-plugin-acp reverse tunnel handshake rejected (status=${res.statusCode})`)
       }
+      // Handling this event suppresses ws's default handshake abort; close
+      // the rejected socket so the existing close handler can retry it.
+      ws.terminate()
     })
 
     ws.once('open', () => {

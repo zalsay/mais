@@ -5,7 +5,12 @@ export const name = 'mais-coordinator-tools'
 
 export async function apply(ctx, config) {
   await mountMcp(ctx, config)
-  if (!ctx.tools.get('mcp__mais__delegate') || !ctx.tools.get('mcp__mais__list_workers')) {
+  const required = [
+    'delegate', 'delegate_many', 'list_workers', 'list_children', 'handoff',
+    'list_tasks', 'create_task', 'update_task', 'list_schedules', 'create_schedule', 'cancel_schedule',
+    'remember', 'recall', 'forget',
+  ]
+  if (required.some(tool => !ctx.tools.get(`mcp__mais__${tool}`))) {
     throw new Error('Mais coordinator tools failed to register')
   }
   // ACP may answer initialize while a sibling Cordis plugin is still mounting.

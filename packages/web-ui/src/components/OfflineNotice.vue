@@ -10,7 +10,7 @@ const emit = defineEmits<{ dismiss: [] }>()
         v-if="visible || redirectMessage"
         class="pointer-events-auto flex items-center gap-2 rounded-xl border border-amber-300/30 bg-studio-panel px-4 py-3 text-sm text-studio-ink shadow-xl"
       >
-        <span aria-hidden="true" class="material-symbols-outlined text-[19px] text-amber-300">{{ redirectMessage ? 'link_off' : 'cloud_off' }}</span>
+        <span aria-hidden="true" class="material-symbols-outlined text-amber-300">{{ redirectMessage ? 'link_off' : 'cloud_off' }}</span>
         <span>{{ redirectMessage ?? '当前agent已离线' }}</span>
         <button
           v-if="!redirectMessage"
@@ -19,7 +19,7 @@ const emit = defineEmits<{ dismiss: [] }>()
           aria-label="关闭离线提醒"
           @click="emit('dismiss')"
         >
-          <span aria-hidden="true" class="material-symbols-outlined text-[16px]">close</span>
+          <span aria-hidden="true" class="material-symbols-outlined">close</span>
         </button>
       </div>
     </Transition>

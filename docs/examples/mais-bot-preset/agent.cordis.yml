@@ -1,0 +1,8 @@
+# Add this row to a trusted copy of the Bot's current agent.cordis.yml.
+# Resolve the installed package from this preset or use the trusted absolute
+# path to its installed dist/bot-tools.js.
+- id: mais-shared-session-tools
+  name: '@dsh-hub/dsh-plugin-acp/bot-tools'
+  config:
+    hubUrl: https://your-mais.example/dsh-hub
+    tokenEnv: MAIS_BOT_SESSION_TOKEN

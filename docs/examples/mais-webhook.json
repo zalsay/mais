@@ -1,0 +1,13 @@
+{
+  "webhookConnectors": [
+    {
+      "id": "team-chat",
+      "secretEnv": "MAIS_TEAM_CHAT_WEBHOOK_SECRET",
+      "user": "alice",
+      "userCreatedAt": "2026-12-03T00:00:00.000Z",
+      "senderAllowlist": ["user-123"],
+      "replyUrl": "https://connector.example.invalid/mais/reply",
+      "replyAuthEnv": "MAIS_TEAM_CHAT_REPLY_TOKEN"
+    }
+  ]
+}

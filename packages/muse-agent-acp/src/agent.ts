@@ -139,12 +139,14 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
       entry.reject(error)
     }
 
-    const emitText = async (sessionId: string, text: string): Promise<void> => {
+    const emitText = async (sessionId: string, text: string, messageId: string, isActive: () => boolean): Promise<void> => {
       for (const chunk of chunkText(text)) {
+        if (!isActive()) return
         await conn.sessionUpdate({
           sessionId,
           update: {
             sessionUpdate: 'agent_message_chunk',
+            messageId,
             content: { type: 'text', text: chunk },
           },
         })
@@ -154,7 +156,9 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
     const runPrompt = async (sessionId: string, text: string): Promise<void> => {
       const entry = inflight.get(sessionId)
       if (!entry) return
+      const isActive = () => inflight.get(sessionId) === entry && !entry.cancelRequested
       const timeout = setTimeout(() => {
+        if (!isActive()) return
         deps.queue.cancel(sessionId)
         rejectInflight(
           sessionId,
@@ -162,11 +166,13 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
         )
       }, promptTimeoutMs)
       try {
-        const resolution = await deps.queue.enqueue(sessionId, text)
-        if (entry.cancelRequested) {
-          settleInflight(sessionId, 'cancelled')
-          return
-        }
+        let outbound = Promise.resolve()
+        const resolution = await deps.queue.enqueue(sessionId, text, reply => {
+          // HTTP calls may overlap; finish all accepted replies before end_turn.
+          outbound = outbound.then(() => emitText(sessionId, reply.text, reply.messageId, isActive)).catch(() => undefined)
+        })
+        await outbound
+        if (!isActive()) return
         if (resolution.state === 'failed') {
           rejectInflight(
             sessionId,
@@ -174,11 +180,11 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
           )
           return
         }
-        if (resolution.text) await emitText(sessionId, resolution.text).catch(() => undefined)
         const record = sessions.get(sessionId)
         if (record) record.updatedAt = Date.now()
         settleInflight(sessionId, 'end_turn')
       } catch (error) {
+        if (inflight.get(sessionId) !== entry) return
         if (entry.cancelRequested || (error instanceof Error && error.message === 'cancelled')) {
           settleInflight(sessionId, 'cancelled')
           return
@@ -265,6 +271,7 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
             sessionId: params.sessionId,
             update: {
               sessionUpdate: entry.role === 'user' ? 'user_message_chunk' : 'agent_message_chunk',
+              ...(entry.messageId ? { messageId: entry.messageId } : {}),
               content: { type: 'text', text: entry.text },
             },
           })

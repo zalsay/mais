@@ -1,6 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
+import {
+  BOT_COLOR_PRESETS,
+  BOT_SHAPES,
+  isHexColor,
+  nodeAvatarBoxStyle,
+  nodeSwatchCss,
+  resolveBotColor,
+  resolveBotShape,
+} from '../utils/botCatalog.js'
+import BotIcon from './BotIcon.vue'
 
 const emit = defineEmits<{
   openAddNode: []
@@ -10,6 +20,7 @@ const store = useHubStore()
 
 const editingId = ref<string | null>(null)
 const draftName = ref('')
+const customizingId = ref<string | null>(null)
 const confirmRemoveId = ref<string | null>(null)
 const busyId = ref<string | null>(null)
 const errorMsg = ref('')
@@ -18,10 +29,39 @@ const onlineCount = computed(() => store.nodes.filter(n => n.status === 'online'
 
 onMounted(() => {
   editingId.value = null
+  customizingId.value = null
   confirmRemoveId.value = null
   errorMsg.value = ''
   void store.refreshAll()
 })
+
+function toggleCustomize(serverId: string): void {
+  confirmRemoveId.value = null
+  editingId.value = null
+  errorMsg.value = ''
+  customizingId.value = customizingId.value === serverId ? null : serverId
+}
+
+async function applyAppearance(
+  serverId: string,
+  patch: { readonly botShape?: string | null; readonly botColor?: string | null },
+): Promise<void> {
+  busyId.value = serverId
+  errorMsg.value = ''
+  try {
+    await store.updateServerAppearance(serverId, patch)
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busyId.value = null
+  }
+}
+
+function isColorActive(nodeColor: string | undefined, presetId: string): boolean {
+  const current = nodeColor?.trim() ?? ''
+  if (!presetId) return !current
+  return current.toLowerCase() === presetId.toLowerCase()
+}
 
 function startRename(serverId: string, currentName: string): void {
   confirmRemoveId.value = null
@@ -76,7 +116,7 @@ async function confirmRemove(serverId: string): Promise<void> {
         class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-studio-border bg-studio-panel text-xs text-studio-ink hover:border-studio-accent/50 transition-colors"
         @click="emit('openAddNode')"
       >
-        <span class="material-symbols-outlined text-[15px]">add</span>
+        <span class="material-symbols-outlined">add</span>
         <span>接入服务器</span>
       </button>
     </div>
@@ -86,7 +126,7 @@ async function confirmRemove(serverId: string): Promise<void> {
     </p>
 
     <div v-if="store.nodes.length === 0" class="rounded-2xl border border-studio-border bg-studio-panel py-12 text-center flex flex-col items-center gap-3 text-studio-muted">
-      <span class="material-symbols-outlined text-[32px] text-studio-accent">dns</span>
+      <span class="material-symbols-outlined ui-icon-lg text-studio-accent">dns</span>
       <p class="text-xs">暂无已接入的服务器</p>
       <button
         type="button"
@@ -104,73 +144,95 @@ async function confirmRemove(serverId: string): Promise<void> {
         class="rounded-2xl border border-studio-border bg-studio-panel p-4 flex flex-col gap-2.5"
       >
         <div class="flex flex-wrap items-start justify-between gap-3">
-          <div class="flex-1 min-w-0">
-            <form
-              v-if="editingId === node.serverId"
-              class="flex items-center gap-2"
-              @submit.prevent="submitRename(node.serverId)"
+          <div class="flex items-start gap-3 flex-1 min-w-0">
+            <div
+              class="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 transition-colors"
+              :class="!node.botColor ? 'bg-studio-accent-soft text-studio-accent border-studio-accent/25' : undefined"
+              :style="nodeAvatarBoxStyle(node.botColor)"
             >
-              <input
-                v-model="draftName"
-                type="text"
-                maxlength="100"
-                autofocus
-                placeholder="输入新的显示名称"
-                class="flex-1 min-w-0 rounded-lg border border-studio-accent/60 aurora-surface px-2.5 py-1 text-xs text-studio-ink focus:outline-none"
-                @keydown.esc.prevent="cancelRename"
-              />
-              <button
-                type="submit"
-                :disabled="busyId === node.serverId || !draftName.trim()"
-                class="px-2.5 py-1 rounded-lg bg-studio-accent text-studio-on-accent text-[11px] font-semibold disabled:opacity-50 shrink-0"
-              >
-                保存
-              </button>
-              <button
-                type="button"
-                class="px-2.5 py-1 rounded-lg border border-studio-border text-[11px] text-studio-muted hover:text-studio-ink shrink-0"
-                @click="cancelRename"
-              >
-                取消
-              </button>
-            </form>
-
-            <div v-else class="flex items-center gap-2 flex-wrap">
-              <span
-                class="w-2 h-2 rounded-full shrink-0"
-                :class="node.status === 'online'
-                  ? 'bg-studio-accent'
-                  : node.status === 'connecting'
-                    ? 'bg-amber-400 animate-pulse'
-                    : 'bg-rose-400'"
-              />
-              <span class="text-sm font-medium text-studio-ink truncate">{{ node.displayName }}</span>
-              <span
-                class="text-[10px] px-1.5 py-0.5 rounded border shrink-0"
-                :class="node.status === 'online'
-                  ? 'bg-studio-accent-soft text-studio-accent border-studio-accent/35'
-                  : node.status === 'connecting'
-                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                    : 'bg-rose-500/15 text-rose-300 border-rose-500/30'"
-              >
-                {{ node.status === 'online' ? '已连接' : node.status === 'connecting' ? '连接中' : '已离线' }}
-              </span>
-              <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-studio-bg border border-studio-border/60 text-studio-muted">
-                {{ node.serverId }}
-              </span>
+              <BotIcon :size="28" :shape="node.botShape" :color="node.botColor" />
             </div>
+            <div class="flex-1 min-w-0">
+              <form
+                v-if="editingId === node.serverId"
+                class="flex items-center gap-2"
+                @submit.prevent="submitRename(node.serverId)"
+              >
+                <input
+                  v-model="draftName"
+                  type="text"
+                  maxlength="100"
+                  autofocus
+                  placeholder="输入新的显示名称"
+                  class="flex-1 min-w-0 rounded-lg border border-studio-accent/60 aurora-surface px-2.5 py-1 text-xs text-studio-ink focus:outline-none"
+                  @keydown.esc.prevent="cancelRename"
+                />
+                <button
+                  type="submit"
+                  :disabled="busyId === node.serverId || !draftName.trim()"
+                  class="px-2.5 py-1 rounded-lg bg-studio-accent text-studio-on-accent text-[11px] font-semibold disabled:opacity-50 shrink-0"
+                >
+                  保存
+                </button>
+                <button
+                  type="button"
+                  class="px-2.5 py-1 rounded-lg border border-studio-border text-[11px] text-studio-muted hover:text-studio-ink shrink-0"
+                  @click="cancelRename"
+                >
+                  取消
+                </button>
+              </form>
 
-            <div class="mt-1.5 flex items-center gap-3 text-[11px] text-studio-muted flex-wrap">
-              <span>{{ node.transport === 'reverse' ? '反向隧道' : '地址直连' }}</span>
-              <span v-if="node.rttMs !== undefined" class="font-mono">{{ node.rttMs }}ms</span>
-              <span v-if="node.lastSeenAt">最近活跃：{{ new Date(node.lastSeenAt).toLocaleString() }}</span>
+              <div v-else class="flex items-center gap-2 flex-wrap">
+                <span
+                  class="w-2 h-2 rounded-full shrink-0"
+                  :class="node.status === 'online'
+                    ? 'bg-studio-accent'
+                    : node.status === 'connecting'
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-rose-400'"
+                />
+                <span class="text-sm font-medium text-studio-ink truncate">{{ node.displayName }}</span>
+                <span
+                  class="text-[10px] px-1.5 py-0.5 rounded border shrink-0"
+                  :class="node.status === 'online'
+                    ? 'bg-studio-accent-soft text-studio-accent border-studio-accent/35'
+                    : node.status === 'connecting'
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                      : 'bg-rose-500/15 text-rose-300 border-rose-500/30'"
+                >
+                  {{ node.status === 'online' ? '已连接' : node.status === 'connecting' ? '连接中' : '已离线' }}
+                </span>
+                <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-studio-bg border border-studio-border/60 text-studio-muted">
+                  {{ node.serverId }}
+                </span>
+              </div>
+
+              <div class="mt-1.5 flex items-center gap-3 text-[11px] text-studio-muted flex-wrap">
+                <span>{{ node.transport === 'reverse' ? '反向隧道' : '地址直连' }}</span>
+                <span v-if="node.rttMs !== undefined" class="font-mono">{{ node.rttMs }}ms</span>
+                <span v-if="node.lastSeenAt">最近活跃：{{ new Date(node.lastSeenAt).toLocaleString() }}</span>
+                <span>形象：{{ resolveBotShape(node.botShape).label }} · {{ resolveBotColor(node.botColor).label }}</span>
+              </div>
+              <p v-if="node.lastError" class="mt-1 text-[11px] text-rose-300 break-all">
+                {{ node.lastError }}
+              </p>
             </div>
-            <p v-if="node.lastError" class="mt-1 text-[11px] text-rose-300 break-all">
-              {{ node.lastError }}
-            </p>
           </div>
 
-          <div v-if="editingId !== node.serverId" class="flex items-center gap-2 shrink-0">
+          <div v-if="editingId !== node.serverId" class="flex items-center gap-2 flex-wrap shrink-0">
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-lg border text-[11px] transition-colors"
+              :class="customizingId === node.serverId
+                ? 'border-studio-accent bg-studio-accent-soft text-studio-accent font-medium'
+                : 'border-studio-border text-studio-ink hover:border-studio-accent/50'"
+              :disabled="busyId === node.serverId"
+              @click="toggleCustomize(node.serverId)"
+            >
+              配色与形象
+            </button>
+
             <button
               type="button"
               class="px-2.5 py-1 rounded-lg border border-studio-border text-[11px] text-studio-ink hover:border-studio-accent/50 transition-colors"
@@ -207,6 +269,98 @@ async function confirmRemove(serverId: string): Promise<void> {
             >
               移除连接
             </button>
+          </div>
+        </div>
+
+        <!-- Inline Server Color & DS-Bot Appearance Customizer -->
+        <div
+          v-if="customizingId === node.serverId"
+          class="mt-2 pt-3.5 border-t border-studio-border/70 flex flex-col gap-4"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-medium text-studio-ink">服务器专属配色与 Bot 形象（同步应用到卡片与对话顶栏）</span>
+            <button
+              v-if="node.botShape || node.botColor"
+              type="button"
+              class="text-[11px] text-studio-muted hover:text-studio-ink px-2 py-0.5 rounded-md border border-studio-border/70 transition-colors"
+              :disabled="busyId === node.serverId"
+              @click="applyAppearance(node.serverId, { botShape: null, botColor: null })"
+            >
+              恢复默认
+            </button>
+          </div>
+
+          <div class="flex flex-col gap-2">
+            <span class="text-[11px] text-studio-muted">服务器配色</span>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                v-for="preset in BOT_COLOR_PRESETS"
+                :key="preset.id || '__default__'"
+                type="button"
+                :title="preset.label"
+                :aria-label="`配色：${preset.label}`"
+                :aria-pressed="isColorActive(node.botColor, preset.id)"
+                class="group/swatch inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-all"
+                :class="isColorActive(node.botColor, preset.id)
+                  ? 'border-studio-accent bg-studio-accent-soft text-studio-ink font-medium shadow-sm'
+                  : 'border-studio-border bg-studio-bg/60 text-studio-muted hover:border-studio-accent/50 hover:text-studio-ink'"
+                @click="applyAppearance(node.serverId, { botColor: preset.id || null })"
+              >
+                <span
+                  class="w-3.5 h-3.5 rounded-full border border-white/20 shrink-0"
+                  :style="{ background: nodeSwatchCss(preset) }"
+                />
+                <span>{{ preset.label }}</span>
+              </button>
+
+              <label
+                class="relative inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] cursor-pointer transition-colors"
+                :class="isHexColor(node.botColor)
+                  ? 'border-studio-accent bg-studio-accent-soft text-studio-ink font-medium'
+                  : 'border-studio-border bg-studio-bg/60 text-studio-muted hover:border-studio-accent/50 hover:text-studio-ink'"
+                title="自定义色值"
+              >
+                <span
+                  class="w-3.5 h-3.5 rounded-full border border-white/20 shrink-0"
+                  :style="{ backgroundColor: isHexColor(node.botColor) ? node.botColor : '#6567CE' }"
+                />
+                <span>{{ isHexColor(node.botColor) ? node.botColor : '自定义' }}</span>
+                <input
+                  type="color"
+                  :value="isHexColor(node.botColor) ? node.botColor : '#6567CE'"
+                  aria-label="自定义服务器颜色"
+                  class="sr-only"
+                  @change="applyAppearance(node.serverId, { botColor: ($event.target as HTMLInputElement).value })"
+                />
+              </label>
+            </div>
+          </div>
+
+          <div class="flex flex-col gap-2">
+            <span class="text-[11px] text-studio-muted">Bot 形象（来自 DS-Bot 角色库）</span>
+            <div class="grid grid-cols-4 sm:grid-cols-7 gap-2">
+              <button
+                v-for="shape in BOT_SHAPES"
+                :key="shape.id"
+                type="button"
+                :aria-label="`形象：${shape.label}`"
+                :aria-pressed="(node.botShape || 'bot') === shape.id"
+                class="flex flex-col items-center justify-center gap-1.5 rounded-xl border px-2 py-2.5 text-[11px] transition-all"
+                :class="(node.botShape || 'bot') === shape.id
+                  ? 'border-studio-accent bg-studio-accent-soft text-studio-ink font-medium shadow-sm'
+                  : 'border-studio-border/80 bg-studio-bg/55 text-studio-muted hover:border-studio-accent/50 hover:text-studio-ink'"
+                @click="applyAppearance(node.serverId, { botShape: shape.id === 'bot' ? null : shape.id })"
+              >
+                <span
+                  class="w-8 h-8 rounded-lg flex items-center justify-center"
+                  :class="!node.botColor ? 'text-studio-accent' : undefined"
+                  :style="nodeAvatarBoxStyle(node.botColor)"
+                >
+                  <BotIcon :size="24" :shape="shape.id" :color="node.botColor" />
+                </span>
+                <span class="truncate max-w-full">{{ shape.label }}</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

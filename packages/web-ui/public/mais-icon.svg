@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" width="320" height="320" fill="none">
+  <defs>
+    <linearGradient id="mais-aurora" x1="48" y1="36" x2="272" y2="284" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7B7DDA"/>
+      <stop offset="55%" stop-color="#4B4EC2"/>
+      <stop offset="100%" stop-color="#6567CE"/>
+    </linearGradient>
+    <radialGradient id="mais-bg-glow" cx="50%" cy="42%" r="58%">
+      <stop offset="0%" stop-color="#6567CE" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#F8F9FA" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Light Aurora Badge Background -->
+  <rect x="8" y="8" width="304" height="304" rx="56" fill="#F8F9FA" stroke="#DCE0EE" stroke-width="3"/>
+  <rect x="8" y="8" width="304" height="304" rx="56" fill="url(#mais-bg-glow)"/>
+
+  <!-- Cartoonish OK Hand Gesture with Smooth Circular Bottom Arc -->
+  <g stroke="url(#mais-aurora)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 144 128 L 140 74 C 139 58 165 57 166 73 L 167 125"/>
+    <path d="M 167 125 L 177 82 C 180 67 204 72 200 88 L 188 134"/>
+    <path d="M 188 134 L 203 106 C 210 93 230 102 223 116 L 209 148 C 204 184 182 206 154 206 C 122 206 98 184 96 152 C 94 126 116 112 138 122 C 141 124 143 126 144 128"/>
+    <circle cx="122" cy="148" r="15"/>
+  </g>
+
+  <!-- Playful Sparkle Accent -->
+  <style>
+    @keyframes sparkle-irregular {
+      0%, 22% { transform: rotate(0deg) scale(1); }
+      28% { transform: rotate(90deg) scale(1.12); }
+      33%, 61% { transform: rotate(90deg) scale(1); }
+      68% { transform: rotate(270deg) scale(1.14); }
+      74%, 89% { transform: rotate(270deg) scale(1); }
+      95%, 100% { transform: rotate(360deg) scale(1); }
+    }
+    .mais-sparkle {
+      transform-origin: 0 0;
+      animation: sparkle-irregular 6.4s cubic-bezier(0.34, 1.56, 0.64, 1) infinite;
+    }
+  </style>
+  <g transform="translate(78, 96)">
+    <path class="mais-sparkle" d="M 0 -22 L 6.5 -6.5 L 22 0 L 6.5 6.5 L 0 22 L -6.5 6.5 L -22 0 L -6.5 -6.5 Z" fill="#6567CE" opacity="0.95"/>
+  </g>
+
+  <!-- Brand Wordmark: Mais -->
+  <text x="160" y="266" text-anchor="middle" fill="#202124" font-family="'DM Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif" font-size="36" font-weight="700" letter-spacing="2">Mais</text>
+</svg>

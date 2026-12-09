@@ -14,6 +14,8 @@
 
 详细协议与 Web UI 接口契约见 [docs/protocol.md](docs/protocol.md)。
 
+MiniMax Code 或其他支持 ACP stdio 的 CLI 可通过 [通用 stdio 桥接](docs/acp-stdio-bridge.md)作为正向节点接入。
+
 ---
 
 ## 快速开始

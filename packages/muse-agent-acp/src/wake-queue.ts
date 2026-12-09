@@ -29,13 +29,21 @@ export interface WakeItem {
 
 interface PendingEntry extends WakeItem {
   deliveredAt?: number
+  requiresTaskId?: boolean
+  readonly onReply?: (reply: WakeReply) => void
   readonly resolve: (resolution: WakeResolution) => void
   readonly reject: (error: Error) => void
+}
+
+interface WakeReply {
+  readonly messageId: string
+  readonly text: string
 }
 
 export interface TranscriptEntry {
   readonly role: 'user' | 'agent'
   readonly text: string
+  readonly messageId?: string
 }
 
 export class WakeQueue {
@@ -48,7 +56,7 @@ export class WakeQueue {
   }
 
   /** Enqueue a prompt; the returned promise settles when the agent resolves it. */
-  enqueue(sessionId: string, text: string): Promise<WakeResolution> {
+  enqueue(sessionId: string, text: string, onReply?: (reply: WakeReply) => void): Promise<WakeResolution> {
     this.appendTranscript(sessionId, { role: 'user', text })
     return new Promise<WakeResolution>((resolve, reject) => {
       this.entries.set(sessionId, {
@@ -56,6 +64,7 @@ export class WakeQueue {
         sessionId,
         text,
         enqueuedAt: Date.now(),
+        onReply,
         resolve,
         reject,
       })
@@ -83,14 +92,30 @@ export class WakeQueue {
     return ready
   }
 
-  /** Settle a pending prompt with the agent's answer. Returns false if none was pending. */
-  resolve(sessionId: string, resolution: WakeResolution): boolean {
+  /** Deliver one reply without settling the owning prompt. */
+  publish(sessionId: string, taskId: string, text: string): boolean {
     const entry = this.entries.get(sessionId)
-    if (!entry) return false
+    if (!entry || entry.id !== taskId) return false
+    entry.requiresTaskId = true
+    this.recordReply(entry, text, true)
+    return true
+  }
+
+  /** Settle the current prompt. ID-less callers are kept for legacy single replies. */
+  resolve(sessionId: string, resolution: WakeResolution, taskId?: string): boolean {
+    const entry = this.entries.get(sessionId)
+    if (!entry || (taskId === undefined ? entry.requiresTaskId : entry.id !== taskId)) return false
     this.entries.delete(sessionId)
-    this.appendTranscript(sessionId, { role: 'agent', text: resolution.text })
+    this.recordReply(entry, resolution.text, resolution.state !== 'failed')
     entry.resolve(resolution)
     return true
+  }
+
+  private recordReply(entry: PendingEntry, text: string, deliver: boolean): void {
+    if (!text) return
+    const reply = { messageId: randomUUID(), text }
+    this.appendTranscript(entry.sessionId, { role: 'agent', ...reply })
+    if (deliver) entry.onReply?.(reply)
   }
 
   /** Drop a pending prompt (ACP cancel / prompt timeout). Returns false if none was pending. */
@@ -129,7 +154,7 @@ export interface WakeControlServer {
 /**
  * Localhost control endpoint used by the agent runtime:
  *   GET  /pending  -> { items: WakeItem[] }   (marks items delivered)
- *   POST /resolve  -> { sessionId, text, state? } settles a prompt
+ *   POST /resolve  -> { sessionId, taskId?, text, state? } sends a reply or settles a prompt
  *   GET  /healthz  -> { status: 'ok', pending: number }
  * Bound to 127.0.0.1 only; callers are the local wake hook and the agent.
  */
@@ -155,21 +180,37 @@ export function startWakeControlServer(
       const chunks: Buffer[] = []
       req.on('data', chunk => chunks.push(chunk as Buffer))
       req.on('end', () => {
-        let parsed: { sessionId?: unknown; text?: unknown; state?: unknown }
+        let parsed: { sessionId?: unknown; taskId?: unknown; text?: unknown; state?: unknown } | null
         try {
           parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof parsed
         } catch {
           send(400, { ok: false, error: 'invalid JSON body' })
           return
         }
-        if (typeof parsed.sessionId !== 'string' || typeof parsed.text !== 'string') {
+        if (typeof parsed?.sessionId !== 'string' || typeof parsed.text !== 'string') {
           send(400, { ok: false, error: 'sessionId and text are required strings' })
           return
         }
-        const state: WakeResolutionState =
-          parsed.state === 'input-required' || parsed.state === 'failed' ? parsed.state : 'completed'
-        const settled = queue.resolve(parsed.sessionId, { text: parsed.text, state })
-        send(settled ? 200 : 404, settled ? { ok: true } : { ok: false, error: 'no pending prompt for session' })
+        const { sessionId, taskId, text, state = 'completed' } = parsed
+        if (taskId !== undefined && (typeof taskId !== 'string' || !taskId)) {
+          send(400, { ok: false, error: 'taskId must be a non-empty string' })
+          return
+        }
+        if (state === 'in-progress') {
+          if (!taskId || !text.trim()) {
+            send(400, { ok: false, error: 'in-progress replies require taskId and non-empty text' })
+            return
+          }
+          const published = queue.publish(sessionId, taskId, text)
+          send(published ? 200 : 404, published ? { ok: true } : { ok: false, error: 'no matching pending prompt' })
+          return
+        }
+        if (state !== 'completed' && state !== 'input-required' && state !== 'failed') {
+          send(400, { ok: false, error: 'invalid reply state' })
+          return
+        }
+        const settled = queue.resolve(sessionId, { text, state }, taskId)
+        send(settled ? 200 : 404, settled ? { ok: true } : { ok: false, error: 'no matching pending prompt' })
       })
       return
     }

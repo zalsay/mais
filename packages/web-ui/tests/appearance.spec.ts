@@ -53,6 +53,8 @@ describe('appearance customization', () => {
     expect(vars['--mais-ui-font-size']).toBe('16px')
     expect(vars['--mais-code-font-size']).toBe('14px')
     expect(vars['--color-studio-accent']).toBe('#EBA01E')
+    expect(vars['--mais-default-accent']).toBe('#EBA01E')
+    expect(vars['--mais-default-on-accent']).toBe('#061310')
     expect(vars['--color-studio-bg']).toBe('#0D1118')
     expect(vars['--color-studio-ink']).toBe('#E6EDF3')
     expect(vars['--font-sans']).toContain('Inter')

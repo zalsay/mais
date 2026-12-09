@@ -65,4 +65,37 @@ describe('@dsh-hub/hub-server NodeStore & persistence', () => {
     const store = new NodeStore(nodesFile)
     expect(() => store.load()).toThrow(/Invalid nodes persistence file/)
   })
+
+  it('persists server botShape and botColor across restarts and clears when set to null', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-hub-appearance-'))
+    tempDirs.push(dir)
+    const nodesFile = join(dir, 'nodes.json')
+    const cfg = resolveHubConfig({
+      nodesFile,
+      staticNodes: [
+        { serverId: 'srv-1', displayName: 'Server 1', url: 'ws://127.0.0.1:19993/acp', token: 't1' },
+      ],
+    })
+
+    const reg1 = new NodeRegistry(cfg)
+    reg1.start()
+    const updated = reg1.updateNode('srv-1', { botShape: 'whale', botColor: 'sky' })
+    expect(updated?.botShape).toBe('whale')
+    expect(updated?.botColor).toBe('sky')
+    await reg1.closeAll()
+
+    const reg2 = new NodeRegistry(cfg)
+    reg2.start()
+    expect(reg2.getNodeInfo('srv-1')).toMatchObject({ botShape: 'whale', botColor: 'sky' })
+    const reset = reg2.updateNode('srv-1', { botShape: null, botColor: null })
+    expect(reset?.botShape).toBeUndefined()
+    expect(reset?.botColor).toBeUndefined()
+    await reg2.closeAll()
+
+    const reg3 = new NodeRegistry(cfg)
+    reg3.start()
+    expect(reg3.getNodeInfo('srv-1')?.botShape).toBeUndefined()
+    expect(reg3.getNodeInfo('srv-1')?.botColor).toBeUndefined()
+    await reg3.closeAll()
+  })
 })

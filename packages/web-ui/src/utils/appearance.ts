@@ -223,6 +223,8 @@ export function computeAppearanceCssVars(
       '--color-studio-muted': mutedHex,
       '--color-studio-accent': palette.accentColor,
       '--color-studio-on-accent': onAccentHex,
+      '--mais-default-accent': palette.accentColor,
+      '--mais-default-on-accent': onAccentHex,
       '--color-studio-accent-soft': rgbaHex(palette.accentColor, isDark ? 0.16 : 0.14),
       '--studio-dot-color': rgbaHex(palette.fgColor, clamp((isDark ? 0.16 : 0.11) * contrastFactor, 0.06, 0.32)),
       '--studio-aura-1': rgbaHex(palette.accentColor, isDark ? 0.18 : 0.12),

@@ -1,6 +1,14 @@
 import type { HubSessionView } from '../types.js'
 
 /**
+ * Subagent sessions are internal DSH children. They can only be addressed
+ * through their durable parent, so they are not ordinary workspace sessions.
+ */
+export function isWorkspaceVisibleSession(session: Pick<HubSessionView, 'origin' | 'parentSessionId'>): boolean {
+  return session.origin !== 'subagent' && !session.parentSessionId
+}
+
+/**
  * A display-only title group. The member sessions retain their own IDs and
  * are still opened individually; grouping only changes the home-page view.
  */

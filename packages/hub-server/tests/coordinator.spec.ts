@@ -84,3 +84,22 @@ describe('coordinator conversation', () => {
     expect(newWorker).toHaveBeenCalledTimes(1)
   })
 })
+
+it('enforces configured Mais delegation limits without changing the shared-session model', async () => {
+  let attempted = 0
+  const coordinator = new Coordinator({
+    policy: { maxDelegationsPerTurn: 1, maxChildren: 1, memory: false },
+    worker: () => ({ newSession: async () => `child-${++attempted}`, prompt: async () => 'ok' }),
+    openMain: async (_owner, tools) => ({
+      sessionId: 'main', isAlive: () => true, close: () => {},
+      async prompt() {
+        expect(() => tools.remember({ key: 'project', value: 'Mais' })).toThrow(/策略/)
+        await tools.delegate({ serverId: 'worker', task: 'first' })
+        await expect(tools.delegate({ serverId: 'worker', task: 'second', thread: 'independent' })).rejects.toThrow(/limit|上限/)
+      },
+    }),
+  })
+  await coordinator.run('alice', 'limits', () => {})
+  expect(attempted).toBe(1)
+  await coordinator.close()
+})

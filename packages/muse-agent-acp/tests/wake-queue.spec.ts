@@ -37,7 +37,7 @@ describe('WakeQueue', () => {
     await settled
     expect(queue.transcript('s1')).toEqual([
       { role: 'user', text: 'question' },
-      { role: 'agent', text: 'answer' },
+      { role: 'agent', text: 'answer', messageId: expect.any(String) },
     ])
     expect(queue.sessionIds()).toEqual(['s1'])
   })

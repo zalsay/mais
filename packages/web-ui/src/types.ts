@@ -6,9 +6,17 @@ export interface ToolCallEntry {
   readonly callId: string
   readonly name: string
   readonly argumentsRaw: string
-  readonly status: 'running' | 'completed' | 'failed'
+  readonly status: 'running' | 'completed' | 'failed' | 'unconfirmed'
   readonly output?: string
   readonly isError?: boolean
+}
+
+export interface ChatAttachmentItem {
+  readonly kind: 'image' | 'file'
+  readonly name: string
+  readonly mimeType?: string
+  readonly size?: number
+  readonly previewUrl?: string
 }
 
 export interface ChatTimelineNode {
@@ -17,6 +25,7 @@ export interface ChatTimelineNode {
   readonly role: 'user' | 'assistant' | 'system-notice'
   readonly time: number
   readonly text: string
+  readonly attachments?: ChatAttachmentItem[]
   readonly reasoning?: string
   readonly toolCalls?: ToolCallEntry[]
   readonly isStreaming?: boolean
@@ -58,6 +67,19 @@ export interface QueuedMessageItem {
   readonly id: string
   readonly placement: 'queued' | 'steering' | 'context'
   readonly text: string
+  readonly rpcId?: string
+  readonly pending?: boolean
+}
+
+export interface BotGoalState {
+  readonly id: string
+  readonly revision: number
+  readonly objective: string
+  readonly phase: 'active' | 'paused' | 'blocked' | 'complete'
+  readonly activation?: 'armed' | 'disarmed'
+  readonly blockedReason?: { readonly code: string; readonly message: string }
+  readonly roundsStarted?: number
+  readonly maxGoalRounds?: number
 }
 
 export interface BackgroundJobItem {
@@ -111,12 +133,15 @@ export interface HubSessionView extends HubSessionSummary {
   readonly category: string
   readonly modelLabel: string
   readonly summaryText: string
+  readonly lastMessageText?: string
+  readonly lastMessageAt?: number
   readonly stepLabel: string
   readonly lastError?: string
   readonly statusCategory: SessionStatusCategory
   readonly pendingApproval?: PendingApproval
   readonly pendingQuestion?: PendingQuestion
   readonly queue: QueuedMessageItem[]
+  readonly goal?: BotGoalState | null
   readonly jobs: BackgroundJobItem[]
   readonly todos: TodoEntry[]
   readonly messages: ChatTimelineNode[]
@@ -134,7 +159,13 @@ export interface CoordinatorMessage {
   readonly role: 'user' | 'assistant'
   readonly text: string
   readonly badge?: string
+  readonly thinkingAgent?: string
+  readonly mentionState?: 'thinking' | 'done' | 'pending' | 'error'
+  readonly shareId?: string
+  readonly promptText?: string
+  readonly baselineSeq?: number
   readonly mentions?: readonly string[]
+  readonly sessionTarget?: { readonly serverId: string; readonly sessionId: string }
   readonly time: number
 }
 

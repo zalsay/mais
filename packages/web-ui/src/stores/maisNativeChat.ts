@@ -1,0 +1,413 @@
+import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
+import type { BotGoalState, QueuedMessageItem } from '../types.js'
+import {
+  fetchNativeChat, mergeNativeMessages, NativeChatError, parseNativeGoal, postNativeChat, readNativeChatEvents,
+  type NativeChatPage, type NativeMessage, type NativePendingApproval, type NativePendingQuestion,
+  type NativeQuestionAnswerEntry,
+} from '../api/maisNativeChat.js'
+
+const SESSION_EXPIRED = '主 Bot 登录已失效，请重新登录后再试。'
+const SYNC_NOTICE = '主 Bot 连接中断，正在尝试恢复。已提交的消息不会重发。'
+const SUBMIT_NOTICE = '未能确认消息是否受理。请先核对会话记录；系统不会自动重发。'
+
+export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, isCurrentAccount: () => boolean = () => true) {
+  const durable = ref<NativeMessage[]>([])
+  const transient = ref<NativeMessage | null>(null)
+  const messages = computed(() => transient.value
+    ? [...durable.value, { ...transient.value, id: `transient:${transient.value.id}` }]
+    : durable.value)
+  const running = ref(false)
+  const loaded = ref(false)
+  const connected = ref(false)
+  const hasMore = ref(false)
+  const earliestSeq = ref<number>()
+  const loadingOlder = ref(false)
+  const submitting = ref(false)
+  const cancelling = ref(false)
+  const responding = ref(false)
+  const updatingQueueId = ref<string | null>(null)
+  const updatingGoal = ref(false)
+  const cancelRequested = ref(false)
+  const pendingQuestion = ref<NativePendingQuestion>()
+  const pendingApproval = ref<NativePendingApproval>()
+  const goal = ref<BotGoalState | null>(null)
+  const serverQueue = ref<QueuedMessageItem[]>([])
+  const pendingQueue = ref<Array<QueuedMessageItem & { requestId: string }>>([])
+  const queue = computed<QueuedMessageItem[]>(() => {
+    if (pendingQueue.value.length === 0) return serverQueue.value
+    const admittedRpcIds = new Set(serverQueue.value.map(item => item.rpcId).filter((id): id is string => Boolean(id)))
+    const unmatched = pendingQueue.value.filter(item => !admittedRpcIds.has(item.requestId))
+    return unmatched.length === 0 ? serverQueue.value : [...serverQueue.value, ...unmatched]
+  })
+  const syncNotice = ref<string>()
+  const actionNotice = ref<string>()
+  let uncertainRequest: string | undefined
+  let stream: AbortController | undefined
+  let older: AbortController | undefined
+  let mutation: AbortController | undefined
+  let respondAbort: AbortController | undefined
+  let queueAbort: AbortController | undefined
+  let goalAbort: AbortController | undefined
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let retryCount = 0
+  let extendedHistory = false
+  let unauthorized = false
+
+  function stopsStream() {
+    stream?.abort()
+    stream = undefined
+    clearTimeout(retry)
+    retry = undefined
+  }
+
+  function stopAndClear() {
+    stopsStream()
+    older?.abort()
+    older = undefined
+    mutation?.abort()
+    mutation = undefined
+    respondAbort?.abort()
+    respondAbort = undefined
+    queueAbort?.abort()
+    queueAbort = undefined
+    goalAbort?.abort()
+    goalAbort = undefined
+    durable.value = []
+    transient.value = null
+    running.value = loaded.value = connected.value = hasMore.value = loadingOlder.value = false
+    submitting.value = cancelling.value = responding.value = cancelRequested.value = false
+    updatingQueueId.value = null
+    updatingGoal.value = false
+    pendingQuestion.value = undefined
+    pendingApproval.value = undefined
+    goal.value = null
+    serverQueue.value = []
+    pendingQueue.value = []
+    earliestSeq.value = undefined
+    retryCount = 0
+    extendedHistory = false
+    unauthorized = false
+    uncertainRequest = syncNotice.value = actionNotice.value = undefined
+  }
+
+  function isValid(url: string) { return endpoint.value === url && isCurrentAccount() }
+
+  function recordUnauthorized(error: unknown): boolean {
+    if (!(error instanceof NativeChatError) || (error.status !== 401 && error.status !== 403)) return false
+    stopAndClear()
+    unauthorized = true
+    syncNotice.value = SESSION_EXPIRED
+    return true
+  }
+
+  function reconcilePendingQueue(incomingMessages?: readonly NativeMessage[], nextServerQueue?: readonly QueuedMessageItem[]) {
+    if (pendingQueue.value.length === 0) return
+    const committedIds = new Set(
+      (incomingMessages ?? durable.value)
+        .filter(m => m.role === 'user' && m.requestId)
+        .map(m => m.requestId!),
+    )
+    const admittedRpcIds = new Set(
+      (nextServerQueue ?? serverQueue.value).map(item => item.rpcId).filter((id): id is string => Boolean(id)),
+    )
+    const admittedTexts = new Set((nextServerQueue ?? serverQueue.value).map(item => item.text))
+    pendingQueue.value = pendingQueue.value.filter(item =>
+      !committedIds.has(item.requestId)
+      && !admittedRpcIds.has(item.requestId)
+      && (admittedRpcIds.size > 0 || !admittedTexts.has(item.text)),
+    )
+  }
+
+  function merge(incoming: readonly NativeMessage[]) {
+    durable.value = mergeNativeMessages(durable.value, incoming)
+    reconcilePendingQueue(incoming)
+    if (uncertainRequest && incoming.some(message => message.role === 'user' && message.requestId === uncertainRequest)) {
+      uncertainRequest = undefined
+      if (actionNotice.value === SUBMIT_NOTICE) actionNotice.value = undefined
+    }
+  }
+
+  function trackRunning(next: boolean) {
+    running.value = next
+    if (!next) {
+      transient.value = null
+      cancelRequested.value = false
+      pendingQuestion.value = undefined
+      pendingApproval.value = undefined
+      pendingQueue.value = []
+    }
+  }
+
+  function applyPage(page: NativeChatPage, authoritative = false) {
+    merge(page.messages)
+    loaded.value = true
+    trackRunning(page.running)
+    if (authoritative || page.pendingQuestion) pendingQuestion.value = page.pendingQuestion
+    if (authoritative || page.pendingApproval) pendingApproval.value = page.pendingApproval
+    if (authoritative || page.queue) {
+      const next = [...(page.queue ?? [])]
+      serverQueue.value = next
+      reconcilePendingQueue(undefined, next)
+    }
+    if (authoritative || page.goal !== undefined) goal.value = page.goal ?? null
+    if (!extendedHistory) {
+      hasMore.value = page.hasMore
+      earliestSeq.value = page.earliestSeq ?? page.messages[0]?.seq
+    }
+  }
+
+  function startStream() {
+    const url = endpoint.value
+    if (!url || !isValid(url) || unauthorized || stream || (typeof navigator !== 'undefined' && navigator.onLine === false)) return
+    const controller = stream = new AbortController()
+    const current = () => stream === controller && isValid(url)
+    let sawSnapshot = false
+    let idle: ReturnType<typeof setTimeout> | undefined
+    const resetIdle = () => {
+      clearTimeout(idle)
+      idle = setTimeout(() => controller.abort(), 60_000)
+    }
+    resetIdle()
+    // History is an independent read. A late GET must not roll back a newer live snapshot.
+    const history = new AbortController()
+    void fetchNativeChat(url, AbortSignal.any([controller.signal, history.signal, AbortSignal.timeout(12_000)]))
+      .then(page => { if (current() && !controller.signal.aborted && !sawSnapshot) applyPage(page) })
+      .catch(error => { if (current() && !controller.signal.aborted && !sawSnapshot) recordUnauthorized(error) })
+    void readNativeChatEvents(url, controller.signal, event => {
+      if (!current() || controller.signal.aborted) return
+      resetIdle()
+      if (event.type === 'snapshot') {
+        sawSnapshot = true
+        history.abort()
+        connected.value = true
+        syncNotice.value = undefined
+        retryCount = 0
+        transient.value = null
+        applyPage(event, true)
+      } else if (event.type === 'message') {
+        merge([event.message])
+        if (event.message.role === 'assistant') transient.value = null
+      } else if (event.type === 'state') {
+        trackRunning(event.running)
+        if (event.error && !uncertainRequest) actionNotice.value = event.error
+      } else if (event.type === 'transient') {
+        transient.value = event.message
+      } else if (event.type === 'question/requested') {
+        pendingQuestion.value = event.question
+      } else if (event.type === 'question/resolved') {
+        if (pendingQuestion.value?.eventId === event.eventId) pendingQuestion.value = undefined
+      } else if (event.type === 'approval/requested') {
+        pendingApproval.value = event.approval
+      } else if (event.type === 'approval/resolved') {
+        if (pendingApproval.value?.eventId === event.eventId) pendingApproval.value = undefined
+      } else if (event.type === 'queue') {
+        const next = [...event.queue]
+        serverQueue.value = next
+        reconcilePendingQueue(undefined, next)
+      } else if (event.type === 'goal') {
+        goal.value = event.goal
+      }
+    }).catch(error => {
+      if (current() && !controller.signal.aborted) recordUnauthorized(error)
+    }).finally(() => {
+      clearTimeout(idle)
+      if (!current()) return
+      stream = undefined
+      connected.value = false
+      transient.value = null
+      syncNotice.value = SYNC_NOTICE
+      retry = setTimeout(() => { retry = undefined; startStream() }, Math.min(1000 * 2 ** retryCount++, 8000))
+    })
+  }
+
+  function reconnect() {
+    if (!endpoint.value || unauthorized) return
+    stopsStream()
+    connected.value = false
+    retryCount = 0
+    startStream()
+  }
+
+  function retryConnection() { unauthorized = false; reconnect() }
+
+  async function loadOlder(): Promise<boolean> {
+    const url = endpoint.value
+    const cursor = earliestSeq.value
+    if (!url || !isValid(url) || unauthorized || !hasMore.value || cursor === undefined || older) return false
+    const controller = older = new AbortController()
+    loadingOlder.value = true
+    try {
+      const page = await fetchNativeChat(url, AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]), cursor)
+      if (older !== controller || !isValid(url)) return false
+      merge(page.messages)
+      extendedHistory = true
+      const nextCursor = page.earliestSeq ?? page.messages[0]?.seq
+      hasMore.value = page.hasMore && nextCursor !== undefined && nextCursor < cursor
+      earliestSeq.value = nextCursor ?? cursor
+      if (actionNotice.value === '暂时无法读取更早的记录，请重试。') actionNotice.value = undefined
+      return true
+    } catch (error) {
+      if (older === controller && isValid(url) && !recordUnauthorized(error)) actionNotice.value = '暂时无法读取更早的记录，请重试。'
+      return false
+    } finally {
+      if (older === controller) { older = undefined; loadingOlder.value = false }
+    }
+  }
+
+  async function mutate(
+    action: 'prompt' | 'cancel',
+    body: { text?: string; requestId?: string; mode?: 'queue' | 'steer' },
+  ): Promise<void> {
+    const url = endpoint.value
+    if (!url || !isValid(url) || mutation || unauthorized) return
+    const controller = mutation = new AbortController()
+    const pending = action === 'prompt' ? submitting : cancelling
+    pending.value = true
+    actionNotice.value = undefined
+    uncertainRequest = undefined
+    try {
+      await postNativeChat(url, action, body, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
+      if (mutation === controller && isValid(url) && action === 'cancel' && running.value) cancelRequested.value = true
+    } catch (error) {
+      if (action === 'prompt' && body.requestId) {
+        pendingQueue.value = pendingQueue.value.filter(item => item.requestId !== body.requestId)
+      }
+      if (!isValid(url) || mutation !== controller || recordUnauthorized(error)) return
+      if (action === 'prompt' && !durable.value.some(message => message.role === 'user' && message.requestId === body.requestId)) {
+        uncertainRequest = body.requestId
+        actionNotice.value = SUBMIT_NOTICE
+      } else if (action === 'cancel') {
+        actionNotice.value = '未能确认取消是否受理，请以会话状态为准。'
+      }
+      // Recover reads only; a prompt is never retried automatically.
+      reconnect()
+    } finally {
+      if (mutation === controller) { mutation = undefined; pending.value = false }
+    }
+  }
+
+  function submit(text: string, requestId: string, mode: 'queue' | 'steer' = 'queue') {
+    const trimmed = text.trim()
+    if (!trimmed) return
+    if (running.value) {
+      pendingQueue.value = [
+        ...pendingQueue.value.filter(item => item.requestId !== requestId),
+        {
+          id: `pending:${requestId}`,
+          requestId,
+          placement: mode === 'steer' ? 'steering' : 'queued',
+          text: trimmed,
+          pending: true,
+        },
+      ]
+    }
+    return mutate('prompt', { text: trimmed, requestId, mode })
+  }
+  function cancel() { if (running.value && !cancelRequested.value) return mutate('cancel', {}) }
+
+  async function updateQueueItem(
+    itemId: string,
+    action: { kind: 'edit'; text: string } | { kind: 'remove' } | { kind: 'steer' },
+  ): Promise<void> {
+    const url = endpoint.value
+    if (!url || !isValid(url) || queueAbort || unauthorized) return
+    const controller = queueAbort = new AbortController()
+    updatingQueueId.value = itemId
+    actionNotice.value = undefined
+    try {
+      await postNativeChat(url, 'queue', { itemId, action }, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
+    } catch (error) {
+      if (!isValid(url) || queueAbort !== controller || recordUnauthorized(error)) return
+      actionNotice.value = '排队消息操作失败，请重试。'
+      reconnect()
+    } finally {
+      if (queueAbort === controller) { queueAbort = undefined; updatingQueueId.value = null }
+    }
+  }
+
+  async function sendInteractionResponse(
+    kind: 'question' | 'approval',
+    eventId: string,
+    payload: object,
+  ): Promise<void> {
+    const url = endpoint.value
+    if (!url || !isValid(url) || respondAbort || unauthorized) return
+    const controller = respondAbort = new AbortController()
+    responding.value = true
+    actionNotice.value = undefined
+    try {
+      await postNativeChat(url, 'respond', { kind, eventId, ...payload }, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
+      if (respondAbort === controller && isValid(url)) {
+        if (kind === 'question' && pendingQuestion.value?.eventId === eventId) pendingQuestion.value = undefined
+        if (kind === 'approval' && pendingApproval.value?.eventId === eventId) pendingApproval.value = undefined
+      }
+    } catch (error) {
+      if (!isValid(url) || respondAbort !== controller || recordUnauthorized(error)) return
+      if (error instanceof NativeChatError && error.status === 409) {
+        if (kind === 'question' && pendingQuestion.value?.eventId === eventId) pendingQuestion.value = undefined
+        if (kind === 'approval' && pendingApproval.value?.eventId === eventId) pendingApproval.value = undefined
+        actionNotice.value = '该请求已失效或已处理，请刷新重试。'
+        reconnect()
+      } else {
+        actionNotice.value = '未能提交确认，请重试。'
+      }
+    } finally {
+      if (respondAbort === controller) { respondAbort = undefined; responding.value = false }
+    }
+  }
+
+  async function updateGoal(
+    action: { kind: 'edit'; objective: string } | { kind: 'pause' } | { kind: 'resume' } | { kind: 'clear' },
+  ): Promise<void> {
+    const url = endpoint.value
+    const current = goal.value
+    if (!url || !isValid(url) || !current || goalAbort || unauthorized) return
+    const controller = goalAbort = new AbortController()
+    updatingGoal.value = true
+    actionNotice.value = undefined
+    try {
+      const res = await postNativeChat(url, 'goal', {
+        id: current.id,
+        revision: current.revision,
+        action,
+      }, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])) as { goal?: unknown } | undefined
+      if (goalAbort === controller && isValid(url) && res && 'goal' in res) {
+        const nextGoal = parseNativeGoal(res.goal)
+        if (nextGoal !== undefined) goal.value = nextGoal
+      }
+    } catch (error) {
+      if (!isValid(url) || goalAbort !== controller || recordUnauthorized(error)) return
+      actionNotice.value = '目标操作失败，请重试。'
+      reconnect()
+    } finally {
+      if (goalAbort === controller) { goalAbort = undefined; updatingGoal.value = false }
+    }
+  }
+
+  function respondQuestion(answers: readonly NativeQuestionAnswerEntry[] | { cancelled: true }) {
+    const q = pendingQuestion.value
+    if (!q) return
+    return sendInteractionResponse('question', q.eventId, Array.isArray(answers) ? { answers } : { cancelled: true })
+  }
+
+  function respondApproval(outcome: 'allowed-once' | 'rejected') {
+    const appr = pendingApproval.value
+    if (!appr) return
+    return sendInteractionResponse('approval', appr.eventId, { outcome })
+  }
+
+  const onVisible = () => { if (document.visibilityState === 'visible') reconnect() }
+  const onOnline = () => reconnect()
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+  if (typeof window !== 'undefined') window.addEventListener('online', onOnline)
+  watch(endpoint, () => { stopAndClear(); startStream() }, { immediate: true, flush: 'sync' })
+  onScopeDispose(() => {
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+    if (typeof window !== 'undefined') window.removeEventListener('online', onOnline)
+    stopAndClear()
+  })
+  const canSubmit = computed(() => loaded.value && !submitting.value && !cancelling.value && !unauthorized)
+  return { messages, running, loaded, connected, hasMore, loadingOlder, submitting, cancelling, responding,
+    updatingQueueId, updatingGoal, cancelRequested, pendingQuestion, pendingApproval, goal, queue, syncNotice, actionNotice,
+    canSubmit, retryConnection, submit, cancel, updateQueueItem, updateGoal, respondQuestion, respondApproval, loadOlder }
+}
