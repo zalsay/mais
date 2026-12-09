@@ -241,7 +241,6 @@ export class UserStore {
 
 export interface AuthSession {
   readonly username: string
-  readonly userCreatedAt: string
   readonly role: UserRole
   readonly expiresAt: number
 }
@@ -259,7 +258,7 @@ export class AuthSessionManager {
     const token = randomBytes(32).toString('hex')
     const digest = sha256Hex(token)
     const expiresAt = Date.now() + this.ttlMs
-    this.sessions.set(digest, { username: user.username, userCreatedAt: user.createdAt, role: user.role, expiresAt })
+    this.sessions.set(digest, { username: user.username, role: user.role, expiresAt })
     return { token, expiresAt }
   }
 

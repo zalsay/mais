@@ -28,17 +28,6 @@
 | `GET /pending` | 取待办 prompt（取走即进入可见性窗口） |
 | `POST /resolve` | `{ sessionId, taskId?, text, state? }` 发出消息或结束本轮，`state` ∈ `in-progress` / `completed` / `input-required` / `failed` |
 | `GET /healthz` | `{ status, pending }` |
-| `POST /proactive` | `{ text }` 主动消息：写入专属的「主动消息」会话并立即经隧道发出（断线时先落盘、重连后补发），不需要任何待办 prompt |
-
-多条回复使用 `/pending` 返回的同一个待办 `id` 作为 `taskId`：
-
-```jsonl
-{"sessionId":"…","taskId":"…","state":"in-progress","text":"收到了。"}
-{"sessionId":"…","taskId":"…","state":"in-progress","text":"初步检查已完成。"}
-{"sessionId":"…","taskId":"…","state":"completed","text":"这是最终结果。"}
-```
-
-`in-progress` 必须携带 `taskId` 和非空正文；同一轮的结束请求也须带这个 ID，迟到的旧请求不会作用到新一轮。旧的单条回复调用仍可只传 `sessionId` 和 `text`，默认结束本轮。多条回复不是多轮并发：单个会话仍只有一轮在途。
 
 多条回复使用 `/pending` 返回的同一个待办 `id` 作为 `taskId`：
 
@@ -89,7 +78,6 @@ node packages/muse-agent-acp/dist/cli.js   # 默认监听 ws://127.0.0.1:9481/ac
 | `MUSE_HUB_URL` / `MUSE_HUB_API_KEY` | — | 反向注册地址与 API Key |
 | `MUSE_WAKE_HOST` / `MUSE_WAKE_PORT` | `127.0.0.1` / `9482` | 唤醒控制口（PORT=0 关闭，关了 prompt 无人执行） |
 | `MUSE_WAKE_VISIBILITY_MS` | `600000` | 取走未回填任务的可见性窗口 |
-| `MUSE_WAKE_STATE_FILE` | — | 队列落盘文件（JSON）：待办 prompt 与会话记录持久化，进程重启后恢复，回复改走当前连接发出 |
 | `MUSE_PROMPT_TIMEOUT_MS` | `1800000` | 单条 prompt 最长等待（超时丢弃待办并报错） |
 
 ## 开发

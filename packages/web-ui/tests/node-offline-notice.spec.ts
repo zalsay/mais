@@ -235,7 +235,6 @@ describe('return to the app home', () => {
   it('tracks historyLoading while opening a session until history finishes loading', async () => {
     const store = useHubStore()
     await store.connectHub()
-    await store.loadServerSessions(active.serverId)
     const origFetch = globalThis.fetch
     let resolveHistory!: () => void
     vi.stubGlobal('fetch', async (rawPath: string, init?: RequestInit) => {

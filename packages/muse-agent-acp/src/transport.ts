@@ -269,30 +269,16 @@ export function startReverseTunnelConnector(
     const headers: Record<string, string> = {
       authorization: `Bearer ${activeTrust.connectionToken}`,
       [NODE_HEADERS.nodeId]: config.nodeId,
-      // No nodeName header: the Hub authenticates the tunnel by nodeId +
-      // trustId and already knows the display name from registration.
-      // Sending it anyway once crashed the node — display names may
-      // contain CJK (e.g. "Muse-竹子") and Node rejects non-Latin-1
-      // header values with ERR_INVALID_CHAR.
+      [NODE_HEADERS.nodeName]: config.displayName,
       [NODE_HEADERS.trustId]: activeTrust.trustId,
       [NODE_HEADERS.pluginVersion]: museNodeVersion,
     }
 
-    let ws: WebSocket
-    try {
-      ws = new WebSocket(wsUrl, {
-        headers,
-        maxPayload: config.maxWsMessageBytes,
-        agent: proxyAgentFor(wsUrl),
-      })
-    } catch (error) {
-      // A synchronous throw here (e.g. an invalid header) used to be an
-      // unhandled rejection that killed the process and spun systemd's
-      // restart loop. Treat it like any other connect failure instead.
-      logger.warn(`muse-agent-acp WebSocket connect failed: ${error instanceof Error ? error.message : String(error)}`)
-      scheduleReconnect()
-      return
-    }
+    const ws = new WebSocket(wsUrl, {
+      headers,
+      maxPayload: config.maxWsMessageBytes,
+      agent: proxyAgentFor(wsUrl),
+    })
     currentSocket = ws
 
     let alive = true

@@ -31,7 +31,7 @@ export async function startMuseNode(
   logger: TransportLogger & MuseAgentLogger,
 ): Promise<RunningMuseNode> {
   const config = resolveMuseNodeConfig(raw)
-  const queue = new WakeQueue(config.wakeVisibilityMs, config.wakeStateFile)
+  const queue = new WakeQueue(config.wakeVisibilityMs)
   const makeAgent = createMuseAcpAgent({
     queue,
     nodeId: config.nodeId,

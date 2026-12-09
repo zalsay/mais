@@ -1,5 +1,0 @@
-# Mais 3081 DSH runtime patch
-
-`0.2.2-rc.2-anthropic-adaptive.patch` is the source patch for the Mais dedicated DSH instance (3081). It targets `deepseek-ai/deepseek-harness` commit `ddac96760b6edf8fa0fe17cbdcf0b512f4c12b2c`, not Hub's TypeScript sources. Apply it to that revision from the DSH repository root with `git apply --check` and `git apply`; build `packages/llm/llm-pi-ai` with that checkout's locked dependencies. Test the `compat switches` catalog cases and the adapter's reasoning-effort dispatch before using the rebuilt module.
-
-The live 3081 container already has the verified module at `@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js`; its SHA-256 at integration is `a2b168c9446e1d4918aed25bf1edcc00988ab0fa02bb57372406b35ea3de7274`. A Hub/Web deployment must leave it in place. When rebuilding DSH from the unpatched release, explicitly include the patched module, preserve the profile/session volume, and verify the adaptive and legacy Anthropic request bodies against a local fixture before switching traffic. Re-check compatibility before applying this patch to a different DSH revision.

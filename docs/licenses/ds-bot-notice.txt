@@ -1,8 +1,0 @@
-DS Bot
-Copyright 2026 Fei2411 and the DS Bot contributors
-
-The avatar paths, decals and eye geometry in packages/web-ui/src/utils/botCatalog.ts
-are adapted from DS Bot (https://github.com/Fei-Craft/DS-Bot), revision
-5af851bb634f97f6db3c12bc08d0bd68204ec292, ds-bot/src/client/characters.js.
-Mais selects a subset and uses its own catalog types, labels and rendering.
-The Apache License, Version 2.0, is reproduced in ds-bot-apache-2.0.txt.

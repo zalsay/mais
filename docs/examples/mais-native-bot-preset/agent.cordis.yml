@@ -1,9 +1,0 @@
-# Add only to the account's trusted Mais main Bot preset; remove its old
-# serverName: mais MCP row. Keep other tools and the existing session.
-# Use the installed package or the trusted absolute path to dist/bot-tools.js.
-- id: mais-joined-bot-tools
-  name: '@dsh-hub/dsh-plugin-acp/bot-tools'
-  config:
-    mode: joined
-    hubUrl: https://your-mais.example
-    tokenEnv: MAIS_NATIVE_TOOLS_TOKEN
