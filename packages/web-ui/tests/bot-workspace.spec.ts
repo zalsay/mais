@@ -230,7 +230,7 @@ describe('buildJoinedBotsList', () => {
     const pinia = createPinia()
     try {
       const store = useHubStore(pinia)
-      await store.refreshAll()
+      await store.refreshNodes()
       await store.openSession('n1', 'joined-1')
       expect(store.activeSession?.models?.current).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
 
@@ -311,7 +311,7 @@ describe('buildJoinedBotsList', () => {
     const pinia = createPinia()
     try {
       const store = useHubStore(pinia)
-      await store.refreshAll()
+      await store.refreshNodes()
       await store.openSession('n1', 'joined-1')
 
       // 1. Unset reasoningEffort omits reasoningEffort on model switch, and updates optimistically
@@ -409,7 +409,7 @@ describe('buildJoinedBotsList', () => {
     const pinia = createPinia()
     try {
       const store = useHubStore(pinia)
-      await store.refreshAll()
+      await store.refreshNodes()
       await store.openSession('n1', 'joined-1')
       await expect(
         store.selectModel('deepseek', 'deepseek-reasoner', 'n1::joined-1', 'xhigh'),

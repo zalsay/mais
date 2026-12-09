@@ -369,6 +369,11 @@ export const useHubStore = defineStore('hub', () => {
   const offlineNotifiedNodeIds = new Set<string>()
 
   const nodes = ref<HubNodeInfo[]>([])
+  const nodesLoading = ref(true)
+  const serverSessionLoads = ref(new Map<string,
+    { status: 'loading' | 'loaded' } | { status: 'error'; message: string }
+  >())
+  const sessionListRequests = new Map<string, { controller: AbortController; promise: Promise<void> }>()
   const sessionsMap = ref<Map<string, HubSessionView>>(new Map())
   const coordinatorRemoteMessages = ref<CoordinatorMessage[]>([])
   const coordinatorTasks = ref<MaisTask[]>([])
@@ -458,6 +463,7 @@ export const useHubStore = defineStore('hub', () => {
   onScopeDispose(() => {
     if (typeof window !== 'undefined') window.removeEventListener('storage', onNativeWebStorageChange)
     stopEvents?.()
+    resetServerSessionLoads()
     dismissOfflineNotice()
     cancelHomeRedirect()
     resetCoordinatorView()
@@ -574,6 +580,8 @@ export const useHubStore = defineStore('hub', () => {
     stopEvents = undefined
     closeActiveSession()
     nodes.value = []
+    nodesLoading.value = false
+    resetServerSessionLoads()
     sessionsMap.value.clear()
     resetCoordinatorView()
     offlineNotifiedNodeIds.clear()
@@ -701,6 +709,7 @@ export const useHubStore = defineStore('hub', () => {
       } else if (event.frame.type === 'hub/node-removed') {
         const removedServerId = event.frame.serverId
         offlineNotifiedNodeIds.delete(removedServerId)
+        resetServerSessionLoads(removedServerId)
         nodes.value = nodes.value.filter(n => n.serverId !== removedServerId)
         for (const [k, v] of sessionsMap.value.entries()) {
           if (v.serverId === removedServerId) {
@@ -1041,6 +1050,11 @@ export const useHubStore = defineStore('hub', () => {
 
   async function connectHub(options?: { baseUrl?: string; token?: string }): Promise<void> {
     const epoch = ++hubConnectEpoch
+    nodesLoading.value = true
+    resetServerSessionLoads()
+    closeActiveSession()
+    nodes.value = []
+    sessionsMap.value.clear()
     resetMaisNativeWeb()
     if (options?.baseUrl !== undefined && options.baseUrl !== hubBaseUrl.value) {
       offlineNotifiedNodeIds.clear()
@@ -1082,16 +1096,8 @@ export const useHubStore = defineStore('hub', () => {
       authRequiresLogin.value = false
       void refreshMaisNativeWeb()
       if (authStatus.user) void refreshMaisBotSessions()
-      const [nodeList, sessionRes] = await Promise.all([
-        client.fetchNodes(),
-        client.fetchSessions(),
-      ])
+      await refreshNodes()
       if (epoch !== hubConnectEpoch || homeRedirectNotice.value) return
-      applyNodeList(nodeList)
-      sessionsMap.value.clear()
-      for (const s of sessionRes.items) {
-        upsertSessionFromSummary(s)
-      }
       hubConnected.value = true
       stopEvents = client.connectEvents(applyDownlinkEvent, (connected) => {
         hubConnected.value = connected
@@ -1104,6 +1110,8 @@ export const useHubStore = defineStore('hub', () => {
       const status = (error as { status?: number })?.status
       if (status === 401 || homeRedirectNotice.value) return
       connectionError.value = error instanceof Error ? error.message : String(error)
+    } finally {
+      if (epoch === hubConnectEpoch) nodesLoading.value = false
     }
   }
 
@@ -1157,19 +1165,59 @@ export const useHubStore = defineStore('hub', () => {
     await client.changePassword({ currentPassword, newPassword })
   }
 
-  async function refreshAll(): Promise<void> {
-    const [nodeList, sessionRes] = await Promise.all([
-      client.fetchNodes(),
-      client.fetchSessions(),
-    ])
-    applyNodeList(nodeList)
-    for (const s of sessionRes.items) {
-      upsertSessionFromSummary(s)
-    }
+  async function refreshNodes(): Promise<void> {
+    const epoch = hubConnectEpoch
+    const list = await client.fetchNodes()
+    if (epoch === hubConnectEpoch && !homeRedirectNotice.value) applyNodeList(list)
   }
 
+  function resetServerSessionLoads(serverId?: string): void {
+    if (serverId !== undefined) {
+      sessionListRequests.get(serverId)?.controller.abort()
+      sessionListRequests.delete(serverId)
+      serverSessionLoads.value.delete(serverId)
+      return
+    }
+    for (const { controller } of sessionListRequests.values()) controller.abort()
+    sessionListRequests.clear()
+    serverSessionLoads.value.clear()
+  }
+
+  function loadServerSessions(serverId: string, refresh = false): Promise<void> {
+    const pending = sessionListRequests.get(serverId)
+    if (pending) return pending.promise
+    if (!nodes.value.some(node => node.serverId === serverId && node.status === 'online')
+      || (!refresh && serverSessionLoads.value.get(serverId)?.status === 'loaded')) return Promise.resolve()
+
+    const controller = new AbortController()
+    serverSessionLoads.value.set(serverId, { status: 'loading' })
+    const promise = client.fetchSessions(serverId, controller.signal).then(({ items, errors }) => {
+      if (controller.signal.aborted) return
+      for (const session of items) upsertSessionFromSummary(session)
+      const error = errors.find(error => error.serverId === serverId)
+      serverSessionLoads.value.set(serverId, error ? { status: 'error', message: error.message } : { status: 'loaded' })
+    }).catch(error => {
+      if (!controller.signal.aborted) {
+        serverSessionLoads.value.set(serverId, {
+          status: 'error', message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }).finally(() => {
+      if (sessionListRequests.get(serverId)?.controller === controller) sessionListRequests.delete(serverId)
+    })
+    sessionListRequests.set(serverId, { controller, promise })
+    return promise
+  }
+
+  let sessionOpenAttempt = 0
+
   async function openSession(serverId: string, sessionId: string): Promise<void> {
+    const attempt = ++sessionOpenAttempt
     const k = sessionKey(serverId, sessionId)
+    if (!sessionsMap.value.has(k)) {
+      await loadServerSessions(serverId, true)
+      if (attempt !== sessionOpenAttempt) return
+    }
     const cur = sessionsMap.value.get(k)
     if (!cur || !isWorkspaceVisibleSession(cur)) return
     activeSessionKey.value = k
@@ -1292,6 +1340,7 @@ export const useHubStore = defineStore('hub', () => {
   }
 
   function closeActiveSession(): void {
+    ++sessionOpenAttempt
     isDrawerOpen.value = false
     activeSessionKey.value = null
   }
@@ -1538,7 +1587,6 @@ export const useHubStore = defineStore('hub', () => {
     const { sessionId } = await client.callRpc<{ sessionId: string }>(cur.serverId, 'session.fork', {
       sessionId: cur.sessionId,
     })
-    await refreshAll()
     await openSession(cur.serverId, sessionId)
   }
 
@@ -1668,6 +1716,7 @@ export const useHubStore = defineStore('hub', () => {
 
   async function removeServer(serverId: string): Promise<void> {
     await client.removeNode(serverId)
+    resetServerSessionLoads(serverId)
     offlineNotifiedNodeIds.delete(serverId)
     if (localNodeAppearances.value[serverId]) {
       const nextLocal = { ...localNodeAppearances.value }
@@ -1706,7 +1755,7 @@ export const useHubStore = defineStore('hub', () => {
 
   async function revokeNodeTrust(serverId: string): Promise<void> {
     await client.revokeNodeTrust(serverId)
-    await refreshAll()
+    await refreshNodes()
   }
 
   function resetCoordinatorView(): void {
@@ -1929,7 +1978,6 @@ export const useHubStore = defineStore('hub', () => {
           ...(resolvedSessionId ? { sessionTarget: { serverId: target.serverId, sessionId: resolvedSessionId } } : {}),
           time: Date.now(),
         })
-        void refreshAll().catch(() => undefined)
       } else {
         coordinatorRemoteMessages.value.push({
           id: `coord-e-${id}`,
@@ -1974,6 +2022,8 @@ export const useHubStore = defineStore('hub', () => {
     apiKeys,
     configApiKeyCount,
     nodes,
+    nodesLoading,
+    serverSessionLoads,
     sessions,
     workspaceSessions,
     filteredSessions,
@@ -2014,7 +2064,8 @@ export const useHubStore = defineStore('hub', () => {
     createHubUser,
     deleteHubUser,
     changeOwnPassword,
-    refreshAll,
+    refreshNodes,
+    loadServerSessions,
     openSession,
     refreshSessionModels,
     loadOlderHistory,

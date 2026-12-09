@@ -494,6 +494,7 @@ async function dispatchCurrentBotPrompt(
   if (!bot) return
   if (store.activeSession?.key !== bot.key) {
     await store.openSession(bot.serverId, bot.sessionId)
+    if (store.activeSession?.key !== bot.key) return
   }
   const payload = outgoingAttachments.map(att => ({
     kind: att.kind,

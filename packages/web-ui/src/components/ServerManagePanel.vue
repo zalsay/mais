@@ -32,7 +32,11 @@ onMounted(() => {
   customizingId.value = null
   confirmRemoveId.value = null
   errorMsg.value = ''
-  void store.refreshAll()
+  if (!store.nodesLoading) {
+    void store.refreshNodes().catch(error => {
+      errorMsg.value = error instanceof Error ? error.message : String(error)
+    })
+  }
 })
 
 function toggleCustomize(serverId: string): void {
@@ -125,7 +129,12 @@ async function confirmRemove(serverId: string): Promise<void> {
       {{ errorMsg }}
     </p>
 
-    <div v-if="store.nodes.length === 0" class="rounded-2xl border border-studio-border bg-studio-panel py-12 text-center flex flex-col items-center gap-3 text-studio-muted">
+    <p v-if="store.nodesLoading" role="status" class="flex items-center justify-center gap-2 py-12 text-xs text-studio-muted">
+      <span aria-hidden="true" class="material-symbols-outlined motion-safe:animate-spin">progress_activity</span>
+      正在加载服务器…
+    </p>
+    <p v-else-if="store.nodes.length === 0 && store.connectionError" role="alert" class="text-xs text-rose-300">{{ store.connectionError }}</p>
+    <div v-else-if="store.nodes.length === 0 && !errorMsg" class="rounded-2xl border border-studio-border bg-studio-panel py-12 text-center flex flex-col items-center gap-3 text-studio-muted">
       <span class="material-symbols-outlined ui-icon-lg text-studio-accent">dns</span>
       <p class="text-xs">暂无已接入的服务器</p>
       <button

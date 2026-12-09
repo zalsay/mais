@@ -276,8 +276,8 @@ export class HubClient {
     })
   }
 
-  async fetchSessions(): Promise<{ items: HubSessionSummary[]; errors: Array<{ serverId: string; message: string }> }> {
-    return this.requestJson('/api/sessions')
+  async fetchSessions(serverId: string, signal: AbortSignal): Promise<{ items: HubSessionSummary[]; errors: Array<{ serverId: string; message: string }> }> {
+    return this.requestJson(`/api/sessions?serverId=${encodeURIComponent(serverId)}`, { signal })
   }
 
   async fetchCoordinatorTasks(signal: AbortSignal, status?: MaisTaskStatus): Promise<MaisTask[]> {

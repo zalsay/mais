@@ -311,7 +311,7 @@ describe('Mais native Web access', () => {
             errors: [],
           })
         }
-        if (pathname === '/api/nodes') return Response.json({ nodes: [] })
+        if (pathname === '/api/nodes') return Response.json({ nodes: [{ serverId: 'node_macbook', displayName: 'MacBook', status: 'online', transport: 'reverse' }] })
         if (pathname === '/api/auth/status') return Response.json({ authenticated: true, user: user('sisu') })
         if (pathname === '/api/mais-bot/sessions') return Response.json({ items: [], available: true })
         return Response.json({ ok: true })
@@ -319,7 +319,8 @@ describe('Mais native Web access', () => {
       vi.stubGlobal('fetch', fetch)
       const store = useHubStore(pinia)
       store.currentUser = user('sisu')
-      await store.refreshAll()
+      await store.refreshNodes()
+      await store.loadServerSessions('node_macbook')
       const joined = store.sessions.find(s => s.sessionId === 'sess-joined-1')
       expect(joined?.goal).toEqual({
         id: 'g-1',

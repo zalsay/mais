@@ -19,8 +19,9 @@ beforeEach(() => {
   pinia = createPinia()
   vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
   fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
-    if (url === '/api/nodes') return Response.json({ nodes: [] })
-    if (url === '/api/sessions') return Response.json({ items: [parent, child, childWithParent, acp], errors: [] })
+    if (url === '/api/nodes') return Response.json({ nodes: ['node', 'acp-node'].map(serverId => ({ serverId, displayName: serverId, status: 'online', transport: 'reverse' })) })
+    if (url === '/api/sessions?serverId=node') return Response.json({ items: [parent, child, childWithParent], errors: [] })
+    if (url === '/api/sessions?serverId=acp-node') return Response.json({ items: [acp], errors: [] })
     if (url === '/api/nodes/node/rpc') {
       const { method, payload } = JSON.parse(String(init?.body))
       if (method === 'session.history' && payload.sessionId !== 'parent') {
@@ -41,7 +42,10 @@ afterEach(() => {
 
 it('excludes subagents before grouping, searching and counting workspace sessions', async () => {
   const store = useHubStore(pinia)
-  await store.refreshAll()
+  await store.refreshNodes()
+  await store.loadServerSessions('node')
+
+  await store.loadServerSessions('acp-node')
 
   expect(store.filteredSessionGroups.map(group => group.sessions.map(session => session.sessionId)))
     .toEqual([['parent'], ['acp']])
@@ -56,7 +60,8 @@ it('excludes subagents before grouping, searching and counting workspace session
 
 it('does not open known subagents or fetch their history from a direct entry', async () => {
   const store = useHubStore(pinia)
-  await store.refreshAll()
+  await store.refreshNodes()
+  await store.loadServerSessions('node')
   await store.openSession('node', 'parent')
   expect(store.activeSession).toMatchObject({ sessionId: 'parent', historyLoaded: true })
   expect(fetchMock).toHaveBeenCalledWith('/api/nodes/node/rpc', expect.objectContaining({
