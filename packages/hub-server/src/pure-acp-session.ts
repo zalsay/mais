@@ -191,6 +191,26 @@ export class PureAcpSessionStore {
     return (this.sessions.get(sessionId)?.events.length ?? 0) > 0
   }
 
+  /**
+   * Every session this store knows about, including ones that only exist
+   * because the node pushed messages into them (e.g. proactive messages
+   * sent outside any prompt turn). Lets the Hub surface such sessions in
+   * the session list even when the node's own list omits them.
+   */
+  listKnownSessions(): Array<{
+    readonly sessionId: string
+    readonly cwd?: string
+    readonly title?: string
+    readonly updatedAt: number
+  }> {
+    return [...this.sessions.entries()].map(([sessionId, state]) => ({
+      sessionId,
+      cwd: state.cwd,
+      title: state.title,
+      updatedAt: state.updatedAt,
+    }))
+  }
+
   beginTurn(sessionId: string, content: ReadonlyArray<Record<string, unknown>>): {
     readonly turnStart: PureAcpRecordedEvent
     readonly userMessage: PureAcpRecordedEvent

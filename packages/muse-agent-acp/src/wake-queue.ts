@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http'
 import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 
 /**
  * Local wake queue: the execution backend of the Muse ACP node now that the
@@ -35,7 +36,7 @@ interface PendingEntry extends WakeItem {
   readonly reject: (error: Error) => void
 }
 
-interface WakeReply {
+export interface WakeReply {
   readonly messageId: string
   readonly text: string
 }
@@ -44,15 +45,153 @@ export interface TranscriptEntry {
   readonly role: 'user' | 'agent'
   readonly text: string
   readonly messageId?: string
+  /** Set only for messages posted via postProactive (not prompt replies). */
+  readonly proactive?: boolean
+}
+
+interface PersistedEntry {
+  readonly id: string
+  readonly sessionId: string
+  readonly text: string
+  readonly enqueuedAt: number
+  readonly requiresTaskId?: boolean
+}
+
+interface PersistedState {
+  readonly entries: PersistedEntry[]
+  readonly transcripts: Array<[string, TranscriptEntry[]]>
+  readonly proactiveSessionId?: string
+  readonly proactiveAcked?: number
 }
 
 export class WakeQueue {
   private readonly visibilityMs: number
+  private readonly stateFile?: string
   private readonly entries = new Map<string, PendingEntry>()
   private readonly transcripts = new Map<string, TranscriptEntry[]>()
+  /**
+   * Replies for prompts restored from disk (their ACP connection died with
+   * the old process) are routed here so the agent can still emit them on
+   * whatever connection is live now.
+   */
+  detachedReplySink?: (sessionId: string, reply: WakeReply) => void
+  /**
+   * Proactive messages the node itself initiates (see postProactive) are
+   * routed here so the agent can emit them on the live connection.
+   */
+  onProactive?: (sessionId: string, text: string) => void
+  private proactiveSessionId?: string
+  private proactiveAcked = 0
 
-  constructor(visibilityMs = 10 * 60 * 1000) {
+  constructor(visibilityMs = 10 * 60 * 1000, stateFile?: string) {
     this.visibilityMs = visibilityMs
+    this.stateFile = stateFile
+    if (stateFile) this.restore()
+  }
+
+  private restore(): void {
+    try {
+      if (!this.stateFile || !existsSync(this.stateFile)) return
+      const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8')) as PersistedState
+      if (typeof parsed.proactiveSessionId === 'string' && parsed.proactiveSessionId) {
+        this.proactiveSessionId = parsed.proactiveSessionId
+      }
+      if (typeof parsed.proactiveAcked === 'number' && parsed.proactiveAcked > 0) {
+        this.proactiveAcked = parsed.proactiveAcked
+      }
+      for (const [sessionId, entries] of parsed.transcripts ?? []) {
+        this.transcripts.set(sessionId, [...entries])
+      }
+      for (const entry of parsed.entries ?? []) {
+        this.entries.set(entry.sessionId, {
+          ...entry,
+          // No ACP promise survives a restart: replies go to the detached
+          // sink instead, and the item is immediately pending again.
+          onReply: (reply) => this.detachedReplySink?.(entry.sessionId, reply),
+          resolve: () => {},
+          reject: () => {},
+        })
+      }
+    } catch {
+      // A corrupt state file must never stop the node from starting.
+    }
+  }
+
+  private save(): void {
+    if (!this.stateFile) return
+    try {
+      const state: PersistedState = {
+        entries: [...this.entries.values()].map(entry => ({
+          id: entry.id,
+          sessionId: entry.sessionId,
+          text: entry.text,
+          enqueuedAt: entry.enqueuedAt,
+          requiresTaskId: entry.requiresTaskId,
+        })),
+        transcripts: [...this.transcripts.entries()],
+        proactiveSessionId: this.proactiveSessionId,
+        proactiveAcked: this.proactiveAcked,
+      }
+      const tmp = `${this.stateFile}.tmp`
+      writeFileSync(tmp, JSON.stringify(state))
+      renameSync(tmp, this.stateFile)
+    } catch {
+      // Persistence is best-effort; the in-memory queue keeps working.
+    }
+  }
+
+  /**
+   * The dedicated session this node speaks in unprompted. Created once and
+   * persisted, so proactive messages accumulate in one place and the Hub
+   * can list and replay the session like any other.
+   */
+  ensureProactiveSession(): string {
+    if (!this.proactiveSessionId) {
+      this.proactiveSessionId = randomUUID()
+      if (!this.transcripts.has(this.proactiveSessionId)) {
+        this.transcripts.set(this.proactiveSessionId, [])
+      }
+      this.save()
+    }
+    return this.proactiveSessionId
+  }
+
+  get proactiveSession(): string | undefined {
+    return this.proactiveSessionId
+  }
+
+  /**
+   * Record a proactive (node-initiated) message in the dedicated session
+   * and hand it to the agent for emission. The transcript entry is saved
+   * first, so the message survives a restart even if it cannot be emitted
+   * right now; the agent buffers the emission until a connection is live.
+   */
+  postProactive(text: string): string {
+    const sessionId = this.ensureProactiveSession()
+    this.appendTranscript(sessionId, { role: 'agent', text, proactive: true })
+    this.onProactive?.(sessionId, text)
+    return sessionId
+  }
+
+  /**
+   * Proactive messages recorded but not yet confirmed emitted. Emission is
+   * acknowledged per message (ackProactive) only after the agent actually
+   * sent it, so a message posted while disconnected — or lost with an
+   * in-memory buffer in a process restart — is re-emitted on the next
+   * connection instead of being silently dropped.
+   */
+  unackedProactive(): string[] {
+    if (!this.proactiveSessionId) return []
+    const agentTexts = (this.transcripts.get(this.proactiveSessionId) ?? [])
+      .filter(entry => entry.role === 'agent' && entry.proactive === true)
+      .map(entry => entry.text)
+    return agentTexts.slice(this.proactiveAcked)
+  }
+
+  ackProactive(count: number): void {
+    if (count <= 0) return
+    this.proactiveAcked += count
+    this.save()
   }
 
   /** Enqueue a prompt; the returned promise settles when the agent resolves it. */
@@ -89,6 +228,7 @@ export class WakeQueue {
         })
       }
     }
+    if (ready.length > 0) this.save()
     return ready
   }
 
@@ -107,6 +247,7 @@ export class WakeQueue {
     if (!entry || (taskId === undefined ? entry.requiresTaskId : entry.id !== taskId)) return false
     this.entries.delete(sessionId)
     this.recordReply(entry, resolution.text, resolution.state !== 'failed')
+    this.save()
     entry.resolve(resolution)
     return true
   }
@@ -123,6 +264,7 @@ export class WakeQueue {
     const entry = this.entries.get(sessionId)
     if (!entry) return false
     this.entries.delete(sessionId)
+    this.save()
     entry.reject(new Error('cancelled'))
     return true
   }
@@ -143,6 +285,7 @@ export class WakeQueue {
     const list = this.transcripts.get(sessionId) ?? []
     list.push(entry)
     this.transcripts.set(sessionId, list)
+    this.save()
   }
 }
 
@@ -174,6 +317,26 @@ export function startWakeControlServer(
     }
     if (req.method === 'GET' && req.url === '/pending') {
       send(200, { items: queue.listPending() })
+      return
+    }
+    if (req.method === 'POST' && req.url === '/proactive') {
+      const chunks: Buffer[] = []
+      req.on('data', chunk => chunks.push(chunk as Buffer))
+      req.on('end', () => {
+        let parsed: { text?: unknown } | null
+        try {
+          parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof parsed
+        } catch {
+          send(400, { ok: false, error: 'invalid JSON body' })
+          return
+        }
+        if (typeof parsed?.text !== 'string' || !parsed.text.trim()) {
+          send(400, { ok: false, error: 'text is required' })
+          return
+        }
+        const sessionId = queue.postProactive(parsed.text)
+        send(200, { ok: true, sessionId })
+      })
       return
     }
     if (req.method === 'POST' && req.url === '/resolve') {
