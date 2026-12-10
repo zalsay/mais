@@ -25,6 +25,7 @@ interface Row {
   server_id: string
   session_id: string
   text_sha256: string
+  dispatch_id: string | null
   status: FinalStatus | 'sending'
   updated_at: number
 }
@@ -63,7 +64,7 @@ export class BotDispatchLedger {
         bot_id TEXT NOT NULL, request_id TEXT NOT NULL, share_id TEXT NOT NULL,
         server_id TEXT NOT NULL, session_id TEXT NOT NULL, text_sha256 TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('sending', 'accepted', 'unconfirmed')),
-        updated_at INTEGER NOT NULL, PRIMARY KEY (bot_id, request_id)
+        updated_at INTEGER NOT NULL, dispatch_id TEXT, PRIMARY KEY (bot_id, request_id)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS bot_session_web_grants (
         bot_id TEXT NOT NULL, server_id TEXT NOT NULL, session_id TEXT NOT NULL, share_id TEXT NOT NULL,
@@ -84,6 +85,10 @@ export class BotDispatchLedger {
     const grantCols = db.prepare('PRAGMA table_info(bot_session_web_grants)').all() as Array<{ name: string }>
     if (!grantCols.some(col => col.name === 'alias')) {
       db.exec('ALTER TABLE bot_session_web_grants ADD COLUMN alias TEXT;')
+    }
+    const receiptCols = db.prepare('PRAGMA table_info(bot_dispatch_receipts)').all() as Array<{ name: string }>
+    if (!receiptCols.some(col => col.name === 'dispatch_id')) {
+      db.exec('ALTER TABLE bot_dispatch_receipts ADD COLUMN dispatch_id TEXT;')
     }
   }
 
@@ -263,6 +268,11 @@ export class BotDispatchLedger {
     return row && this.matches(row, identity) ? this.receipt(row, identity) : undefined
   }
 
+  readDispatchId(identity: ReceiptIdentity): string | undefined {
+    const row = this.get(identity)
+    if (row && this.matches(row, identity)) return row.dispatch_id ?? undefined
+  }
+
   lookup(request: DispatchRequest): Exclude<Claim, { kind: 'new' }> | undefined {
     const row = this.get(request)
     if (!row) return
@@ -271,18 +281,19 @@ export class BotDispatchLedger {
   }
 
   claim(request: DispatchRequest): Claim {
+    // A caller-chosen ID must not collide in the shared worker's RPC namespace.
+    const dispatchId = randomUUID()
     const inserted = this.db.prepare(`
-      INSERT INTO bot_dispatch_receipts (bot_id, request_id, share_id, server_id, session_id, text_sha256, status, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'sending', ?) ON CONFLICT (bot_id, request_id) DO NOTHING
-    `).run(request.botId, request.requestId, request.shareId, request.serverId, request.sessionId, sha256Hex(request.text), Date.now())
+      INSERT INTO bot_dispatch_receipts (bot_id, request_id, share_id, server_id, session_id, text_sha256, status, updated_at, dispatch_id)
+      VALUES (?, ?, ?, ?, ?, ?, 'sending', ?, ?) ON CONFLICT (bot_id, request_id) DO NOTHING
+    `).run(request.botId, request.requestId, request.shareId, request.serverId, request.sessionId, sha256Hex(request.text), Date.now(), dispatchId)
     if (inserted.changes === 0) {
       const existing = this.lookup(request)
       if (!existing) throw new Error('Dispatch receipt disappeared during admission')
       return existing
     }
     this.inFlight.add(this.key(request))
-    // A caller-chosen ID must not collide in the shared worker's RPC namespace.
-    return { kind: 'new', dispatchId: randomUUID() }
+    return { kind: 'new', dispatchId }
   }
 
   finish(identity: ReceiptIdentity, status: FinalStatus): void {

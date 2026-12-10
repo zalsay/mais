@@ -25,6 +25,7 @@ const eventShape = z.object({ event: z.object({ seq: z.number().int().nonnegativ
 const recordShape = z.object({ source: z.object({ kind: z.string() }), content: z.array(z.unknown()) })
 const textShape = z.object({ type: z.literal('text'), text: z.string() })
 type HistoryEvent = z.infer<typeof eventShape>['event']
+type TurnReply = { status: 'pending' | 'unavailable' } | { status: 'completed'; text: string }
 const mentionRecordShape = z.strictObject({
   id: z.string().trim().min(1).max(120),
   role: z.enum(['user', 'assistant']),
@@ -55,6 +56,45 @@ function publicAssistantContent({ type, data }: HistoryEvent, pureAcp: boolean):
   if (pureAcp || type !== 'assistant/message') return []
   const record = recordShape.safeParse(data.message)
   return record.success && record.data.source.kind === 'model' ? record.data.content : []
+}
+
+export function findTurnReply(history: z.infer<typeof historyShape>, dispatchId: string, pureAcp: boolean): TurnReply {
+  let start: HistoryEvent | undefined
+  let matched = false
+  let otherPrompt = false
+  let text = ''
+  for (const raw of history.events) {
+    const parsed = eventShape.safeParse(raw)
+    if (!parsed.success) continue
+    const event = parsed.data.event
+    const { type, data } = event
+    if (type === 'turn/start') {
+      if (matched) return { status: 'unavailable' }
+      start = event
+      otherPrompt = false
+    } else if (type === 'turn/end') {
+      if (matched) {
+        if (!start || start.data.turn !== data.turn || otherPrompt) return { status: 'unavailable' }
+        return { status: 'completed', text: text.trim() }
+      }
+      start = undefined
+    } else if (type === 'user/message' && !data.fromResource) {
+      const source = data.source as { kind?: unknown; rpcId?: unknown } | undefined
+      if (source?.kind !== 'user') continue
+      if (source.rpcId === dispatchId) {
+        if (!start) return { status: 'unavailable' }
+        matched = true
+      } else if (!pureAcp || source.rpcId !== undefined) otherPrompt = true
+    } else if (matched) {
+      const message = publicAssistantContent(event, pureAcp)
+        .flatMap(block => {
+          const parsed = textShape.safeParse(block)
+          return parsed.success ? [parsed.data.text] : []
+        }).join(pureAcp ? '' : '\n')
+      if (message) text = pureAcp ? (text + message).slice(0, 16000) : message.slice(0, 16000)
+    }
+  }
+  return { status: 'pending' }
 }
 
 export function briefHistory(history: z.infer<typeof historyShape>, limit: number, pureAcp: boolean, beforeSeq?: number) {
@@ -243,12 +283,30 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       if (!grant) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话未加入 Mais Bot 或授权已过期。' })
       return sendToGrant(bot, grant, request.body, reply, () => roster(request, reply)?.id === bot.id)
     })
-    if (native) app.get<{ Params: { shareId: string; requestId: string } }>(`${path}/:shareId/messages/:requestId`, async (request, reply) => {
+    if (native) app.get<{ Params: { shareId: string; requestId: string }; Querystring: { reply?: string } }>(`${path}/:shareId/messages/:requestId`, async (request, reply) => {
       const bot = roster(request, reply)
       if (!bot) return
       const grant = findGrant(bot, request.params.shareId, reply)
       if (!grant) return
-      return dispatchReceipt(bot, grant, request.params.requestId, reply)
+      const receipt = dispatchReceipt(bot, grant, request.params.requestId, reply)
+      if (request.query.reply !== '1' || reply.sent || !('accepted' in receipt)) return receipt
+      const unavailable = { ...receipt, reply: { status: 'unavailable' } }
+      if (!isAllowed(bot, grant, 'read')) return unavailable
+      const dispatchId = ledger?.readDispatchId({ ...grant, botId: bot.id, requestId: receipt.requestId })
+      if (!dispatchId) return unavailable
+      const conn = registry.getConnection(grant.serverId)
+      if (!conn) return unavailable
+      try {
+        const signal = AbortSignal.timeout(8000)
+        const rpc = await untilAbort(conn.callRpc('session.history', { sessionId: grant.sessionId, maxMessages: 100 }, randomUUID()), signal)
+        if (roster(request, reply)?.id !== bot.id) return
+        if (!isAllowed(bot, grant, 'read')) return reply.code(404).send({ error: 'bot_session_not_found' })
+        if (!rpc.result.ok || registry.getConnection(grant.serverId) !== conn) return unavailable
+        const history = historyShape.parse(rpc.result.value)
+        return { ...receipt, reply: findTurnReply(history, dispatchId, !conn.isDshNode) }
+      } catch {
+        return unavailable
+      }
     })
   }
 

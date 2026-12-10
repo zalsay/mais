@@ -408,7 +408,7 @@ export class AcpNodeConnection {
     const ensureTurnStarted = (): void => {
       if (turnStartedEmitted) return
       turnStartedEmitted = true
-      const { turnStart, userMessage } = this.pureAcp.beginTurn(sessionId, rawContent)
+      const { turnStart, userMessage } = this.pureAcp.beginTurn(sessionId, rawContent, rpcId)
       this.emitPureAcpSessionStatus(rpcId, sessionId, true)
       this.emitPureAcpMuxEvent(rpcId, sessionId, turnStart.event)
       this.emitPureAcpMuxEvent(rpcId, sessionId, userMessage.event)

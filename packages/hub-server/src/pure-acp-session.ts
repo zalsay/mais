@@ -212,7 +212,7 @@ export class PureAcpSessionStore {
     }))
   }
 
-  beginTurn(sessionId: string, content: ReadonlyArray<Record<string, unknown>>): {
+  beginTurn(sessionId: string, content: ReadonlyArray<Record<string, unknown>>, rpcId: string): {
     readonly turnStart: PureAcpRecordedEvent
     readonly userMessage: PureAcpRecordedEvent
   } {
@@ -222,7 +222,7 @@ export class PureAcpSessionStore {
     state.updatedAt = now
     const turnStart = this.appendEvent(state, 'turn/start', {}, now)
     const userMessage = this.appendEvent(state, 'user/message', {
-      source: { kind: 'user' },
+      source: { kind: 'user', rpcId },
       content: [...content],
     }, now)
     return { turnStart, userMessage }
