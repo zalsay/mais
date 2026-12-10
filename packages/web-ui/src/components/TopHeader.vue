@@ -1,35 +1,40 @@
 <script setup lang="ts">
-import { ref } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 import PersonalAgentAvatar from './PersonalAgentAvatar.vue'
 
-defineProps<{ coordinatorOpen: boolean; coordinatorExpanded: boolean; leftPanelOpen: boolean; viewMode: 'workspace' | 'bot' }>()
+defineProps<{ viewMode: 'workspace' | 'bot' }>()
 const emit = defineEmits<{
   'update:viewMode': [mode: 'workspace' | 'bot']
-  toggleLeftPanel: [trigger: HTMLElement]
-  toggleCoordinatorExpanded: []
   openAccount: []
 }>()
 
 const store = useHubStore()
-const expandButton = ref<HTMLButtonElement | null>(null)
-defineExpose({
-  focusExpandButton: () => expandButton.value?.focus(),
-})
 </script>
 
 <template>
   <header class="workspace-header relative z-20 hidden md:flex shrink-0 items-center justify-between gap-2 border-b border-studio-border bg-studio-header px-3 md:gap-4 md:px-4 transition-colors">
     <div class="flex min-w-0 items-center gap-2 md:gap-3">
-      <PersonalAgentAvatar :mood="store.avatarMood" :size="38" />
-      <div class="min-w-0">
-        <div class="flex items-center">
-          <span class="max-w-full truncate text-xs font-semibold text-studio-ink">Mais</span>
+      <button
+        type="button"
+        class="group flex min-w-0 items-center gap-2 rounded-xl border border-transparent px-1.5 py-1 -ml-1.5 text-left transition-colors hover:border-studio-border/80 hover:bg-studio-panel/70 cursor-pointer md:gap-2.5"
+        :aria-label="store.currentUser?.displayName ? `个人中心（${store.currentUser.displayName}）` : '个人中心'"
+        :title="store.currentUser?.displayName ? `${store.currentUser.displayName} · 点击进入个人中心` : '点击进入个人中心'"
+        @click="emit('openAccount')"
+      >
+        <PersonalAgentAvatar :mood="store.avatarMood" :size="36" :interactive="false" />
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="shrink-0 text-xs font-semibold text-studio-ink">Mais</span>
+            <span class="inline-flex max-w-28 items-center gap-0.5 rounded-md bg-studio-accent-soft/80 px-1.5 py-0.5 text-[10px] font-medium text-studio-accent">
+              <span aria-hidden="true" class="material-symbols-outlined text-[12px]">person</span>
+              <span class="truncate">{{ store.currentUser?.displayName || '个人中心' }}</span>
+            </span>
+          </div>
+          <div class="hidden truncate font-mono text-[11px] text-studio-muted md:block">
+            {{ store.moodSubtitle }}
+          </div>
         </div>
-        <div class="hidden truncate font-mono text-[11px] text-studio-muted md:block">
-          {{ store.moodSubtitle }}
-        </div>
-      </div>
+      </button>
 
       <nav
         aria-label="页面视图切换"
@@ -69,50 +74,6 @@ defineExpose({
       </nav>
     </div>
 
-    <div class="flex shrink-0 items-center gap-1.5 md:gap-2">
-      <button
-        type="button"
-        class="studio-header-btn mobile-tap relative z-20 px-0 border transition-colors cursor-pointer"
-        :class="leftPanelOpen
-          ? 'border-studio-accent/55 bg-studio-accent-soft text-studio-accent'
-          : 'border-studio-border aurora-surface text-studio-muted hover:text-studio-ink hover:border-studio-accent/45'"
-        id="mais-bot-trigger"
-        :aria-label="leftPanelOpen ? '收起左侧对话区' : '展开左侧对话区'"
-        :title="leftPanelOpen ? '收起左侧对话区' : '展开左侧对话区'"
-        aria-controls="coordinator-panel"
-        :aria-pressed="leftPanelOpen"
-        :aria-expanded="coordinatorOpen"
-        @click="emit('toggleLeftPanel', $event.currentTarget as HTMLElement)"
-      >
-        <span aria-hidden="true" class="material-symbols-outlined">chat</span>
-      </button>
-
-      <button
-        v-if="viewMode === 'workspace'"
-        ref="expandButton"
-        type="button"
-        class="studio-header-btn mobile-tap relative z-20 px-0 border transition-colors cursor-pointer"
-        :class="coordinatorExpanded
-          ? 'border-studio-accent/55 bg-studio-accent-soft text-studio-accent'
-          : 'border-studio-border aurora-surface text-studio-muted hover:text-studio-ink hover:border-studio-accent/45'"
-        :aria-label="coordinatorExpanded ? '收起 Mais Bot 全页' : '全页展开 Mais Bot'"
-        :title="coordinatorExpanded ? '收起全页' : '全页展开'"
-        :aria-expanded="coordinatorExpanded"
-        @click="emit('toggleCoordinatorExpanded')"
-      >
-        <span aria-hidden="true" class="material-symbols-outlined">
-          {{ coordinatorExpanded ? 'fullscreen_exit' : 'fullscreen' }}
-        </span>
-      </button>
-
-      <button
-        type="button"
-        class="studio-header-btn mobile-tap min-w-0 border border-studio-border aurora-surface font-medium text-studio-ink hover:border-studio-accent/50 transition-colors cursor-pointer"
-        @click="emit('openAccount')"
-      >
-        <span aria-hidden="true" class="material-symbols-outlined text-studio-accent">person</span>
-        <span class="max-w-32 truncate">{{ store.currentUser?.displayName || '个人中心' }}</span>
-      </button>
-    </div>
+    <div id="top-header-bot-slot" class="flex min-w-0 shrink items-center justify-end gap-2" />
   </header>
 </template>

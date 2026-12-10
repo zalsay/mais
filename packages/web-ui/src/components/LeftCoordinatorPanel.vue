@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { CoordinatorExecutionStatus, MaisScheduleOutcome, MaisScheduleStatus, MaisTask, MaisTaskStatus, ReasoningEffort } from '@dsh-hub/protocol'
+import type { ReasoningEffort } from '@dsh-hub/protocol'
 import { formatModelSwitchError, normalizeReasoningEffort } from '../utils/reasoningEffort.js'
-import CoordinatorRunList from './CoordinatorRunList.vue'
 import BotIcon from './BotIcon.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
 import MaisGoalBar from './MaisGoalBar.vue'
@@ -20,7 +19,7 @@ import type { HubSessionView, SessionStatusCategory } from '../types.js'
 import { botTextColorStyle, nodeAvatarBoxStyle } from '../utils/botCatalog.js'
 import { useResizableSidebar } from '../utils/resizableSidebar.js'
 
-const props = withDefaults(defineProps<{ mobileOpen: boolean; desktopOpen?: boolean; expanded: boolean }>(), {
+const props = withDefaults(defineProps<{ mobileOpen: boolean; desktopOpen?: boolean }>(), {
   desktopOpen: true,
 })
 const emit = defineEmits<{ close: []; openSession: [] }>()
@@ -35,65 +34,16 @@ const copiedUserId = ref('')
 const editingUserId = ref<string | null>(null)
 const editingUserDraft = ref('')
 let copyUserResetTimer: ReturnType<typeof setTimeout> | undefined
-const taskReference = ref<MaisTask>()
-const view = ref<'chat' | 'tasks' | 'runs' | 'schedules'>('chat')
-const views = [
-  { id: 'chat', label: '对话' },
-  { id: 'tasks', label: '任务板' },
-  { id: 'runs', label: '派单记录' },
-  { id: 'schedules', label: '计划' },
-] as const
-const taskLabels: Record<MaisTaskStatus, string> = {
-  todo: '待办', in_progress: '进行中', blocked: '受阻', done: '已完成', cancelled: '已取消',
-}
-const turnLabels: Record<CoordinatorExecutionStatus, string> = {
-  running: '处理中', completed: '已结束', failed: '失败', cancelled: '已取消',
-  timed_out: '超时 · 结果待核实', unconfirmed: '结果未确认', context_unavailable: '原会话不可恢复',
-}
 
-const scheduleLabels: Record<MaisScheduleStatus, string> = {
-  active: '已启用', paused: '待激活', cancelled: '已取消', finished: '不再调度',
-}
-const scheduleOutcomes: Record<MaisScheduleOutcome, string> = {
-  ...turnLabels, skipped_busy: '主 Agent 忙，本次未执行', owner_unavailable: '账户不可用',
-}
-
-function refreshView(): void {
-  if (view.value === 'tasks') void store.refreshCoordinatorTasks()
-  if (view.value === 'runs') void store.refreshCoordinatorRuns()
-  if (view.value === 'schedules') void store.refreshCoordinatorSchedules()
-}
-
-function selectView(id: typeof view.value): void {
-  view.value = id
-  refreshView()
-}
-
-async function askAboutTask(task: MaisTask): Promise<void> {
-  taskReference.value = legacyMainChat.value ? task : undefined
-  view.value = 'chat'
-  if (mainChatAvailable.value) {
-    await nextTick()
-    composer.value?.focus()
-  }
-}
-
-watch(() => props.expanded, expanded => {
-  if (!expanded) view.value = 'chat'
-  else if (store.hubConnected) void store.refreshMaisBotSessions()
-})
 watch(() => props.mobileOpen, open => {
   if (open && store.hubConnected) void store.refreshMaisBotSessions()
 })
-watch(() => store.coordinatorBusy, busy => { if (!busy) refreshView() })
 watch(() => [store.currentUser?.username, store.currentUser?.createdAt, store.hubBaseUrl, store.webToken], () => {
   inputText.value = ''
-  taskReference.value = undefined
   selectedAgentKey.value = null
   mentionMenuOpen.value = false
   mentionError.value = ''
   modelSelectError.value = ''
-  view.value = 'chat'
 })
 const anchorEl = ref<HTMLElement | null>(null)
 const threadEl = ref<HTMLElement | null>(null)
@@ -372,7 +322,7 @@ const {
   defaultWidth: 340,
   minWidth: 240,
   sidebarEl,
-  isDisabled: () => props.expanded || (typeof window !== 'undefined' && window.innerWidth < 768),
+  isDisabled: () => typeof window !== 'undefined' && window.innerWidth < 768,
   cssVar: '--coord-side-width',
 })
 
@@ -492,15 +442,12 @@ function submitDispatch(): void {
   if (submitDisabled.value) return
   if (nativeMainChat.value) {
     inputText.value = ''
-    taskReference.value = undefined
     void store.sendNativeMainMessage(val, 'queue')
     void nextTick(scrollThreadToBottom)
     return
   }
-  const taskId = taskReference.value?.taskId
   inputText.value = ''
-  taskReference.value = undefined
-  void store.sendCoordinatorDispatch(taskId ? `任务板任务 ID：${taskId}\n${val}` : val)
+  void store.sendCoordinatorDispatch(val)
 }
 
 let threadResizeObserver: ResizeObserver | undefined
@@ -565,19 +512,18 @@ defineExpose({
   <aside
     id="coordinator-panel"
     ref="sidebarEl"
-    :role="mobileOpen && !expanded ? 'dialog' : undefined"
-    :aria-modal="(mobileOpen && !expanded) || undefined"
+    :role="mobileOpen ? 'dialog' : undefined"
+    :aria-modal="mobileOpen || undefined"
     aria-label="Mais Bot 对话区"
-    class="min-h-0 min-w-0 flex-col"
-    :class="expanded
-      ? 'flex flex-1 dot-canvas'
-      : ['coordinator-sidebar card-surface shrink-0 border-studio-border md:z-10 md:h-auto md:max-h-none md:rounded-none md:border-0 md:border-r md:shadow-none',
-        desktopOpen ? 'md:flex' : 'md:hidden',
-        mobileOpen ? 'mobile-safe-bottom absolute inset-x-0 bottom-0 z-40 flex h-[min(84dvh,42rem)] rounded-t-[20px] border-t shadow-2xl' : 'hidden']"
-    :style="!expanded ? coordinatorSidebarStyle : undefined"
+    class="min-h-0 min-w-0 flex-col coordinator-sidebar card-surface shrink-0 border-studio-border md:z-10 md:h-auto md:max-h-none md:rounded-none md:border-0 md:border-r md:shadow-none"
+    :class="[
+      desktopOpen ? 'md:flex' : 'md:hidden',
+      mobileOpen ? 'mobile-safe-bottom absolute inset-x-0 bottom-0 z-40 flex h-[min(84dvh,42rem)] rounded-t-[20px] border-t shadow-2xl' : 'hidden',
+    ]"
+    :style="coordinatorSidebarStyle"
   >
     <div
-      v-if="!expanded && desktopOpen"
+      v-if="desktopOpen"
       role="separator"
       aria-orientation="vertical"
       aria-label="拖动调整工作台左侧栏宽度"
@@ -592,7 +538,7 @@ defineExpose({
       @dblclick="resetSidebarWidth"
       @keydown="onSidebarResizerKeydown"
     />
-    <div v-if="mobileOpen && !expanded" class="md:hidden shrink-0 px-4 pt-2 pb-2 border-b border-studio-border/60">
+    <div v-if="mobileOpen" class="md:hidden shrink-0 px-4 pt-2 pb-2 border-b border-studio-border/60">
       <div class="mobile-sheet-handle mb-2" aria-hidden="true" />
       <div class="flex items-center justify-between gap-2">
         <span class="text-sm font-semibold text-studio-ink">Mais Bot 调度</span>
@@ -606,80 +552,10 @@ defineExpose({
         </button>
       </div>
     </div>
-    <nav v-if="expanded" aria-label="Mais Bot 视图" class="flex shrink-0 items-center gap-1 border-b border-studio-border px-3 py-1 md:px-6">
-      <button v-for="item in views" :key="item.id" type="button" :aria-pressed="view === item.id"
-        class="mobile-tap min-h-10 shrink-0 rounded-md px-2.5 text-xs hover:text-studio-ink md:px-3"
-        :class="view === item.id ? 'font-semibold text-studio-accent bg-studio-accent-soft' : 'text-studio-muted'" @click="selectView(item.id)">
-        {{ item.label }}
-      </button>
-      <button v-if="view !== 'chat'" type="button" aria-label="刷新当前视图"
-        class="mobile-tap ml-auto grid shrink-0 place-items-center rounded-md text-studio-muted hover:text-studio-ink disabled:opacity-40"
-        :disabled="view === 'tasks' ? store.coordinatorTasksLoading : view === 'runs' ? store.coordinatorRunsLoading : store.coordinatorSchedulesLoading || Boolean(store.coordinatorSchedulePending)" @click="refreshView">
-        <span aria-hidden="true" class="material-symbols-outlined">refresh</span>
-      </button>
-    </nav>
 
-    <div v-if="view === 'tasks'" class="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4 [overflow-wrap:anywhere]">
-      <p class="text-xs text-studio-muted">任务由 Mais Bot 管理；远程执行结束后，任务不会自动标为完成。</p>
-      <p v-if="store.coordinatorTasksError" role="status" class="text-sm text-studio-muted">{{ store.coordinatorTasksError }}</p>
-      <p v-else-if="store.coordinatorTasksLoading && !store.coordinatorTasks.length" role="status" class="text-sm text-studio-muted">正在读取任务…</p>
-      <p v-else-if="!store.coordinatorTasks.length" class="text-sm text-studio-muted">暂无任务，可在对话中让 Mais Bot 创建。</p>
-      <article v-for="task in store.coordinatorTasks" :key="task.taskId" class="space-y-2 rounded-xl border border-studio-border p-3">
-        <div class="flex items-start justify-between gap-2">
-          <h3 class="min-w-0 text-sm font-semibold">{{ task.title }}</h3>
-          <span class="shrink-0 rounded-md bg-studio-accent-soft px-2 py-0.5 text-xs text-studio-accent">{{ taskLabels[task.status] }}</span>
-        </div>
-        <p v-if="task.details" class="whitespace-pre-wrap text-xs text-studio-muted">{{ task.details }}</p>
-        <CoordinatorRunList :runs="task.runs" @open-session="openSession" />
-        <button type="button" class="mobile-tap rounded-md px-2 text-xs text-studio-accent hover:bg-studio-accent-soft" @click="askAboutTask(task)">{{ legacyMainChat ? '与 Bot 讨论此任务' : '前往主 Bot' }}</button>
-      </article>
-    </div>
-
-    <div v-else-if="view === 'schedules'" class="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4 [overflow-wrap:anywhere]">
-      <p class="text-xs text-studio-muted">让 Mais Bot 草拟计划，核对内容后再激活。取消不会中断已开始的轮次。</p>
-      <p v-if="store.coordinatorSchedulesError" role="status" class="text-sm text-studio-muted">{{ store.coordinatorSchedulesError }}</p>
-      <p v-else-if="store.coordinatorSchedulesLoading && !store.coordinatorSchedules.length" role="status" class="text-sm text-studio-muted">正在读取计划…</p>
-      <p v-else-if="!store.coordinatorSchedules.length" class="text-sm text-studio-muted">暂无计划。</p>
-      <article v-for="schedule in store.coordinatorSchedules" :key="schedule.scheduleId" class="space-y-2 rounded-xl border border-studio-border p-3">
-        <div class="flex items-start justify-between gap-2">
-          <p class="min-w-0 whitespace-pre-wrap text-sm">{{ schedule.prompt }}</p>
-          <span class="shrink-0 rounded-md bg-studio-accent-soft px-2 py-0.5 text-xs text-studio-accent">{{ scheduleLabels[schedule.status] }}</span>
-        </div>
-        <p v-if="schedule.status === 'active' || schedule.status === 'paused'" class="text-xs text-studio-muted">
-          计划时间：{{ new Date(schedule.nextRunAt).toLocaleString() }}<template v-if="schedule.intervalMs"> · 每 {{ schedule.intervalMs / 60000 }} 分钟</template>
-        </p>
-        <p v-if="schedule.lastStatus" class="text-xs text-studio-muted">本次状态：{{ scheduleOutcomes[schedule.lastStatus] }}</p>
-        <details v-if="schedule.lastResult" class="text-xs text-studio-muted">
-          <summary class="cursor-pointer">查看最近回复</summary>
-          <p class="mt-1 whitespace-pre-wrap">{{ schedule.lastResult }}</p>
-        </details>
-        <div v-if="schedule.status === 'paused' || schedule.status === 'active'" class="flex justify-end gap-2">
-          <button type="button" class="mobile-tap rounded-md px-2 text-xs text-studio-muted hover:text-studio-ink disabled:opacity-40"
-            :disabled="Boolean(store.coordinatorSchedulePending)" @click="store.updateCoordinatorSchedule(schedule.scheduleId, 'cancel')">取消计划</button>
-          <button v-if="schedule.status === 'paused'" type="button" class="mobile-tap rounded-md px-2 text-xs text-studio-accent hover:bg-studio-accent-soft disabled:opacity-40"
-            :disabled="Boolean(store.coordinatorSchedulePending)" @click="store.updateCoordinatorSchedule(schedule.scheduleId, 'activate')">激活计划</button>
-        </div>
-      </article>
-    </div>
-
-    <div v-else-if="view === 'runs'" class="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4 [overflow-wrap:anywhere]">
-      <p v-if="store.coordinatorRunsError" role="status" class="text-sm text-studio-muted">{{ store.coordinatorRunsError }}</p>
-      <p v-else-if="store.coordinatorRunsLoading && !store.coordinatorState" role="status" class="text-sm text-studio-muted">正在读取派单记录…</p>
-      <p v-else-if="!store.coordinatorState?.turns.length" class="text-sm text-studio-muted">暂无派单记录。</p>
-      <article v-for="turn in store.coordinatorState?.turns ?? []" :key="turn.requestId" class="space-y-2 rounded-xl border border-studio-border p-3">
-        <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 text-xs">
-          <h3 :title="turn.requestId" class="font-semibold">轮次 {{ turn.requestId.slice(0, 8) }}</h3>
-          <span>{{ turnLabels[turn.status] }}</span>
-          <time class="basis-full text-studio-muted" :datetime="new Date(turn.updatedAt).toISOString()">{{ new Date(turn.updatedAt).toLocaleString() }}</time>
-        </div>
-        <CoordinatorRunList :runs="turn.children" @open-session="openSession" />
-      </article>
-    </div>
-
-    <MaisNativeChatEntry v-else-if="!mainChatAvailable" :state="store.maisNativeWeb" @retry="store.refreshMaisNativeWeb()" />
+    <MaisNativeChatEntry v-if="!mainChatAvailable" :state="store.maisNativeWeb" @retry="store.refreshMaisNativeWeb()" />
 
     <div v-else ref="threadEl" class="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain p-4 [overflow-wrap:anywhere]"
-      :class="expanded ? 'w-full max-w-4xl self-center' : undefined"
       @scroll="onThreadScroll">
       <button v-if="nativeMainChat && store.nativeChat.hasMore" type="button" class="mobile-tap self-center rounded-md px-3 py-1 text-xs text-studio-accent" :disabled="store.nativeChat.loadingOlder" @click="loadMainHistory">{{ store.nativeChat.loadingOlder ? '正在读取…' : '加载更早记录' }}</button>
                 <p v-if="nativeMainChat && !store.nativeChat.loaded && !store.nativeChat.syncNotice" role="status" class="text-sm text-studio-muted">正在读取主 Bot 会话…</p>
@@ -878,10 +754,8 @@ defineExpose({
     </div>
 
     <form
-      v-if="view === 'chat'"
       data-mais-bot-mention
       class="mobile-safe-bottom relative shrink-0 border-t border-studio-border bg-transparent p-3"
-      :class="expanded ? 'w-full max-w-4xl self-center' : undefined"
       @submit.prevent="submitDispatch"
     >
       <div
@@ -993,10 +867,6 @@ defineExpose({
         {{ modelSelectError || store.maisBotModelError }}
       </p>
 
-      <div v-if="legacyMainChat && taskReference && !selectedAgent" class="mb-1.5 flex items-center justify-between gap-2 text-xs text-studio-muted">
-        <span class="truncate">关联任务：{{ taskReference.title }}</span>
-        <button type="button" class="mobile-tap shrink-0 px-2 text-studio-accent" @click="taskReference = undefined">移除</button>
-      </div>
       <p v-if="nativeMainChat && !selectedAgent && (store.nativeChat.syncNotice || store.nativeChat.actionNotice)" role="status" class="mb-1.5 text-xs text-amber-300">
         {{ store.nativeChat.actionNotice || store.nativeChat.syncNotice }}
         <button v-if="store.nativeChat.syncNotice" type="button" class="mobile-tap px-2 text-studio-accent" @click="store.nativeChat.retryConnection()">重新连接</button>

@@ -306,9 +306,8 @@ describe('Mais native Web access', () => {
       component('MaisQueueDock.vue'),
       component('MaisGoalBar.vue'),
     ])
-    expect(left).toContain('v-else-if="!mainChatAvailable"')
+    expect(left).toContain('v-if="!mainChatAvailable"')
     expect(left).toContain('v-if="!mainChatAvailable && !selectedAgent"')
-    expect(left).toContain("view === 'tasks'")
     expect(left).toContain('store.sendMaisBotSessionMessage')
     for (const source of [left, workspace]) {
       expect(source).toContain('store.sendNativeMainMessage')

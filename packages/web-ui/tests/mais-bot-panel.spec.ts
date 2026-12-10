@@ -11,19 +11,30 @@ it('keeps the home left panel as the Mais Bot conversation area with draft-only 
   expect(source).toContain('@submit.prevent="submitDispatch"')
 })
 
-it('removes the LeftCoordinatorPanel header banner, places the expand control in TopHeader, and gates the four views on fullscreen', async () => {
+it('merges personal center into TopHeader logo, removes toggle/fullscreen controls and expanded views, and merges desktop Bot header into TopHeader', async () => {
   const panel = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/LeftCoordinatorPanel.vue'), 'utf8')
   const header = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/TopHeader.vue'), 'utf8')
   const app = await readFile(resolve(process.cwd(), 'packages/web-ui/src/App.vue'), 'utf8')
+  const botView = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8')
+
   expect(panel.match(/<header[^>]*>[\s\S]*?<\/header>/)).toBeNull()
   expect(panel).not.toContain('Mais Bot 可以帮你')
-  expect(header).toContain("emit('toggleCoordinatorExpanded')")
-  expect(header).toContain('全页展开 Mais Bot')
-  expect(panel).toMatch(/<nav v-if="expanded"[^>]*aria-label="Mais Bot 视图"/)
-  for (const label of ['对话', '任务板', '派单记录', '计划']) expect(panel).toContain(`label: '${label}'`)
-  expect(app).toContain(':expanded="coordinatorExpanded"')
-  expect(app).toContain('@toggle-coordinator-expanded="toggleCoordinatorExpanded"')
-  expect(app).toMatch(/<main v-show="!coordinatorExpanded"/)
+  expect(panel).not.toContain('<nav v-if="expanded"')
+  expect(panel).not.toContain('aria-label="Mais Bot 视图"')
+  for (const removed of ['任务板', '派单记录', '计划']) expect(panel).not.toContain(`label: '${removed}'`)
+  expect(panel).not.toContain("view === 'tasks'")
+
+  expect(header).toContain("emit('openAccount')")
+  expect(header).toContain('id="top-header-bot-slot"')
+  expect(header).not.toContain('mais-bot-trigger')
+  expect(header).not.toContain('toggleCoordinatorExpanded')
+  expect(header).not.toContain('全页展开')
+
+  expect(app).not.toContain('coordinatorExpanded')
+  expect(app).not.toContain('toggleLeftPanel')
+
+  expect(botView).toContain('<Teleport defer to="#top-header-bot-slot">')
+  expect(botView).not.toContain('class="dsb-head')
 })
 
 it('only allows mentioning agents that have joined Mais Bot', async () => {

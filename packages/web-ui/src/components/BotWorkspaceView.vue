@@ -1419,13 +1419,16 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <!-- Desktop Floating Header Pill (.dsb-head > .bt-head > .bt-pill) -->
-      <div class="dsb-head hidden md:flex">
-        <div class="bt-head">
+      <!-- Desktop Bot Header merged into TopHeader (#top-header-bot-slot) -->
+      <Teleport defer to="#top-header-bot-slot">
+        <div
+          class="dsb-top-bot-header hidden md:flex items-center gap-2 min-w-0"
+          :style="selectedBotKey !== 'main' ? mainThemeStyle : undefined"
+        >
           <button
             v-if="selectedBotKey !== 'main'"
             type="button"
-            class="dsb-mobile-menu"
+            class="dsb-top-back"
             aria-label="返回主 Bot"
             title="返回主 Bot"
             @click="selectBot('main')"
@@ -1435,11 +1438,11 @@ onBeforeUnmount(() => {
 
           <button
             type="button"
-            class="bt-pill"
+            class="dsb-top-pill"
             :aria-expanded="detailsOpen"
             @click="detailsOpen = !detailsOpen"
           >
-            <span class="bt-pill-ava">
+            <span class="dsb-top-pill-ava">
               <PersonalAgentAvatar
                 v-if="selectedBotKey === 'main'"
                 :mood="mainBotMood"
@@ -1448,7 +1451,7 @@ onBeforeUnmount(() => {
               />
               <span
                 v-else
-                class="bt-pill-bot"
+                class="dsb-top-pill-bot"
                 :style="nodeAvatarBoxStyle(effectiveBotColor(activeJoinedBot?.botColor, activeJoinedBot?.online ?? true))"
               >
                 <BotIcon
@@ -1459,15 +1462,15 @@ onBeforeUnmount(() => {
                 />
               </span>
             </span>
-            <span class="bt-pill-name">{{ currentBotName }}</span>
-            <span class="bt-pill-go" aria-hidden="true">
+            <span class="dsb-top-pill-name">{{ currentBotName }}</span>
+            <span class="dsb-top-pill-go" aria-hidden="true">
               <svg width="14" height="14" viewBox="-12 -12 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M-7 0H7M2 -5L7 0L2 5" />
               </svg>
             </span>
           </button>
         </div>
-      </div>
+      </Teleport>
 
       <MaisNativeChatEntry v-if="selectedBotKey === 'main' && !mainChatAvailable"
         :state="store.maisNativeWeb" @retry="store.refreshMaisNativeWeb()" />
@@ -3223,108 +3226,80 @@ onBeforeUnmount(() => {
   min-height: 0;
 }
 
-.dsb-head {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: 8;
-  display: flex;
-  justify-content: center;
-  padding: 10px 12px 0;
-  pointer-events: none;
-}
-
-.dsb-head::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto;
-  height: 68px;
-  background: linear-gradient(to bottom, color-mix(in srgb, var(--bt-main) 78%, transparent) 24%, transparent);
-  pointer-events: none;
-  z-index: -1;
-}
-
-.bt-head {
-  position: relative;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  width: 100%;
-  height: 40px;
-}
-
-.dsb-mobile-menu {
-  pointer-events: auto;
-  position: absolute;
-  left: 0;
+.dsb-top-back {
+  flex: none;
   width: 34px;
   height: 34px;
-  border-radius: 50%;
-  border: 0.5px solid var(--bt-line-2);
-  background: var(--bt-card);
-  color: var(--bt-ink);
+  border-radius: 999px;
+  border: 1px solid var(--color-studio-border, #282831);
+  background: color-mix(in srgb, var(--color-studio-panel, #191A1F) 88%, transparent);
+  color: var(--color-studio-ink, #EFF1F2);
   display: inline-grid;
   place-items: center;
   cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
-.bt-pill {
-  pointer-events: auto;
+.dsb-top-back:hover {
+  background: var(--color-studio-panel, #191A1F);
+  border-color: color-mix(in srgb, var(--color-studio-accent, #6567CE) 50%, transparent);
+}
+
+.dsb-top-pill {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  max-width: 72%;
-  height: 40px;
-  padding: 6px 14px 6px 8px;
+  max-width: 320px;
+  height: 36px;
+  padding: 4px 12px 4px 7px;
   border-radius: 999px;
-  background: var(--bt-glass-bg);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
-  backdrop-filter: blur(20px) saturate(180%);
-  border: 0.5px solid var(--bt-glass-rim);
-  box-shadow: var(--bt-glass-shadow);
-  color: var(--bt-ink);
+  background: color-mix(in srgb, var(--color-studio-panel, #191A1F) 82%, transparent);
+  border: 1px solid var(--color-studio-border, #282831);
+  color: var(--color-studio-ink, #EFF1F2);
   font: inherit;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 13px;
+  line-height: 18px;
   cursor: pointer;
   box-sizing: border-box;
-  transition: background-color 0.12s ease, transform 0.14s ease;
+  transition: background-color 0.12s ease, border-color 0.14s ease, transform 0.14s ease;
 }
 
-.bt-pill:hover {
-  background: var(--bt-card);
+.dsb-top-pill:hover,
+.dsb-top-pill[aria-expanded="true"] {
+  background: var(--color-studio-panel, #191A1F);
+  border-color: color-mix(in srgb, var(--color-studio-accent, #6567CE) 55%, transparent);
 }
 
-.bt-pill:active {
+.dsb-top-pill:active {
   transform: scale(0.97);
 }
 
-.bt-pill-ava {
+.dsb-top-pill-ava {
   flex: none;
   display: inline-flex;
 }
 
-.bt-pill-bot {
+.dsb-top-pill-bot {
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  border: 0.5px solid var(--bt-line);
-  background: var(--bt-tag-bg);
-  color: var(--bt-accent);
+  border: 1px solid var(--color-studio-border, #282831);
+  background: var(--color-studio-accent-soft, rgba(101, 103, 206, 0.16));
+  color: var(--color-studio-accent, #6567CE);
   display: inline-grid;
   place-items: center;
 }
 
-.bt-pill-name {
+.dsb-top-pill-name {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   font-weight: 500;
 }
 
-.bt-pill-go {
+.dsb-top-pill-go {
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -3332,23 +3307,23 @@ onBeforeUnmount(() => {
   margin-left: -8px;
   overflow: hidden;
   opacity: 0;
-  color: var(--bt-ink-2);
+  color: var(--color-studio-muted, #9A9B9C);
   transition: width 0.18s ease, margin-left 0.18s ease, opacity 0.16s ease;
 }
 
-.bt-pill-go svg {
+.dsb-top-pill-go svg {
   transition: transform 0.18s ease;
 }
 
-.bt-pill:hover .bt-pill-go,
-.bt-pill:focus-visible .bt-pill-go,
-.bt-pill[aria-expanded="true"] .bt-pill-go {
+.dsb-top-pill:hover .dsb-top-pill-go,
+.dsb-top-pill:focus-visible .dsb-top-pill-go,
+.dsb-top-pill[aria-expanded="true"] .dsb-top-pill-go {
   width: 16px;
   margin-left: 0;
   opacity: 1;
 }
 
-.bt-pill[aria-expanded="true"] .bt-pill-go svg {
+.dsb-top-pill[aria-expanded="true"] .dsb-top-pill-go svg {
   transform: rotate(180deg);
 }
 
@@ -3365,7 +3340,7 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
-  padding: 68px 16px 20px;
+  padding: 20px 16px 20px;
 }
 
 .dsb-column {
@@ -4431,7 +4406,6 @@ onBeforeUnmount(() => {
 
 @media (max-width: 767px) {
   .bt-side-top,
-  .dsb-head,
   .dsb-composer-tools,
   .dsb-composer-trailing {
     display: none;
