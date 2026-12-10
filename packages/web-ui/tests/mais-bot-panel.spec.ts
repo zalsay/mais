@@ -25,6 +25,7 @@ it('merges personal center into TopHeader logo, removes toggle/fullscreen contro
   expect(panel).not.toContain("view === 'tasks'")
 
   expect(header).toContain("emit('openAccount')")
+  expect(header).not.toContain('>person<')
   expect(header).toContain('id="top-header-bot-slot"')
   expect(header).not.toContain('mais-bot-trigger')
   expect(header).not.toContain('toggleCoordinatorExpanded')

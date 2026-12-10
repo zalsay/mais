@@ -13,7 +13,7 @@ const store = useHubStore()
 
 <template>
   <header class="workspace-header relative z-20 hidden md:flex shrink-0 items-center justify-between gap-2 border-b border-studio-border bg-studio-header px-3 md:gap-4 md:px-4 transition-colors">
-    <div class="flex min-w-0 items-center gap-2 md:gap-3">
+    <div class="flex shrink-0 items-center gap-2 md:gap-3">
       <button
         type="button"
         class="group flex min-w-0 items-center gap-2 rounded-xl border border-transparent px-1.5 py-1 -ml-1.5 text-left transition-colors hover:border-studio-border/80 hover:bg-studio-panel/70 cursor-pointer md:gap-2.5"
@@ -23,12 +23,8 @@ const store = useHubStore()
       >
         <PersonalAgentAvatar :mood="store.avatarMood" :size="36" :interactive="false" />
         <div class="min-w-0">
-          <div class="flex items-center gap-1.5 min-w-0">
-            <span class="shrink-0 text-xs font-semibold text-studio-ink">Mais</span>
-            <span class="inline-flex max-w-28 items-center gap-0.5 rounded-md bg-studio-accent-soft/80 px-1.5 py-0.5 text-[10px] font-medium text-studio-accent">
-              <span aria-hidden="true" class="material-symbols-outlined text-[12px]">person</span>
-              <span class="truncate">{{ store.currentUser?.displayName || '个人中心' }}</span>
-            </span>
+          <div class="flex items-center">
+            <span class="max-w-full truncate text-xs font-semibold text-studio-ink">Mais</span>
           </div>
           <div class="hidden truncate font-mono text-[11px] text-studio-muted md:block">
             {{ store.moodSubtitle }}
@@ -74,6 +70,6 @@ const store = useHubStore()
       </nav>
     </div>
 
-    <div id="top-header-bot-slot" class="flex min-w-0 shrink items-center justify-end gap-2" />
+    <div id="top-header-bot-slot" class="flex min-w-0 flex-1 items-center justify-end gap-2" />
   </header>
 </template>

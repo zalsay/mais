@@ -486,144 +486,150 @@ async function saveEditQueue(id: string): Promise<void> {
     </header>
 
     <!-- Desktop Session context and actions -->
-    <header :inert="store.isDrawerOpen" class="hidden md:flex min-w-0 shrink-0 flex-col gap-2 border-b border-studio-border bg-studio-header/85 px-3 py-2 backdrop-blur-xl transition-colors md:px-5 md:py-3 xl:flex-row xl:items-center xl:justify-between xl:gap-4">
-      <div class="flex min-w-0 items-center gap-2 md:gap-3">
-        <button
-          type="button"
-          aria-label="返回卡片"
-          title="返回卡片 (Esc)"
-          class="studio-header-btn mobile-tap w-[2.125rem] px-0 bg-studio-panel border border-studio-border font-medium text-studio-ink hover:border-studio-accent/60 transition-colors shrink-0"
-          @click="store.closeActiveSession()"
-        >
-          <span aria-hidden="true" class="material-symbols-outlined">arrow_back</span>
-        </button>
+    <Teleport defer to="#top-header-bot-slot">
+      <div
+        :inert="store.isDrawerOpen"
+        :style="sessionThemeStyle"
+        class="hidden md:flex min-w-0 flex-1 items-center justify-between gap-2 lg:gap-3"
+      >
+        <div class="flex min-w-0 flex-1 items-center gap-2 md:gap-2.5">
+          <div class="hidden h-5 w-px shrink-0 bg-studio-border md:block" />
 
-        <div class="hidden w-px h-5 bg-studio-border shrink-0 md:block" />
+          <button
+            type="button"
+            aria-label="返回卡片"
+            title="返回卡片 (Esc)"
+            class="studio-header-btn mobile-tap w-[2.125rem] px-0 bg-studio-panel border border-studio-border font-medium text-studio-ink hover:border-studio-accent/60 transition-colors shrink-0"
+            @click="store.closeActiveSession()"
+          >
+            <span aria-hidden="true" class="material-symbols-outlined">arrow_back</span>
+          </button>
 
-        <div
-          class="w-8 h-8 rounded-xl border flex items-center justify-center shrink-0"
-          :class="!store.nodeAppearance(session.serverId).botColor ? 'bg-studio-accent-soft border-studio-accent/25 text-studio-accent' : undefined"
-          :style="nodeAvatarBoxStyle(store.nodeAppearance(session.serverId).botColor)"
-        >
-          <BotIcon
-            :size="20"
-            :status="session.statusCategory"
-            :shape="store.nodeAppearance(session.serverId).botShape"
-            :color="store.nodeAppearance(session.serverId).botColor"
-          />
-        </div>
-
-        <div class="min-w-0">
-          <div class="flex min-w-0 items-center gap-2">
-            <input
-              v-if="editingTitle"
-              v-model="titleDraft"
-              type="text"
-              class="min-w-0 w-full rounded aurora-surface border border-studio-accent px-2 py-0.5 text-base md:text-sm font-semibold text-studio-ink focus:outline-none"
-              @keyup.enter="commitRename"
-              @blur="commitRename"
+          <div
+            class="w-8 h-8 rounded-xl border flex items-center justify-center shrink-0"
+            :class="!store.nodeAppearance(session.serverId).botColor ? 'bg-studio-accent-soft border-studio-accent/25 text-studio-accent' : undefined"
+            :style="nodeAvatarBoxStyle(store.nodeAppearance(session.serverId).botColor)"
+          >
+            <BotIcon
+              :size="20"
+              :status="session.statusCategory"
+              :shape="store.nodeAppearance(session.serverId).botShape"
+              :color="store.nodeAppearance(session.serverId).botColor"
             />
-            <h2
-              v-else
-              class="min-w-0 text-sm font-semibold text-studio-ink truncate cursor-pointer hover:text-studio-accent"
-              title="点击重命名会话"
-              @click="startRename"
-            >
-              {{ session.title || `Session ${session.sessionId.slice(0, 8)}` }}
-            </h2>
-            <span
-              v-if="session.statusCategory === 'running'"
-              class="thinking-glass inline-flex min-w-0 max-w-[22rem] items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-studio-ink"
-              :title="runningDetail || statusText(session.statusCategory)"
-            >
-              <span class="relative z-10 session-running-dots text-studio-accent" aria-hidden="true">
-                <span class="session-running-dot" />
-                <span class="session-running-dot" />
-                <span class="session-running-dot" />
-              </span>
-              <span class="relative z-10 shrink-0 text-studio-accent">{{ statusText(session.statusCategory) }}</span>
-              <span
-                v-if="runningDetail"
-                class="relative z-10 min-w-0 truncate text-studio-muted"
-              >
-                · {{ runningDetail }}
-              </span>
-              <span
-                v-if="session.jobs.length > 0"
-                class="relative z-10 shrink-0 rounded bg-studio-bg/80 border border-studio-border px-1 font-mono text-[10px] text-studio-ink"
-              >
-                {{ session.jobs.length }} 后台
-              </span>
-            </span>
-            <span
-              v-else
-              class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium shrink-0"
-              :class="badgeClass(session.statusCategory)"
-            >
-              <StatusDot :status="session.statusCategory" />
-              <span>{{ statusText(session.statusCategory) }}</span>
-            </span>
           </div>
-          <p class="mt-1.5 text-[11px] text-studio-muted truncate font-mono">
-            {{ session.serverName }}
-            <template v-if="session.cwd"> · {{ session.cwd }}</template>
-          </p>
+
+          <div class="min-w-0">
+            <div class="flex min-w-0 items-center gap-2">
+              <input
+                v-if="editingTitle"
+                v-model="titleDraft"
+                type="text"
+                class="min-w-0 w-full rounded aurora-surface border border-studio-accent px-2 py-0.5 text-base md:text-sm font-semibold text-studio-ink focus:outline-none"
+                @keyup.enter="commitRename"
+                @blur="commitRename"
+              />
+              <h2
+                v-else
+                class="min-w-0 text-sm font-semibold text-studio-ink truncate cursor-pointer hover:text-studio-accent"
+                title="点击重命名会话"
+                @click="startRename"
+              >
+                {{ session.title || `Session ${session.sessionId.slice(0, 8)}` }}
+              </h2>
+              <span
+                v-if="session.statusCategory === 'running'"
+                class="thinking-glass inline-flex min-w-0 max-w-[22rem] items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-studio-ink"
+                :title="runningDetail || statusText(session.statusCategory)"
+              >
+                <span class="relative z-10 session-running-dots text-studio-accent" aria-hidden="true">
+                  <span class="session-running-dot" />
+                  <span class="session-running-dot" />
+                  <span class="session-running-dot" />
+                </span>
+                <span class="relative z-10 shrink-0 text-studio-accent">{{ statusText(session.statusCategory) }}</span>
+                <span
+                  v-if="runningDetail"
+                  class="relative z-10 min-w-0 truncate text-studio-muted"
+                >
+                  · {{ runningDetail }}
+                </span>
+                <span
+                  v-if="session.jobs.length > 0"
+                  class="relative z-10 shrink-0 rounded bg-studio-bg/80 border border-studio-border px-1 font-mono text-[10px] text-studio-ink"
+                >
+                  {{ session.jobs.length }} 后台
+                </span>
+              </span>
+              <span
+                v-else
+                class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium shrink-0"
+                :class="badgeClass(session.statusCategory)"
+              >
+                <StatusDot :status="session.statusCategory" />
+                <span>{{ statusText(session.statusCategory) }}</span>
+              </span>
+            </div>
+            <p class="mt-0.5 text-[11px] text-studio-muted truncate font-mono">
+              {{ session.serverName }}
+              <template v-if="session.cwd"> · {{ session.cwd }}</template>
+            </p>
+          </div>
+        </div>
+
+        <!-- Right Action Controls: Join Mais Bot, Fork, Export, Switcher -->
+        <div class="flex shrink-0 items-center gap-1.5 lg:gap-2" role="group" aria-label="会话操作">
+          <button
+            v-if="store.currentUser"
+            type="button"
+            class="studio-header-btn mobile-tap shrink-0 border font-medium transition-colors"
+            :class="isCurrentSessionJoined
+              ? 'border-studio-accent/55 bg-studio-accent-soft text-studio-accent hover:bg-studio-accent-soft/80'
+              : 'border-studio-border bg-studio-panel text-studio-ink hover:border-studio-accent/60'"
+            :disabled="membershipPending"
+            :title="membershipNotice?.text || (isCurrentSessionJoined ? '点击从 Mais Bot 移除' : '将该会话加入到 Mais Bot')"
+            :aria-label="isCurrentSessionJoined ? '已加入 Mais Bot' : '加入到 Mais Bot'"
+            @click="toggleActiveSessionMaisBot"
+          >
+            <span class="material-symbols-outlined">smart_toy</span>
+            <span>{{ membershipPending ? '处理中…' : isCurrentSessionJoined ? '已加入 Mais Bot' : '加入到 Mais Bot' }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="studio-header-btn mobile-tap shrink-0 border border-studio-border bg-studio-panel font-medium text-studio-ink hover:border-studio-accent/60"
+            title="从此处创建分支会话"
+            aria-label="创建分支会话"
+            @click="store.forkActiveSession()"
+          >
+            <span class="material-symbols-outlined">call_split</span>
+            <span>分支</span>
+          </button>
+
+          <button
+            type="button"
+            class="studio-header-btn mobile-tap shrink-0 border border-studio-border bg-studio-panel font-medium text-studio-ink hover:border-studio-accent/60"
+            title="导出会话日志"
+            aria-label="导出会话日志"
+            @click="store.exportActiveSession()"
+          >
+            <span class="material-symbols-outlined">download</span>
+            <span>导出</span>
+          </button>
+
+          <button
+            ref="switcherButton"
+            type="button"
+            class="studio-header-btn mobile-tap order-first shrink-0 border border-studio-border bg-studio-panel font-medium text-studio-ink hover:border-studio-accent/60 md:order-none"
+            aria-controls="session-switcher"
+            :aria-expanded="store.isDrawerOpen"
+            @click="store.isDrawerOpen = true"
+          >
+            <span class="material-symbols-outlined text-studio-accent">dock_to_right</span>
+            <span>切换会话</span>
+          </button>
         </div>
       </div>
-
-      <!-- Right Action Controls: Join Mais Bot, Fork, Export, Switcher -->
-      <div class="flex min-w-0 items-center gap-2 overflow-x-auto overscroll-x-contain rounded-sm xl:shrink-0" role="group" aria-label="会话操作">
-        <button
-          v-if="store.currentUser"
-          type="button"
-          class="studio-header-btn mobile-tap shrink-0 border font-medium transition-colors"
-          :class="isCurrentSessionJoined
-            ? 'border-studio-accent/55 bg-studio-accent-soft text-studio-accent hover:bg-studio-accent-soft/80'
-            : 'border-studio-border bg-studio-panel text-studio-ink hover:border-studio-accent/60'"
-          :disabled="membershipPending"
-          :title="membershipNotice?.text || (isCurrentSessionJoined ? '点击从 Mais Bot 移除' : '将该会话加入到 Mais Bot')"
-          :aria-label="isCurrentSessionJoined ? '已加入 Mais Bot' : '加入到 Mais Bot'"
-          @click="toggleActiveSessionMaisBot"
-        >
-          <span class="material-symbols-outlined">smart_toy</span>
-          <span>{{ membershipPending ? '处理中…' : isCurrentSessionJoined ? '已加入 Mais Bot' : '加入到 Mais Bot' }}</span>
-        </button>
-
-        <button
-          type="button"
-          class="studio-header-btn mobile-tap shrink-0 border border-studio-border bg-studio-panel font-medium text-studio-ink hover:border-studio-accent/60"
-          title="从此处创建分支会话"
-          aria-label="创建分支会话"
-          @click="store.forkActiveSession()"
-        >
-          <span class="material-symbols-outlined">call_split</span>
-          <span>分支</span>
-        </button>
-
-        <button
-          type="button"
-          class="studio-header-btn mobile-tap shrink-0 border border-studio-border bg-studio-panel font-medium text-studio-ink hover:border-studio-accent/60"
-          title="导出会话日志"
-          aria-label="导出会话日志"
-          @click="store.exportActiveSession()"
-        >
-          <span class="material-symbols-outlined">download</span>
-          <span>导出</span>
-        </button>
-
-        <button
-          ref="switcherButton"
-          type="button"
-          class="studio-header-btn mobile-tap order-first shrink-0 border border-studio-border bg-studio-panel font-medium text-studio-ink hover:border-studio-accent/60 md:order-none"
-          aria-controls="session-switcher"
-          :aria-expanded="store.isDrawerOpen"
-          @click="store.isDrawerOpen = true"
-        >
-          <span class="material-symbols-outlined text-studio-accent">dock_to_right</span>
-          <span>切换会话</span>
-        </button>
-      </div>
-    </header>
+    </Teleport>
 
     <!-- Scrollable Message Stream & Live Status Panel -->
     <div ref="scrollContainerEl" :inert="store.isDrawerOpen" class="mobile-scroll-hidden min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 md:px-6 md:py-5 [overflow-wrap:anywhere]">
