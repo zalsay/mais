@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, watch } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 
 const store = useHubStore()
 const config = computed(() => store.maisBotModelConfig)
 
-onMounted(() => { void store.refreshMaisBotModelConfig() })
+const native = computed(() => store.maisNativeWeb.kind === 'native' ? store.maisNativeWeb : undefined)
+const legacy = computed(() => store.maisNativeWeb.kind === 'legacy')
+const settingsUrl = computed(() => native.value?.url ?? (legacy.value ? config.value?.nativeSettingsUrl : null))
+watch(legacy, enabled => { if (enabled) void store.refreshMaisBotModelConfig() }, { immediate: true })
 </script>
 
 <template>
@@ -29,8 +32,8 @@ onMounted(() => { void store.refreshMaisBotModelConfig() })
             配置会直接写入 Mais Bot 专用 DSH 的 settings 和 credentials。不会修改远程 Agent，也不会复用其他 DSH 实例。
           </p>
           <a
-            v-if="config?.nativeSettingsUrl"
-            :href="config.nativeSettingsUrl"
+            v-if="settingsUrl"
+            :href="settingsUrl"
             target="_blank"
             rel="noopener noreferrer"
             class="mobile-tap mt-4 inline-flex items-center gap-2 rounded-lg bg-studio-accent px-4 py-2 text-xs font-semibold text-studio-on-accent"
@@ -45,9 +48,9 @@ onMounted(() => { void store.refreshMaisBotModelConfig() })
       </div>
     </div>
 
-    <div v-if="store.maisBotModelLoading" role="status" class="text-sm text-studio-muted">正在读取 Mais Bot 状态…</div>
-    <div v-else-if="store.maisBotModelError" role="alert" class="rounded-xl border border-studio-border p-4 text-sm text-studio-muted">{{ store.maisBotModelError }}</div>
-    <div v-else-if="config" class="rounded-2xl border border-studio-border bg-studio-panel p-4 text-xs text-studio-muted">
+    <div v-if="store.maisNativeWeb.kind === 'pending' || (legacy && store.maisBotModelLoading)" role="status" class="text-sm text-studio-muted">正在读取 Mais Bot 状态…</div>
+    <div v-else-if="legacy && store.maisBotModelError" role="alert" class="rounded-xl border border-studio-border p-4 text-sm text-studio-muted">{{ store.maisBotModelError }}</div>
+    <div v-else-if="legacy && config" class="rounded-2xl border border-studio-border bg-studio-panel p-4 text-xs text-studio-muted">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span>{{ config.currentModel ? '当前主会话模型' : (config.selectedModel && !config.sessionConnected ? '已保存的模型' : '默认模型') }}</span>
         <strong class="font-mono text-studio-ink">{{ config.currentModel ?? (!config.sessionConnected ? config.selectedModel : null) ?? config.defaultModel ?? config.serverDefaultModel ?? '由 DSH 原生配置决定' }}</strong>

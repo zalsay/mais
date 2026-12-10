@@ -98,6 +98,7 @@ export class Coordinator {
     defaultModel?: string
     loadModelCatalog?: () => Promise<ModelCatalog>
     nativeSettingsUrl?: string
+    mainSessionForOwner?: (owner: string) => string | undefined
     policy?: CoordinatorConfig['policy']
   }) {}
 
@@ -109,7 +110,7 @@ export class Coordinator {
       if (this.conversations.size >= 8) throw new CoordinatorError(503, '主 Agent 会话已达容量上限。')
       const bindings = this.deps.journal?.bindings(owner)
       conversation = {
-        mainSessionId: bindings?.mainSessionId,
+        mainSessionId: this.deps.mainSessionForOwner?.(owner) ?? bindings?.mainSessionId,
         children: new Map(bindings?.children.map(child => [JSON.stringify([child.serverId, child.thread]), child.sessionId])),
         attached: new Map(), busyChildren: new Set(),
       }
@@ -143,7 +144,7 @@ export class Coordinator {
 
   status(owner: string, requestId?: string): CoordinatorStatus {
     const conversation = this.conversations.get(owner)
-    const sessionId = conversation?.mainSessionId ?? this.deps.journal?.bindings(owner).mainSessionId
+    const sessionId = conversation?.mainSessionId ?? this.deps.mainSessionForOwner?.(owner) ?? this.deps.journal?.bindings(owner).mainSessionId
     return {
       ...(sessionId ? { main: { sessionId, connected: conversation?.main?.isAlive() ?? false } } : {}),
       turns: this.deps.journal?.turns(owner, requestId) ?? [],
@@ -282,7 +283,7 @@ export class Coordinator {
     try {
       if (!conversation.main) {
         const prior = conversation.mainSessionId
-        const prefs = journal?.botModelPreferences(owner)
+        const prefs = this.deps.mainSessionForOwner ? undefined : journal?.botModelPreferences(owner)
         const model = prefs?.selectedModel ?? (prior || this.deps.loadModelCatalog ? undefined : prefs?.defaultModel ?? undefined)
         const reasoningEffort = prefs?.reasoningEffort ?? undefined
         if (!prior && model && this.deps.models && !this.deps.models.some(item => item.id === model)) {

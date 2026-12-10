@@ -9,6 +9,7 @@ import { buildBotDisplayMessages, buildJoinedBotsList, formatCoordinatorThinking
 import { createMobilePaneSwipeHandlers } from '../utils/mobileSwipe.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
 import BotIcon from './BotIcon.vue'
+import MaisBotDefaultModelCard from './MaisBotDefaultModelCard.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
 import MaisGoalBar from './MaisGoalBar.vue'
 import MaisInteractionCards from './MaisInteractionCards.vue'
@@ -17,7 +18,7 @@ import MaisQueueDock from './MaisQueueDock.vue'
 import PersonalAgentAvatar from './PersonalAgentAvatar.vue'
 import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
-import type { NativeQuestionAnswerEntry } from '../api/maisNativeChat.js'
+import { maisNativeChatEndpoint, type NativeQuestionAnswerEntry } from '../api/maisNativeChat.js'
 import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
 import { useResizableSidebar } from '../utils/resizableSidebar.js'
 
@@ -50,6 +51,7 @@ const syncMobileViewport = () => {
 const selectedBotKey = ref<'main' | string>('main')
 const legacyMainChat = computed(() => store.maisNativeWeb.kind === 'legacy')
 const nativeMainChat = computed(() => store.maisNativeWeb.kind === 'native')
+const mainDefaultModelEndpoint = computed(() => nativeMainChat.value ? maisNativeChatEndpoint(store.hubBaseUrl) : undefined)
 const mainChatAvailable = computed(() => legacyMainChat.value || nativeMainChat.value)
 let pagingMainHistory = false
 const localRosterOpenMobile = ref(false)
@@ -2328,7 +2330,8 @@ onBeforeUnmount(() => {
 
       <div class="bt-panel-body">
         <template v-if="selectedBotKey === 'main'">
-          <div v-if="legacyMainChat && (store.currentUser || store.maisBotModelConfig)" class="bt-panel-sec">
+          <MaisBotDefaultModelCard v-if="mainDefaultModelEndpoint" :endpoint="mainDefaultModelEndpoint" />
+          <div v-else-if="legacyMainChat && (store.currentUser || store.maisBotModelConfig)" class="bt-panel-sec">
             <div class="bt-panel-label flex items-center justify-between">
               模型
               <button type="button" class="mobile-tap" aria-label="刷新 Mais Bot 模型"

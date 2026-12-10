@@ -306,3 +306,43 @@ export async function postNativeChat(
   if (!isRecord(result) || result.accepted !== true) throw new Error('主 Bot 未返回明确的受理结果。')
   return result
 }
+
+export interface NativeModelSelection {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+export interface NativeDefaultModelOption extends NativeModelSelection {
+  readonly label: string
+  readonly reasoning?: {
+    readonly efforts: readonly { readonly id: string; readonly name: string }[]
+    readonly defaultEffort?: string
+  }
+}
+
+export type NativeDefaultModelUpdate = Omit<NativeModelSelection, 'reasoningEffort'> & { readonly reasoningEffort?: string | null }
+
+export interface NativeDefaultModelDetails {
+  readonly default: NativeModelSelection | null
+  readonly current?: NativeModelSelection | null
+  readonly models: readonly NativeDefaultModelOption[]
+}
+
+export type NativeModelTarget = 'default-model' | 'session-model'
+
+export async function requestNativeModel(
+  endpoint: string, signal: AbortSignal, update?: { target: NativeModelTarget; selection: NativeDefaultModelUpdate },
+): Promise<NativeDefaultModelDetails> {
+  const response = await fetch(`${endpoint}/${update?.target ?? 'default-model'}`, {
+    ...BROWSER_REQUEST, signal,
+    headers: { accept: 'application/json', ...(update ? { 'content-type': 'application/json' } : {}) },
+    ...(update ? { method: 'PUT', body: JSON.stringify(update.selection) } : {}),
+  })
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null)
+    const message = isRecord(body) && typeof body.message === 'string' ? body.message : undefined
+    throw new Error(message || (response.status === 401 ? '登录已失效，请重新登录。' : '暂时无法读取或更新主 Bot 的模型。'))
+  }
+  return response.json() as Promise<NativeDefaultModelDetails>
+}

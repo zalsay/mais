@@ -4,7 +4,7 @@ import { CoordinatorContextError, CoordinatorExecutionError, CoordinatorCancelle
 import { delayWithAbort } from './until-abort.js'
 
 export interface DshNativeMainConfig extends DshNativeClientConfig {
-  readonly cwd: string
+  readonly cwd?: string
   readonly provider?: string
   readonly sessionId?: string
 }
@@ -95,6 +95,7 @@ export async function openDshNativeMain(config: DshNativeMainConfig, requestedMo
   try {
     if (config.sessionId) sessionId = config.sessionId
     else {
+      if (!config.cwd) throw new CoordinatorContextError('主 Agent 的 DSH 工作目录未配置。')
       const created = await client.call<{ sessionId: string }>('session/create', { cwd: config.cwd }, readySignal)
       sessionId = created.sessionId
     }

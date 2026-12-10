@@ -1,10 +1,9 @@
-<script setup lang="ts">
+<script setup lang="ts" generic="Effort extends string | null = ReasoningEffort">
 import { computed, ref, watch } from 'vue'
 import type { ReasoningEffort } from '@dsh-hub/protocol'
 import { serverThemeStyle } from '../utils/botCatalog.js'
 import {
   DEFAULT_REASONING_EFFORT,
-  normalizeReasoningEffort,
   REASONING_EFFORT_LEVELS,
 } from '../utils/reasoningEffort.js'
 
@@ -15,8 +14,11 @@ const EFFORT_LABELS: Readonly<Record<ReasoningEffort, string>> = {
   xhigh: '超高',
 }
 
+const BUILTIN_EFFORTS = REASONING_EFFORT_LEVELS.map(id => ({ id, name: EFFORT_LABELS[id] }))
+
 const props = withDefaults(defineProps<{
-  modelValue?: ReasoningEffort | string | null
+  modelValue?: Effort
+  efforts?: readonly { readonly id: Effort; readonly name: string }[]
   modelLabel?: string
   interactiveModel?: boolean
   disabled?: boolean
@@ -25,7 +27,6 @@ const props = withDefaults(defineProps<{
   label?: string
   accentColor?: string | null
 }>(), {
-  modelValue: DEFAULT_REASONING_EFFORT,
   modelLabel: '',
   interactiveModel: false,
   disabled: false,
@@ -36,7 +37,7 @@ const props = withDefaults(defineProps<{
 })
 
 const emit = defineEmits<{
-  'update:modelValue': [value: ReasoningEffort]
+  'update:modelValue': [value: Effort | ReasoningEffort]
   openModels: []
 }>()
 
@@ -44,42 +45,34 @@ const trackEl = ref<HTMLElement | null>(null)
 const isDragging = ref(false)
 const dragFraction = ref<number | null>(null)
 
-const committedEffort = computed<ReasoningEffort>(() => normalizeReasoningEffort(props.modelValue))
-const draftEffort = ref<ReasoningEffort>(committedEffort.value)
+// Existing callers use the built-in ReasoningEffort choices; native models pass their catalog choices.
+const levels = computed(() => props.efforts ?? BUILTIN_EFFORTS)
+const maxIndex = computed(() => Math.max(1, levels.value.length - 1))
+const committedIndex = computed(() => {
+  const index = levels.value.findIndex(level => level.id === props.modelValue)
+  if (index >= 0) return index
+  return props.efforts ? 0 : BUILTIN_EFFORTS.findIndex(level => level.id === DEFAULT_REASONING_EFFORT)
+})
+const draftIndex = ref(committedIndex.value)
 
-watch(committedEffort, (next) => {
-  if (!isDragging.value) {
-    draftEffort.value = next
-  }
+watch([committedIndex, () => props.disabled], ([next]) => {
+  if (!isDragging.value) draftIndex.value = next
 })
 
-const draftIndex = computed(() => {
-  const idx = REASONING_EFFORT_LEVELS.indexOf(draftEffort.value)
-  return idx >= 0 ? idx : 1
-})
-
-const activeFraction = computed(() => {
-  if (dragFraction.value !== null) return dragFraction.value
-  return draftIndex.value / (REASONING_EFFORT_LEVELS.length - 1)
-})
-
-const draftLevelLabel = computed(() => EFFORT_LABELS[draftEffort.value] ?? '中')
+const activeFraction = computed(() => dragFraction.value ?? draftIndex.value / maxIndex.value)
+const draftLevelLabel = computed(() => levels.value[draftIndex.value]?.name ?? '')
 const themeStyle = computed(() => serverThemeStyle(props.accentColor))
 
 const thumbLeftCss = computed(() => `calc(${activeFraction.value} * (100% - var(--re-thumb-size)))`)
 const fillWidthCss = computed(() => `calc(var(--re-thumb-size) + ${activeFraction.value} * (100% - var(--re-thumb-size)))`)
 
 function dotLeftCss(index: number): string {
-  const frac = index / (REASONING_EFFORT_LEVELS.length - 1)
+  const frac = index / maxIndex.value
   return `calc(var(--re-thumb-size) * 0.5 + ${frac} * (100% - var(--re-thumb-size)))`
 }
 
-function levelFromIndex(raw: unknown): ReasoningEffort {
-  const idx = Math.min(
-    REASONING_EFFORT_LEVELS.length - 1,
-    Math.max(0, Math.round(Number(raw))),
-  )
-  return REASONING_EFFORT_LEVELS[idx] ?? DEFAULT_REASONING_EFFORT
+function sliderIndex(raw: number): number {
+  return Math.min(levels.value.length - 1, Math.max(0, Math.round(raw)))
 }
 
 function fractionFromClientX(clientX: number): number {
@@ -92,12 +85,12 @@ function fractionFromClientX(clientX: number): number {
   return Math.min(1, Math.max(0, raw))
 }
 
-function commitEffort(effort: ReasoningEffort): void {
+function commitEffort(index: number): void {
   if (props.disabled) return
-  draftEffort.value = effort
-  if (effort !== props.modelValue) {
-    emit('update:modelValue', effort)
-  }
+  const level = levels.value[index]
+  if (!level) return
+  draftIndex.value = index
+  if (level.id !== props.modelValue) emit('update:modelValue', level.id)
 }
 
 function onTrackPointerDown(event: PointerEvent): void {
@@ -112,20 +105,20 @@ function onTrackPointerDown(event: PointerEvent): void {
   }
   const frac = fractionFromClientX(event.clientX)
   dragFraction.value = frac
-  draftEffort.value = levelFromIndex(frac * (REASONING_EFFORT_LEVELS.length - 1))
+  draftIndex.value = sliderIndex(frac * maxIndex.value)
 }
 
 function onTrackPointerMove(event: PointerEvent): void {
   if (!isDragging.value || props.disabled) return
   const frac = fractionFromClientX(event.clientX)
   dragFraction.value = frac
-  draftEffort.value = levelFromIndex(frac * (REASONING_EFFORT_LEVELS.length - 1))
+  draftIndex.value = sliderIndex(frac * maxIndex.value)
 }
 
 function onTrackPointerEnd(event: PointerEvent): void {
   if (!isDragging.value) return
   const frac = fractionFromClientX(event.clientX)
-  const target = levelFromIndex(frac * (REASONING_EFFORT_LEVELS.length - 1))
+  const target = sliderIndex(frac * maxIndex.value)
   isDragging.value = false
   dragFraction.value = null
   try {
@@ -139,13 +132,13 @@ function onTrackPointerEnd(event: PointerEvent): void {
 function onRangeInput(event: Event): void {
   const target = event.target as HTMLInputElement | null
   if (!target) return
-  draftEffort.value = levelFromIndex(target.value)
+  draftIndex.value = sliderIndex(Number(target.value))
 }
 
 function onRangeChange(event: Event): void {
   const target = event.target as HTMLInputElement | null
   if (!target) return
-  commitEffort(levelFromIndex(target.value))
+  commitEffort(sliderIndex(Number(target.value)))
 }
 </script>
 
@@ -194,8 +187,8 @@ function onRangeChange(event: Event): void {
       <div class="re-track-fill" :style="{ width: fillWidthCss }" />
 
       <span
-        v-for="(level, idx) in REASONING_EFFORT_LEVELS"
-        :key="level"
+        v-for="(level, idx) in levels"
+        :key="level.id ?? ''"
         aria-hidden="true"
         class="re-track-dot"
         :class="{
@@ -214,12 +207,12 @@ function onRangeChange(event: Event): void {
       <input
         type="range"
         min="0"
-        max="3"
+        :max="levels.length - 1"
         step="1"
         :value="draftIndex"
         :disabled="disabled"
         :aria-label="label"
-        :aria-valuetext="`${draftLevelLabel} (${draftEffort})`"
+        :aria-valuetext="draftLevelLabel"
         class="re-sr-range"
         @input="onRangeInput"
         @change="onRangeChange"

@@ -23,6 +23,7 @@ const props = withDefaults(defineProps<{
   triggerClass?: string
   activeIndicator?: boolean
   optionsDisabled?: boolean
+  sliderAvailable?: boolean
   placement?: 'auto' | 'top' | 'bottom'
   align?: 'stretch' | 'left' | 'right'
   menuMinWidthClass?: string
@@ -46,7 +47,7 @@ const emit = defineEmits<{
 }>()
 
 const slots = useSlots()
-const hasSliderView = computed(() => Boolean(slots.slider))
+const hasSliderView = computed(() => Boolean(slots.slider) && props.sliderAvailable !== false)
 const panelThemeStyle = computed(() => serverThemeStyle(props.accentColor))
 
 const rootRef = ref<HTMLElement | null>(null)
@@ -373,7 +374,8 @@ const menuPositionClasses = computed(() => {
       class="studio-dropdown-panel absolute z-50 flex max-h-80 flex-col overflow-hidden"
       :class="[
         menuPositionClasses,
-        hasSliderView ? 'studio-dropdown-panel--model min-w-[270px]' : undefined,
+        slots.slider ? 'studio-dropdown-panel--model' : undefined,
+        hasSliderView && align !== 'stretch' ? 'min-w-[270px]' : undefined,
       ]"
       :style="panelThemeStyle"
     >

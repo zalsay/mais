@@ -28,6 +28,8 @@ import { MAIS_MEMORY_KEY } from './coordinator-journal.js'
 import { createCoordinator } from './coordinator-runtime.js'
 import { MaisScheduler } from './mais-scheduler.js'
 import { configureMaisWebhooks } from './mais-webhook.js'
+import { registerNativeChatRoutes } from './native-chat.js'
+import { createNativeWebAccess, nativeWebOwner } from './native-web-access.js'
 import type { AcpNodeConnection } from './node-connection.js'
 import { NodeRegistry } from './node-registry.js'
 import type { PersistedTrustedNodeRecord } from './node-store.js'
@@ -236,6 +238,7 @@ export async function buildHubApp(
   readonly userStore: UserStore
   readonly apiKeyStore: ApiKeyStore
 }> {
+  const nativeWeb = createNativeWebAccess(config)
   const nativeToolDigests: TokenDigestEntry[] = []
   const nativeAccounts = z.array(z.object({
     username: z.string().min(1),
@@ -260,7 +263,7 @@ export async function buildHubApp(
     reservedToolDigests.add(sha256)
     nativeToolDigests.push({ id, sha256 })
   }
-  const coordination = config.coordinator ? await createCoordinator(config.coordinator, registry) : undefined
+  const coordination = config.coordinator ? await createCoordinator(config.coordinator, registry, nativeWeb) : undefined
   const coordinator = coordination?.coordinator
   const userStore = new UserStore(config.usersFile)
   const apiKeyStore = new ApiKeyStore(config.apiKeysFile)
@@ -319,30 +322,77 @@ export async function buildHubApp(
     return personalOwner(request, reply, true)
   }
 
+  function legacyCoordinatorOwner(request: FastifyRequest, reply: FastifyReply): string | undefined {
+    const owner = personalOwner(request, reply, !nativeWeb)
+    if (owner && nativeWeb) {
+      void reply.code(410).send({ error: 'native_session_required', message: '请使用 Mais 主 Bot 的原生会话接口。' })
+      return
+    }
+    return owner
+  }
+
+  function nativeWebIdentity(request: FastifyRequest): string | undefined {
+    // Navigation and native WebSocket requests must use the same Mais login cookie.
+    // Technical API keys and bearer tokens do not select an account runtime.
+    let session: AuthSession | undefined
+    try { session = sessionManager.verify(parseSessionCookie(request.headers.cookie)) } catch { return undefined }
+    const current = session && userStore.getUser(session.username)
+    return current && current.createdAt === session?.userCreatedAt
+      ? nativeWebOwner(current.username, current.createdAt) : undefined
+  }
+
+  app.get('/api/mais-bot/native-web', async (request, reply) => {
+    void reply.header('cache-control', 'no-store')
+    const owner = nativeWebIdentity(request)
+    if (!owner) return reply.code(401).send({ error: 'unauthorized' })
+    return { url: nativeWeb?.path(owner) ?? null }
+  })
+
+  app.get('/api/mais-bot/native-web/session', async (request, reply) => {
+    void reply.header('cache-control', 'no-store')
+    const owner = nativeWebIdentity(request)
+    if (!owner) return reply.code(401).send({ error: 'unauthorized' })
+    const query = z.strictObject({ routeId: z.string().regex(/^[A-Za-z0-9_-]{8,80}$/) }).safeParse(request.query)
+    if (!query.success) return reply.code(400).send({ error: 'invalid_native_route' })
+    const sessionId = nativeWeb?.sessionId(owner, query.data.routeId)
+    if (!sessionId) return reply.code(403).send({ error: 'native_web_unassigned' })
+    return { sessionId }
+  })
+
+  registerNativeChatRoutes(app, nativeWebIdentity, owner => nativeWeb?.runtime(owner))
+
+  app.get('/_mais_internal/native-web', async (request, reply) => {
+    void reply.header('cache-control', 'no-store')
+    if (!nativeWeb?.verifyProxy(headerString(request.headers['x-mais-native-proxy']))) {
+      return reply.code(404).send()
+    }
+    const owner = nativeWebIdentity(request)
+    if (!owner) return reply.code(401).send()
+    let upstream: Awaited<ReturnType<typeof nativeWeb.upstream>>
+    try { upstream = await nativeWeb.upstream(owner, headerString(request.headers['x-mais-native-route'])) } catch { return reply.code(503).send() }
+    if (!upstream) return reply.code(403).send()
+    return reply.header('x-mais-native-origin', upstream.origin)
+      .header('x-mais-native-authority', upstream.authority)
+      .header('x-mais-native-cookie', upstream.cookie).code(204).send()
+  })
+
+  app.get('/api/mais-bot/native-settings', async (request, reply) => {
+    void reply.header('cache-control', 'no-store')
+    const owner = nativeWebIdentity(request)
+    if (!owner) return reply.code(401).send({ error: 'unauthorized' })
+    const path = nativeWeb?.path(owner)
+    if (!path) return reply.code(403).send({ error: 'native_web_unassigned' })
+    return reply.redirect(path, 302)
+  })
+
   const botModelId = z.string().trim().min(1).max(128)
   const botModelUpdate = z.discriminatedUnion('action', [
     z.strictObject({ action: z.literal('preferences'), defaultModel: botModelId.nullable(),
       models: z.array(z.strictObject({ id: botModelId, name: z.string().trim().min(1).max(120).optional(), selectable: z.boolean() })).max(64) }),
     z.strictObject({ action: z.literal('select'), model: botModelId.nullable(), reasoningEffort: z.enum(REASONING_EFFORT_LEVELS).optional() }),
   ])
-  app.get('/api/mais-bot/native-settings', async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
-    if (!owner || !coordinator) return
-    const coordinatorConfig = config.coordinator
-    const native = coordinatorConfig?.transport === 'dsh-native' ? coordinatorConfig.dshNative : undefined
-    const token = native?.tokenEnv ? process.env[native.tokenEnv] : undefined
-    if (!token) return reply.code(503).send({ error: 'native_settings_unavailable', message: 'Mais Bot 专用 DSH 原生配置暂不可用。' })
-    const proto = String(request.headers['x-forwarded-proto'] ?? request.protocol).split(',', 1)[0]?.trim() || 'https'
-    const host = String(request.headers['x-forwarded-host'] ?? request.headers.host ?? '').split(',', 1)[0]?.trim() ?? ''
-    if (!host || !['http', 'https'].includes(proto) || !/^[A-Za-z0-9.\-\[\]:]+$/.test(host)) return reply.code(503).send({ error: 'native_settings_unavailable', message: 'Mais Bot 原生配置地址暂不可用。' })
-    const target = new URL('/mais-dsh/', `${proto}://${host}`)
-    target.searchParams.set('token', token)
-    void reply.header('cache-control', 'no-store')
-    return reply.redirect(target.toString(), 302)
-  })
-
   app.get('/api/mais-bot/models', async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
+    const owner = legacyCoordinatorOwner(request, reply)
     if (!owner || !coordinator) return
     try {
       const { models, canSelect, sessionExists } = await coordinator.modelConfig(owner)
@@ -353,7 +403,7 @@ export async function buildHubApp(
     }
   })
   app.get('/api/mais-bot/model-config', async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
+    const owner = legacyCoordinatorOwner(request, reply)
     if (!owner || !coordinator) return
     try { return await coordinator.modelConfig(owner) }
     catch (error) {
@@ -362,7 +412,7 @@ export async function buildHubApp(
     }
   })
   app.put('/api/mais-bot/model-config', { bodyLimit: 32_000 }, async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
+    const owner = legacyCoordinatorOwner(request, reply)
     if (!owner || !coordinator) return
     if (!request.headers['content-type']?.startsWith('application/json')) return reply.code(415).send({ error: 'json_required' })
     const update = botModelUpdate.safeParse(request.body)
@@ -434,7 +484,7 @@ export async function buildHubApp(
   })
 
   app.post<{ Params: { requestId: string } }>('/api/coordinator/turn/:requestId/cancel', async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
+    const owner = legacyCoordinatorOwner(request, reply)
     if (!owner || !coordinator) return
     const id = coordinatorRequestId.safeParse(request.params.requestId)
     if (!id.success) return reply.code(400).send({ error: 'invalid_request_id' })
@@ -443,7 +493,7 @@ export async function buildHubApp(
   })
 
   app.post('/api/coordinator/turn', { bodyLimit: 100_000 }, async (request, reply) => {
-    const owner = coordinatorOwner(request, reply)
+    const owner = legacyCoordinatorOwner(request, reply)
     if (!owner || !coordinator) return
     const input = z.object({ text: z.string().trim().min(1).max(16000), requestId: coordinatorRequestId.optional() }).safeParse(request.body)
     if (!input.success) return reply.code(400).send({ error: 'invalid_request', message: '请输入 1–16000 字符的消息和有效的请求 ID。' })

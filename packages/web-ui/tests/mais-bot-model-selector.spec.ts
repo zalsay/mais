@@ -89,8 +89,9 @@ it('includes the low-to-xhigh reasoning effort slider (default high) in both PC 
 
   expect(sliderSource).toContain('type="range"')
   expect(sliderSource).toContain('min="0"')
-  expect(sliderSource).toContain('max="3"')
-  expect(sliderSource).toContain('REASONING_EFFORT_LEVELS')
+  expect(sliderSource).toContain(':max="levels.length - 1"')
+  expect(sliderSource).toContain('props.efforts ?? BUILTIN_EFFORTS')
+  expect(sliderSource).toContain('REASONING_EFFORT_LEVELS.map')
   expect(sliderSource).toContain('思考深度')
   expect(sliderSource).toContain('re-track-dot')
   expect(sliderSource).toContain('re-thumb')

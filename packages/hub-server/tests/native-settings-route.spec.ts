@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { resolveHubConfig, startHubServer, UserStore } from '../src/index.js'
 
-it('redirects an authenticated Mais Bot user to native DSH settings without returning the token as JSON', async () => {
+it('does not redirect a user to a shared DSH settings URL when no native Web binding exists', async () => {
   const work = await mkdtemp(join(tmpdir(), 'mais-native-settings-'))
   const previous = process.env.MAIS_DSH_WEB_TOKEN
   process.env.MAIS_DSH_WEB_TOKEN = 'fixture-native-launch-token'
@@ -30,8 +30,8 @@ it('redirects an authenticated Mais Bot user to native DSH settings without retu
     const cookie = login.headers.get('set-cookie')?.split(';', 1)[0]
     expect(cookie).toBeTruthy()
     const response = await fetch(`${hub.url}/api/mais-bot/native-settings`, { headers: { cookie: cookie! }, redirect: 'manual' })
-    expect(response.status).toBe(302)
-    expect(response.headers.get('location')).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mais-dsh\/\?token=fixture-native-launch-token$/)
+    expect(response.status).toBe(403)
+    expect(response.headers.get('location')).toBeNull()
     expect(await response.text()).not.toContain('fixture-native-launch-token')
   } finally {
     if (previous === undefined) delete process.env.MAIS_DSH_WEB_TOKEN

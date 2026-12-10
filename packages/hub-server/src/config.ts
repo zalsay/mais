@@ -37,7 +37,7 @@ export interface CoordinatorConfig {
   readonly transport?: 'acp' | 'dsh-native'
   readonly command?: string
   readonly args?: readonly string[]
-  readonly cwd: string
+  readonly cwd?: string
   readonly passEnv?: readonly string[]
   readonly workers: readonly { serverId: string; cwd: string; workerId?: string }[]
   readonly stateFile?: string
@@ -61,12 +61,19 @@ export interface StaticForwardNodeConfig {
   readonly tags?: readonly string[]
 }
 
-/** The account tool bindings in the native DSH profile configuration. */
-interface NativeBotToolsConfig {
+/** Tool-only accounts need no proxy settings. Web access requires complete proxy and account bindings. */
+interface NativeWebConfig {
+  readonly proxySecretEnv?: string
+  readonly publicOrigin?: string
   readonly accounts: readonly {
     readonly username: string
     readonly userCreatedAt: string
     readonly toolsTokenEnv?: string
+    readonly routeId?: string
+    readonly mainSessionId?: string
+    readonly origin?: string
+    readonly tokenEnv?: string
+    readonly tokenFile?: string
   }[]
 }
 
@@ -88,7 +95,7 @@ export interface HubServerConfig {
   /** Optional path to built @dsh-hub/web-ui dist directory for serving the SPA. */
   readonly webDistDir?: string
   readonly coordinator?: CoordinatorConfig
-  readonly nativeWeb?: NativeBotToolsConfig
+  readonly nativeWeb?: NativeWebConfig
   readonly botSessionAccess: readonly BotSessionAccess[]
   readonly botDispatchLedgerFile?: string
   /** Optional JSON file path for persisting dynamically added/removed forward and trusted nodes. */
@@ -116,7 +123,7 @@ export interface RawHubConfigFile {
   reconnectMaxMs?: number
   webDistDir?: string
   coordinator?: CoordinatorConfig
-  nativeWeb?: NativeBotToolsConfig
+  nativeWeb?: NativeWebConfig
   botSessionAccess?: BotSessionAccess[]
   botDispatchLedgerFile?: string
   nodesFile?: string
