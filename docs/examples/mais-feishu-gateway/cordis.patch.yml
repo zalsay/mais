@@ -1,0 +1,9 @@
+- insert:
+    - id: mais-feishu-gateway
+      name: /path/to/mais-feishu-gateway/index.js
+      config:
+        credentialsFile: /path/to/feishu.json
+        stateDir: /path/to/existing/feishu-state
+        mainSessionId: session-existing-main
+        hubUrl: https://your-mais.example
+        tokenFile: /path/to/mais-tools-token

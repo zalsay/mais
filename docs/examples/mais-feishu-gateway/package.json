@@ -1,0 +1,28 @@
+{
+  "name": "@local/dsh-feishu-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "飞书私聊入口：把消息交给本机 DSH 助理",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "turn-watchdog.js",
+    "ask-bridge.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.76.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

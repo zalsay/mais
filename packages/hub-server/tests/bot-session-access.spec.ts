@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
 import { resolveHubConfig, startHubServer } from '../src/index.js'
-import { briefHistory } from '../src/bot-session-access.js'
+import { briefHistory, findTurnReply } from '../src/bot-session-access.js'
 import { PureAcpSessionStore } from '../src/pure-acp-session.js'
 import { BotDispatchLedger } from '../src/bot-dispatch-ledger.js'
 import { UserStore } from '../src/user-store.js'
@@ -26,6 +26,8 @@ async function setup(mode: boolean | 'builtin' = false, extraConfig?: (usersFile
   const ledgerDir = await mkdtemp(join(tmpdir(), 'mais-bot-http-'))
   cleanups.push(() => rm(ledgerDir, { recursive: true, force: true }))
   const seen: Array<{ method: string; payload: unknown }> = []
+  let joinedReplyId: string | undefined
+  let joinedReplyFinished = false
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   cleanups.push(() => new Promise<void>(resolve => { for (const socket of wss.clients) socket.terminate(); wss.close(() => resolve()) }))
   wss.on('connection', socket => {
@@ -53,10 +55,25 @@ async function setup(mode: boolean | 'builtin' = false, extraConfig?: (usersFile
             { event: { seq: 4, type: 'tool/result', data: { text: 'hidden-tool-result' } } },
             { event: { seq: 5, type: 'assistant/chunk', data: { chunk: { type: 'reasoning-delta', text: 'private' } } } },
           ].filter(({ event }) => beforeSeq === undefined || event.seq < beforeSeq)
+          if (joinedReplyId) {
+            events.push(
+              { event: { seq: 6, type: 'turn/start', data: { turn: 1 } } },
+              { event: { seq: 7, type: 'user/message', data: { source: { kind: 'user', rpcId: joinedReplyId } } } },
+              { event: { seq: 8, type: 'assistant/message', data: { message: { source: { kind: 'model' }, content: [{ type: 'text', text: 'exact reply' }, { type: 'reasoning', text: 'private reasoning' }] } } } },
+            )
+            if (joinedReplyFinished) events.push(
+              { event: { seq: 9, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
+              { event: { seq: 10, type: 'turn/start', data: { turn: 2 } } },
+              { event: { seq: 11, type: 'user/message', data: { source: { kind: 'user', rpcId: 'another request' } } } },
+              { event: { seq: 12, type: 'assistant/message', data: { message: { source: { kind: 'model' }, content: [{ type: 'text', text: 'another reply' }] } } } },
+              { event: { seq: 13, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } } },
+            )
+          }
           return ok({ events: events.slice(-maxMessages), hasMore: events.length > maxMessages })
         }
         if (method === 'session.prompt') {
           const first = (params.payload as { content?: Array<{ text?: string }> }).content?.[0]?.text
+          if (first === 'original session only') joinedReplyId = String(params.rpcId)
           return ok({ accepted: first !== 'no acknowledgement' })
         }
         throw new Error('unexpected RPC')
@@ -86,7 +103,7 @@ async function setup(mode: boolean | 'builtin' = false, extraConfig?: (usersFile
   let hub = await startHubServer(config)
   cleanups.push(() => hub.close())
   await vi.waitFor(() => expect(hub.registry.getConnection('node-a')?.isDshNode).toBe(true))
-  return { seen, url: hub.url, legacyGrant, disconnectNode: async () => {
+  return { seen, url: hub.url, legacyGrant, finishJoinedReply: () => { joinedReplyFinished = true }, disconnectNode: async () => {
     await new Promise<void>((resolve, reject) => {
       wss.close(error => error ? reject(error) : resolve())
       for (const socket of wss.clients) socket.terminate()
@@ -317,7 +334,7 @@ it('serves only joined Bot list, read and send to native tools without MCP or a 
   const tokens = { ALICE: 'x'.repeat(48), BOB: 'y'.repeat(48), STALE: 'z'.repeat(48) }
   for (const [key, value] of Object.entries(tokens)) vi.stubEnv(`JOINED_NATIVE_${key}`, value)
   cleanups.push(async () => { vi.unstubAllEnvs() })
-  const { url, request, seen, disconnectNode } = await setup('builtin', usersFile => {
+  const { url, request, seen, disconnectNode, finishJoinedReply, restart } = await setup('builtin', usersFile => {
     const users = new UserStore(usersFile)
     const accounts = ([[alice, 'ALICE'], [bob, 'BOB']] as const).map(([user, key]) => {
       return { username: user.username, userCreatedAt: users.createUser({ ...user, role: 'admin' }).createdAt,
@@ -326,7 +343,8 @@ it('serves only joined Bot list, read and send to native tools without MCP or a 
     accounts.push({ username: alice.username, userCreatedAt: '2000-01-01T00:00:00.000Z', toolsTokenEnv: 'JOINED_NATIVE_STALE' })
     return { nativeWeb: { accounts } }
   })
-  const { token } = await (await request('/api/auth/login', undefined, alice)).json() as { token: string }
+  const login = async () => (await (await request('/api/auth/login', undefined, alice)).json() as { token: string }).token
+  let token = await login()
   const target = { serverId: 'node-a', sessionId: 'existing' }
   const roster = '/api/mais-bot/session-access'
   expect((await request(roster, tokens.ALICE, target)).status).toBe(401)
@@ -364,6 +382,13 @@ it('serves only joined Bot list, read and send to native tools without MCP or a 
   expect(first).not.toHaveProperty('nextBeforeSeq')
   expect(await invoke('mais_send_message', { shareId, ...msg })).toMatchObject({ shareId, requestId: msg.requestId, accepted: true })
   expect(await invoke('mais_read_session', { shareId, requestId: msg.requestId })).toMatchObject({ shareId, requestId: msg.requestId, status: 'accepted' })
+  expect(await (await request(receipt, tokens.ALICE)).json()).not.toHaveProperty('reply')
+  expect((await request(`${receipt}?reply=1`, tokens.BOB)).status).toBe(404)
+  expect(await (await request(`${receipt}?reply=1`, tokens.ALICE)).json()).toMatchObject({ accepted: true, reply: { status: 'pending' } })
+  finishJoinedReply()
+  await restart()
+  token = await login()
+  expect((await (await request(`${receipt}?reply=1`, tokens.ALICE)).json()).reply).toEqual({ status: 'completed', text: 'exact reply' })
   expect((await request(receipt, tokens.BOB)).status).toBe(404)
   expect((await request(`/api/mais-bot/sessions/${shareId}/messages`, token, msg)).status).toBe(202)
   expect(seen.filter(call => call.method === 'session.prompt').map(call => call.payload)).toEqual([
@@ -401,4 +426,24 @@ it('projects only original public text from live and replayed pure ACP history',
       ['user', 'question'], ['assistant', 'first reply'], ['assistant', 'second reply'],
     ])
   }
+})
+
+it('correlates a pure ACP reply to its prompt and ignores private chunks', () => {
+  const store = new PureAcpSessionStore()
+  const sessionId = 'muse'
+  store.beginTurn(sessionId, [{ type: 'text', text: 'same text' }], 'dispatch-one')
+  store.recordNotification({ sessionId, update: {
+    sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'private thought' },
+  } })
+  store.recordNotification({ sessionId, update: {
+    sessionUpdate: 'agent_message_chunk', content: { type: 'resource', resource: { uri: 'file:///private', text: 'private attachment' } },
+  } })
+  store.recordNotification({ sessionId, update: {
+    sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'public reply' },
+  } })
+  expect(findTurnReply(store.getHistory(sessionId), 'dispatch-one', true)).toEqual({ status: 'pending' })
+  store.endTurn(sessionId, { kind: 'completed' })
+  store.beginTurn(sessionId, [{ type: 'text', text: 'same text' }], 'dispatch-two')
+  expect(findTurnReply(store.getHistory(sessionId), 'dispatch-one', true)).toEqual({ status: 'completed', text: 'public reply' })
+  expect(findTurnReply(store.getHistory(sessionId), 'dispatch-two', true)).toEqual({ status: 'pending' })
 })
