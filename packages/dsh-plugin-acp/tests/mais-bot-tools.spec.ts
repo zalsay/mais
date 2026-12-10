@@ -48,6 +48,8 @@ it('rejects crafted params and does not retry an unconfirmed send', async () => 
   const fetchMock = vi.fn(async () => { throw new Error('test transport failure') })
   vi.stubGlobal('fetch', fetchMock)
   await expect(execute('mais_read_session', { shareId: '../api/nodes' })).rejects.toThrow()
+  await expect(execute('mais_read_session', { shareId: 'task', beforeSeq: -1 })).rejects.toThrow()
+  await expect(execute('mais_read_session', { shareId: 'task', beforeSeq: 4, requestId: 'receipt' })).rejects.toThrow()
   await expect(execute('mais_send_message', { shareId: 'task', text: '/abort' })).rejects.toThrow()
   await expect(execute('mais_send_message', { shareId: 'task', text: 'hi', mode: 'steer' })).rejects.toThrow()
   expect(fetchMock).not.toHaveBeenCalled()

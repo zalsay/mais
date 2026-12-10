@@ -8,6 +8,8 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
 import { resolveHubConfig, startHubServer } from '../src/index.js'
+import { briefHistory } from '../src/bot-session-access.js'
+import { PureAcpSessionStore } from '../src/pure-acp-session.js'
 import { BotDispatchLedger } from '../src/bot-dispatch-ledger.js'
 import { UserStore } from '../src/user-store.js'
 
@@ -42,11 +44,17 @@ async function setup(mode: boolean | 'builtin' = false, extraConfig?: (usersFile
           { sessionId: 'existing', running: true, cwd: '/private/path', projections: { values: { title: 'test' } } },
           { sessionId: 'outside', running: false },
         ] })
-        if (method === 'session.history') return ok({ events: [
-          { event: { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }, { type: 'image', url: 'hidden-image' }] } } },
-          { event: { seq: 2, type: 'tool/result', data: { secret: 'hidden-tool-result' } } },
-          { event: { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'answer' }, { type: 'reasoning', text: 'hidden-reasoning' }] } } } },
-        ], hasMore: true })
+        if (method === 'session.history') {
+          const { beforeSeq, maxMessages } = params.payload as { beforeSeq?: number; maxMessages: number }
+          const events = [
+            { event: { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }, { type: 'image', url: 'hidden-image' }] } } },
+            { event: { seq: 2, type: 'assistant/chunk', data: { chunk: { type: 'text-delta', text: 'answer' } } } },
+            { event: { seq: 3, type: 'assistant/message', data: { message: { source: { kind: 'model' }, content: [{ type: 'text', text: 'answer' }, { type: 'reasoning', text: 'hidden-reasoning' }] } } } },
+            { event: { seq: 4, type: 'tool/result', data: { text: 'hidden-tool-result' } } },
+            { event: { seq: 5, type: 'assistant/chunk', data: { chunk: { type: 'reasoning-delta', text: 'private' } } } },
+          ].filter(({ event }) => beforeSeq === undefined || event.seq < beforeSeq)
+          return ok({ events: events.slice(-maxMessages), hasMore: events.length > maxMessages })
+        }
         if (method === 'session.prompt') {
           const first = (params.payload as { content?: Array<{ text?: string }> }).content?.[0]?.text
           return ok({ accepted: first !== 'no acknowledgement' })
@@ -117,7 +125,7 @@ it('returns recent plain-text history and queues only to the bound existing sess
   const { seen, request } = await setup()
   const read = await request(`${paths}/my-task?limit=5`, writeToken)
   expect(read.status).toBe(200)
-  expect(await read.json()).toMatchObject({ running: true, messages: [{ seq: 1, role: 'user', text: 'hello' }, { seq: 3, role: 'assistant', text: 'answer' }], hasMore: true })
+  expect(await read.json()).toMatchObject({ running: true, messages: [{ seq: 1, role: 'user', text: 'hello' }, { seq: 3, role: 'assistant', text: 'answer' }], hasMore: false })
   expect(seen).toContainEqual({ method: 'session.history', payload: { sessionId: 'existing', maxMessages: 5 } })
   const sendPath = `${paths}/my-task/messages`
   expect((await request(`${paths}/read-task/messages`, readToken, { text: 'no' })).status).toBe(403)
@@ -347,6 +355,13 @@ it('serves only joined Bot list, read and send to native tools without MCP or a 
   expect(await invoke('mais_read_session', { shareId, limit: 7 })).toMatchObject({
     running: true, messages: [{ role: 'user', text: 'hello' }, { role: 'assistant', text: 'answer' }],
   })
+  const tail = await invoke('mais_read_session', { shareId, limit: 2 })
+  expect(tail).toMatchObject({ messages: [], hasMore: true, nextBeforeSeq: 4 })
+  const mid = await invoke('mais_read_session', { shareId, limit: 2, beforeSeq: tail.nextBeforeSeq })
+  expect(mid).toMatchObject({ messages: [{ role: 'assistant', text: 'answer' }], nextBeforeSeq: 2 })
+  const first = await invoke('mais_read_session', { shareId, beforeSeq: mid.nextBeforeSeq })
+  expect(first).toMatchObject({ messages: [{ role: 'user', text: 'hello' }], hasMore: false })
+  expect(first).not.toHaveProperty('nextBeforeSeq')
   expect(await invoke('mais_send_message', { shareId, ...msg })).toMatchObject({ shareId, requestId: msg.requestId, accepted: true })
   expect(await invoke('mais_read_session', { shareId, requestId: msg.requestId })).toMatchObject({ shareId, requestId: msg.requestId, status: 'accepted' })
   expect((await request(receipt, tokens.BOB)).status).toBe(404)
@@ -355,11 +370,35 @@ it('serves only joined Bot list, read and send to native tools without MCP or a 
     { sessionId: 'existing', mode: 'queue', content: [{ type: 'text', text: msg.text }] },
   ])
   await disconnectNode()
-  expect(await invoke('mais_list_bots', {})).toMatchObject({ bots: [{ online: false, canSend: true }] })
-  expect(await invoke('mais_send_message', { shareId, ...msg, requestId: 'offline' })).toMatchObject({ error: 'node_offline' })
+  expect(await (await request(path, tokens.ALICE)).json()).toMatchObject({ bots: [{ online: false, canSend: true }] })
+  expect(await (await request(`${remote}/messages`, tokens.ALICE, { ...msg, requestId: 'offline' })).json()).toMatchObject({ error: 'node_offline' })
   expect(seen.filter(call => call.method === 'session.prompt')).toHaveLength(1)
   expect((await request(`${roster}/revoke`, token, target)).status).toBe(200)
   expect((await request(receipt, tokens.ALICE)).status).toBe(404)
   await plugin.dispose()
   expect(ctx.tools.get('mais_send_message')).toBeUndefined()
+})
+
+it('projects only original public text from live and replayed pure ACP history', () => {
+  for (const replay of [false, true]) {
+    const store = new PureAcpSessionStore()
+    const sessionId = 'muse'
+    if (replay) store.beginCapture(sessionId)
+    const text = (value: string) => ({ type: 'text' as const, text: value })
+    const resource = { type: 'resource' as const, resource: { uri: 'file:///private', text: 'attachment' } }
+    for (const update of [
+      { sessionUpdate: 'user_message_chunk' as const, content: resource },
+      { sessionUpdate: 'user_message_chunk' as const, content: text('question') },
+      { sessionUpdate: 'agent_thought_chunk' as const, content: text('secret') },
+      { sessionUpdate: 'agent_message_chunk' as const, content: resource },
+      { sessionUpdate: 'agent_message_chunk' as const, messageId: 'one', content: text('first') },
+      { sessionUpdate: 'agent_message_chunk' as const, messageId: 'one', content: text(' reply') },
+      { sessionUpdate: 'agent_message_chunk' as const, messageId: 'two', content: text('second reply') },
+    ]) store.recordNotification({ sessionId, update })
+    if (replay) store.endCapture(sessionId)
+    const page = briefHistory(store.getHistory(sessionId), 15, true)
+    expect(page.messages.map(({ role, text }) => [role, text])).toEqual([
+      ['user', 'question'], ['assistant', 'first reply'], ['assistant', 'second reply'],
+    ])
+  }
 })

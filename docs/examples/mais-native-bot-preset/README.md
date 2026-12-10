@@ -5,7 +5,7 @@
 Hub 使用已有的 `nativeWeb.accounts` 配置绑定工具账号。每项的 `username` 和 `userCreatedAt` 必须对应 Hub 中的同一账号，`toolsTokenEnv` 必须指向专用工具令牌的环境变量。把同一个令牌值注入 Hub 与该账号的 DSH 进程；不要放进仓库、浏览器或日志。不同账号不能复用工具令牌。
 
 - `mais_list_bots`：列出该账号在工作台已加入的 Bot。`online` 表示节点在线，`canSend` 表示拥有发送权限；离线时即使有权限也不能发送。
-- `mais_read_session`：用 `shareId` 读取原会话的近期消息，也可加上 `requestId` 查询发送回执。
+- `mais_read_session`：用 `shareId` 读取原会话的用户正文和模型公开回复，不返回思考或工具记录。有 `nextBeforeSeq` 时，将它作为 `beforeSeq` 读取上一页，即使当前页正文为空。单独传 `shareId + requestId` 仍是查询发送回执。
 - `mais_send_message`：仅在用户明确要求时，用 `shareId` 向原会话发送纯文本。`accepted` 表示已入队，不代表对方收到或回复；结果未确认时查询回执，不自动重发。
 
 以上工具使用 `/api/native-tools/bots`，不恢复旧 MCP 端点，不注册派单工具，也不更改外部 Bot 的 `shared` 模式。这里只配置工具访问，不配置主会话绑定或 Web 反向代理。
