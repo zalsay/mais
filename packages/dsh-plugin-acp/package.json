@@ -1,6 +1,6 @@
 {
   "name": "@dsh-hub/dsh-plugin-acp",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "External DeepSeek Harness (dsh) plugin exposing full interactive sessions over ACP-over-WebSocket with Mais reverse-tunnel registration",
   "engines": {
     "dsh": ">=0.1.0-0 <0.3.0"

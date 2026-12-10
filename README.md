@@ -41,6 +41,8 @@ dsh plugin --profile web add @dsh-hub/dsh-plugin-acp
 
 #### 方式 A：内网/NAT 服务器（反向主动注册到 Hub）
 
+在 DSH 网页的「插件 → Mais 连接配置」中，首次配置的服务地址默认为 `https://mais.meetlife.com.cn`，可改为自定义地址。填入 Mais 签发的 API Key 并保存即可连接。「重新连接」只重建反向连接，使用已保存的地址和密钥；清空地址并保存可断开连接。
+
 ```sh
 export DSH_ACP_NODE_ID="gpu-server-01"
 export DSH_ACP_NODE_NAME="内网训练机 01"

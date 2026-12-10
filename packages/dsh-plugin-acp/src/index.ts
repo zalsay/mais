@@ -75,7 +75,7 @@ function mountAcpNode(ctx: Context, rawConfig: AcpNodeRuntimeConfig, apiProxy: A
     })
   }
 
-  // Mode 2: replace only the reverse tunnel when DSH Settings commits new values.
+  // Mode 2: replace only the reverse tunnel on a connection update or manual reconnect.
   let reverseConfig = { ...config }
   let stopReverse: (() => Promise<void>) | undefined
   let reverseUpdates = Promise.resolve()
@@ -95,7 +95,8 @@ function mountAcpNode(ctx: Context, rawConfig: AcpNodeRuntimeConfig, apiProxy: A
     reverseUpdates = reverseUpdates.then(async () => {
       if (disposed) return
       const next = resolveNodeConfig(rawConfig)
-      if (next.hubUrl === reverseConfig.hubUrl && next.apiKey === reverseConfig.apiKey) return
+      if (next.hubUrl === reverseConfig.hubUrl && next.apiKey === reverseConfig.apiKey
+        && next.reconnectToggle === reverseConfig.reconnectToggle) return
       const stop = stopReverse
       stopReverse = undefined
       await stop?.()

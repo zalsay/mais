@@ -2,13 +2,17 @@ import { hostname } from 'node:os'
 import Schema from '@deepseek-ai/schemastery'
 import { sha256Hex, type TokenDigestEntry } from '@dsh-hub/protocol'
 
+const defaultMaisUrl = 'https://mais.meetlife.com.cn'
+
 export interface AcpNodePluginConfig {
-  /** Mais URL for reverse registration (e.g. https://pie.meetlife.com.cn/dsh-hub). */
+  /** Mais URL for reverse registration (defaults to https://mais.meetlife.com.cn). */
   hubUrl?: string
   /** API Key issued by Mais when adding the node (server assigns nodeId upon registration). */
   apiKey?: string
   /** Optional deprecated alias for apiKey (hidden from plugin UI). */
   hubToken?: string
+  /** Internal Settings flag toggled by each manual reconnect request. */
+  reconnectToggle?: boolean
   /** Optional nodeId for standalone forward mode (hidden in UI; Hub issues nodeId in reverse mode). */
   nodeId?: string
   /** Optional displayName for standalone forward mode (hidden in UI; Hub issues displayName in reverse mode). */
@@ -33,12 +37,16 @@ export interface AcpNodePluginConfig {
   maxWsMessageBytes?: number
 }
 
-type LiveText = string | { get(): string | undefined }
+type LiveValue<T> = T | { get(): T | undefined }
+const readLive = <T extends string | boolean>(value: LiveValue<T> | undefined) => typeof value === 'object' ? value.get() : value
 type ConnectionField = 'hubUrl' | 'apiKey' | 'hubToken'
-export type AcpNodeRuntimeConfig = Omit<AcpNodePluginConfig, ConnectionField> & Partial<Record<ConnectionField, LiveText>>
+export type AcpNodeRuntimeConfig = Omit<AcpNodePluginConfig, ConnectionField | 'reconnectToggle'> & Partial<Record<ConnectionField, LiveValue<string>>> & {
+  reconnectToggle?: LiveValue<boolean>
+}
 
 export const Config: Schema<AcpNodePluginConfig, AcpNodeRuntimeConfig> = Schema.object({
-  hubUrl: Schema.string().description('Mais 服务地址（例如 https://pie.meetlife.com.cn/dsh-hub），填写后将主动向 Mais 注册并建立授信连接').volatile(),
+  hubUrl: Schema.string().default(defaultMaisUrl).description('Mais 服务地址，清空后断开反向连接').volatile(),
+  reconnectToggle: Schema.boolean().default(false).hidden().volatile(),
   apiKey: Schema.string().role('secret').description('在 Mais 添加节点时签发的 API Key（nodeId 由 Mais 服务端自动下发）').volatile(),
   mountOnWebServer: Schema.boolean().default(false).description('正向模式：是否挂载到 dsh 内置 WebServer（内网反向连接 Mais 时保持关闭）'),
   listenPath: Schema.string().default('/acp').description('正向模式：WebSocket 监听路径'),
@@ -71,6 +79,7 @@ export interface ResolvedNodeConfig {
   readonly hubUrl?: string
   readonly apiKey?: string
   readonly hubToken?: string
+  readonly reconnectToggle: boolean
   readonly reconnectMinMs: number
   readonly reconnectMaxMs: number
   readonly maxWsMessageBytes: number
@@ -86,8 +95,7 @@ export function resolveNodeConfig(raw: AcpNodeRuntimeConfig): ResolvedNodeConfig
   const path = (raw.listenPath ?? '/acp').startsWith('/')
     ? (raw.listenPath ?? '/acp')
     : `/${raw.listenPath}`
-  const text = (field: LiveText | undefined) => (typeof field === 'object' ? field.get() : field)?.trim() || undefined
-  const apiKey = text(raw.apiKey) || text(raw.hubToken)
+  const apiKey = readLive(raw.apiKey)?.trim() || readLive(raw.hubToken)?.trim() || undefined
 
   return {
     nodeId: raw.nodeId?.trim() || host,
@@ -97,7 +105,8 @@ export function resolveNodeConfig(raw: AcpNodeRuntimeConfig): ResolvedNodeConfig
     listenHost: raw.listenHost,
     listenPort: raw.listenPort,
     tokenDigests: digests,
-    hubUrl: text(raw.hubUrl),
+    hubUrl: (readLive(raw.hubUrl) ?? defaultMaisUrl).trim() || undefined,
+    reconnectToggle: readLive(raw.reconnectToggle) ?? false,
     apiKey,
     hubToken: apiKey,
     reconnectMinMs: Math.max(200, raw.reconnectMinMs ?? 1000),

@@ -8,6 +8,7 @@ const keyFields = ['apiKey', 'hubToken'] as const
 type Field = 'hubUrl' | typeof keyFields[number]
 type SettingsOp =
   | { op: 'set'; path: [Field]; value: string }
+  | { op: 'set'; path: ['reconnectToggle']; value: boolean }
   | { op: 'unset'; path: [Field] }
 
 // Browser-facing subset of DSH 0.2.2's configuration and slot services.
@@ -17,7 +18,7 @@ interface SettingsView {
     writable: boolean
     namespaces: readonly {
       ns: string
-      value?: { hubUrl?: string }
+      value?: { hubUrl?: string; reconnectToggle?: boolean }
       revision: number
       secrets: readonly { path: readonly string[]; set: boolean }[]
     }[]
@@ -112,10 +113,10 @@ export function ConnectionSettings({ subscribe, getSnapshot, save }: {
   const keySet = entry?.secrets.some(({ path, set }) =>
     set && path.length === 1 && (path[0] === 'apiKey' || path[0] === 'hubToken')) ?? false
   const [draft, setDraft] = useState<Draft>()
-  const [saving, setSaving] = useState(false)
+  const [pending, setPending] = useState<'save' | 'reconnect'>()
   const [message, setMessage] = useState('')
   const id = useId()
-  const writable = Boolean(entry && view?.writable && !saving)
+  const writable = Boolean(entry && view?.writable && !pending)
 
   const edit = (change: Partial<Omit<Draft, 'revision'>>) => {
     if (!entry || !writable) return
@@ -144,7 +145,7 @@ export function ConnectionSettings({ subscribe, getSnapshot, save }: {
       setDraft(undefined)
       return
     }
-    setSaving(true)
+    setPending('save')
     setMessage('')
     try {
       if (await save(ops, draft.revision)) {
@@ -156,7 +157,24 @@ export function ConnectionSettings({ subscribe, getSnapshot, save }: {
     } catch {
       setMessage('无法确认保存结果。请查看最新配置后重试。')
     } finally {
-      setSaving(false)
+      setPending(undefined)
+    }
+  }
+
+  const canReconnect = writable && !draft && Boolean(savedUrl.trim() && keySet)
+  const reconnect = async () => {
+    if (!canReconnect || !entry) return
+    setPending('reconnect')
+    setMessage('')
+    try {
+      const accepted = await save([
+        { op: 'set', path: ['reconnectToggle'], value: !entry.value?.reconnectToggle },
+      ], entry.revision)
+      setMessage(accepted ? '已发起重连。' : 'DSH 未接受重连请求。请检查配置后重试。')
+    } catch {
+      setMessage('无法确认重连请求是否提交。请重试。')
+    } finally {
+      setPending(undefined)
     }
   }
 
@@ -166,12 +184,12 @@ export function ConnectionSettings({ subscribe, getSnapshot, save }: {
       {entry ? (
         <>
           <p style={{ margin: 0 }}>
-            保存服务地址和 API Key 后，插件会尝试连接 Mais；清空服务地址可断开连接。
+            保存服务地址和 API Key 后，插件会尝试连接 Mais；清空服务地址可断开连接。保存或放弃编辑后，可使用已保存的配置重新连接。
           </p>
           <label>
             Mais 服务地址
             <input type="url" style={fieldStyle} autoComplete="off" spellCheck={false}
-              placeholder="https://example.com/dsh-hub" value={draft?.hubUrl ?? savedUrl}
+              placeholder="留空断开连接" value={draft?.hubUrl ?? savedUrl}
               disabled={!writable} onChange={event => edit({ hubUrl: event.target.value })} />
           </label>
           <label>
@@ -188,10 +206,13 @@ export function ConnectionSettings({ subscribe, getSnapshot, save }: {
               清除密钥覆盖（恢复为插件默认配置）
             </label>
           ) : null}
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button type="submit" disabled={!writable || !draft}>{saving ? '保存中…' : '保存配置'}</button>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <button type="submit" disabled={!writable || !draft}>{pending === 'save' ? '保存中…' : '保存配置'}</button>
             <button type="button" disabled={!writable || !draft}
               onClick={() => { setDraft(undefined); setMessage('') }}>放弃编辑</button>
+            <button type="button" disabled={!canReconnect} onClick={reconnect}>
+              {pending === 'reconnect' ? '正在发起重连…' : '重新连接'}
+            </button>
           </div>
           <div role="status" aria-live="polite">{message || (view?.writable ? '' : '当前配置为只读。')}</div>
         </>
