@@ -12,10 +12,16 @@ const SUBMIT_NOTICE = '未能确认消息是否受理。请先核对会话记录
 
 export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, isCurrentAccount: () => boolean = () => true) {
   const durable = ref<NativeMessage[]>([])
+  const pendingMessages = ref<Array<NativeMessage & { requestId: string; baselineSeq: number }>>([])
   const transient = ref<NativeMessage | null>(null)
-  const messages = computed(() => transient.value
-    ? [...durable.value, { ...transient.value, id: `transient:${transient.value.id}` }]
-    : durable.value)
+  const messages = computed(() => {
+    const base = pendingMessages.value.length === 0
+      ? durable.value
+      : [...durable.value, ...pendingMessages.value]
+    return transient.value
+      ? [...base, { ...transient.value, id: `transient:${transient.value.id}` }]
+      : base
+  })
   const running = ref(false)
   const loaded = ref(false)
   const connected = ref(false)
@@ -83,6 +89,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     goal.value = null
     serverQueue.value = []
     pendingQueue.value = []
+    pendingMessages.value = []
     earliestSeq.value = undefined
     retryCount = 0
     extendedHistory = false
@@ -118,9 +125,25 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     )
   }
 
+  function reconcilePendingMessages(incoming?: readonly NativeMessage[], nextQueue?: readonly QueuedMessageItem[]) {
+    if (pendingMessages.value.length === 0) return
+    const queuedRpcIds = new Set(
+      (nextQueue ?? []).map(item => item.rpcId).filter((id): id is string => Boolean(id)),
+    )
+    const userMessages = (incoming ?? []).filter(message => message.role === 'user')
+    const matchedRequestIds = new Set(
+      userMessages.map(message => message.requestId).filter((id): id is string => Boolean(id)),
+    )
+    pendingMessages.value = pendingMessages.value.filter((item) => {
+      if (queuedRpcIds.has(item.requestId) || matchedRequestIds.has(item.requestId)) return false
+      return !userMessages.some(message => message.seq > item.baselineSeq && message.text.trim() === item.text.trim())
+    })
+  }
+
   function merge(incoming: readonly NativeMessage[]) {
     durable.value = mergeNativeMessages(durable.value, incoming)
     reconcilePendingQueue(incoming)
+    reconcilePendingMessages(incoming)
     if (uncertainRequest && incoming.some(message => message.role === 'user' && message.requestId === uncertainRequest)) {
       uncertainRequest = undefined
       if (actionNotice.value === SUBMIT_NOTICE) actionNotice.value = undefined
@@ -128,6 +151,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   }
 
   function trackRunning(next: boolean) {
+    const wasRunning = running.value
     running.value = next
     if (!next) {
       transient.value = null
@@ -135,6 +159,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       pendingQuestion.value = undefined
       pendingApproval.value = undefined
       pendingQueue.value = []
+      if (wasRunning) pendingMessages.value = []
     }
   }
 
@@ -148,6 +173,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       const next = [...(page.queue ?? [])]
       serverQueue.value = next
       reconcilePendingQueue(undefined, next)
+      reconcilePendingMessages(undefined, next)
     }
     if (authoritative || page.goal !== undefined) goal.value = page.goal ?? null
     if (!extendedHistory) {
@@ -204,6 +230,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
         const next = [...event.queue]
         serverQueue.value = next
         reconcilePendingQueue(undefined, next)
+        reconcilePendingMessages(undefined, next)
       } else if (event.type === 'goal') {
         goal.value = event.goal
       }
@@ -271,6 +298,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     } catch (error) {
       if (action === 'prompt' && body.requestId) {
         pendingQueue.value = pendingQueue.value.filter(item => item.requestId !== body.requestId)
+        pendingMessages.value = pendingMessages.value.filter(item => item.requestId !== body.requestId)
       }
       if (!isValid(url) || mutation !== controller || recordUnauthorized(error)) return
       if (action === 'prompt' && !durable.value.some(message => message.role === 'user' && message.requestId === body.requestId)) {
@@ -298,6 +326,20 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
           placement: mode === 'steer' ? 'steering' : 'queued',
           text: trimmed,
           pending: true,
+        },
+      ]
+    } else {
+      const baselineSeq = durable.value.reduce((max, message) => Math.max(max, message.seq), 0)
+      pendingMessages.value = [
+        ...pendingMessages.value.filter(item => item.requestId !== requestId),
+        {
+          id: `pending-msg:${requestId}`,
+          seq: baselineSeq + pendingMessages.value.length + 1,
+          role: 'user',
+          text: trimmed,
+          time: Date.now(),
+          requestId,
+          baselineSeq,
         },
       ]
     }

@@ -83,8 +83,10 @@ it('merges running execution status into the header capsule pill with loading an
   expect(scrollIdx).toBeGreaterThan(headerStart)
   const headerSection = source.slice(headerStart, scrollIdx)
   expect(headerSection).toContain('thinking-glass')
-  expect(headerSection).toContain('progress_activity')
-  expect(headerSection).toContain('animate-spin')
+  expect(headerSection).toContain('session-running-dots')
+  expect(headerSection).toContain('session-running-dot')
+  expect(headerSection).not.toContain('progress_activity')
+  expect(source).toContain('sessionRunningDotPulse')
   expect(headerSection).toContain('runningDetail')
   expect(source).toContain("text.startsWith('工作目录：')")
   expect(headerSection).not.toContain('实时执行状态')
@@ -116,4 +118,79 @@ it('provides copy and inline edit/resend actions on user messages and copy on ag
   expect(source).toContain("'复制消息'")
   expect(source).toContain("'复制回复'")
   expect(source).toContain('!m.isStreaming')
+})
+
+it('shows workspace user messages immediately on send, replaces on downlink echo, and rolls back on failure', async () => {
+  vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5173', pathname: '/' })
+  let stream!: EventTarget
+  vi.stubGlobal('WebSocket', class extends EventTarget {
+    constructor() { super(); stream = this }
+    close() {}
+  })
+  let promptAttempt = 0
+  let resolvePromptOk!: (res: Response) => void
+  const promptOkPromise = new Promise<Response>((resolve) => { resolvePromptOk = resolve })
+  let resolvePromptFail!: (res: Response) => void
+  const promptFailPromise = new Promise<Response>((resolve) => { resolvePromptFail = resolve })
+
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/auth/status') return Response.json({ userAuthEnabled: false })
+    if (url === '/api/nodes') return Response.json({ nodes: [{ serverId: 'node', displayName: 'DSH', status: 'online', transport: 'reverse' }] })
+    if (url === '/api/sessions?serverId=node') return Response.json({ items: [parent], errors: [] })
+    if (url === '/api/nodes/node/rpc') {
+      const { method } = JSON.parse(String(init?.body))
+      if (method === 'session.history') return Response.json({ result: { ok: true, value: { events: [], hasMore: false } } })
+      if (method === 'session.prompt') {
+        promptAttempt += 1
+        return promptAttempt === 1 ? promptOkPromise : promptFailPromise
+      }
+    }
+    throw new Error(`Unexpected request: ${url}`)
+  }))
+
+  const store = useHubStore(pinia)
+  await store.connectHub()
+  await store.openSession('node', 'parent')
+
+  const sendOk = store.sendPrompt('工作台立即上屏')
+  expect(store.activeSession?.messages).toHaveLength(1)
+  expect(store.activeSession?.messages[0]).toMatchObject({ role: 'user', text: '工作台立即上屏' })
+  expect(store.activeSession?.messages[0]?.id.startsWith('optimistic-user-')).toBe(true)
+
+  stream.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify({
+      serverId: 'node',
+      channel: 'mux',
+      frame: {
+        type: 'session/event',
+        sessionId: 'parent',
+        event: {
+          seq: 1,
+          time: 100,
+          type: 'user/message',
+          data: { source: { kind: 'user' }, content: [{ type: 'text', text: '工作台立即上屏' }] },
+        },
+      },
+    }),
+  }))
+
+  expect(store.activeSession?.messages).toHaveLength(1)
+  expect(store.activeSession?.messages[0]).toMatchObject({ role: 'user', seq: 1, text: '工作台立即上屏' })
+  expect(store.activeSession?.messages[0]?.id.startsWith('optimistic-user-')).toBe(false)
+
+  resolvePromptOk(Response.json({ result: { ok: true, value: null } }))
+  await sendOk
+
+  const sendFail = store.sendPrompt('工作台失败回滚')
+  expect(store.activeSession?.messages.map(m => [m.role, m.text])).toEqual([
+    ['user', '工作台立即上屏'],
+    ['user', '工作台失败回滚'],
+  ])
+
+  resolvePromptFail(Response.json({ result: { ok: false, error: { message: 'RPC failed' } } }))
+  await expect(sendFail).rejects.toThrow('RPC failed')
+  expect(store.activeSession?.messages.map(m => [m.role, m.text])).toEqual([
+    ['user', '工作台立即上屏'],
+    ['system-notice', '发送失败：RPC failed'],
+  ])
 })

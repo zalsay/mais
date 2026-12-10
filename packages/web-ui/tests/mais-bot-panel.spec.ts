@@ -32,3 +32,16 @@ it('only allows mentioning agents that have joined Mais Bot', async () => {
   expect(panel).not.toContain('最近会话')
   expect(panel).not.toContain('emptyOnlineNodes')
 })
+
+it('uses a stop icon button, syncs attached queue dock border color, and lifts the thread when queued', async () => {
+  const panel = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/LeftCoordinatorPanel.vue'), 'utf8')
+  const qdock = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/MaisQueueDock.vue'), 'utf8')
+  expect(panel).not.toContain('请求取消')
+  expect(panel).toContain('aria-label="停止响应"')
+  expect(panel).toContain('.coord-composer-stack')
+  expect(panel).toContain('--qdock-border-color')
+  expect(panel).toContain(':has(.coord-composer-box:focus-within)')
+  expect(panel).toContain('store.nativeChat.queue.length')
+  expect(panel).toContain('ResizeObserver')
+  expect(qdock).toContain('var(--qdock-border-color')
+})

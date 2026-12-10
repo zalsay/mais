@@ -247,9 +247,10 @@ function copyQueuedText(text: string): void {
 .bt-qdock-panel {
   position: relative;
   border-radius: 12px;
-  border: 0.5px solid var(--bt-line-2, rgba(255, 255, 255, 0.14));
+  border: var(--qdock-border-width, 0.5px) solid var(--qdock-border-color, var(--bt-line-2, rgba(255, 255, 255, 0.14)));
   background: var(--bt-card, color-mix(in srgb, var(--color-studio-panel, #1f1f1f) 94%, transparent));
   color: var(--bt-ink, var(--color-studio-ink, #f9fafb));
+  transition: border-color 150ms ease;
 }
 
 .bt-qdock[data-attached="true"] .bt-qdock-panel {

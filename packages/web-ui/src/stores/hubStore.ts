@@ -1259,7 +1259,14 @@ export const useHubStore = defineStore('hub', () => {
                 isStreaming: item.isStreaming,
               }
             } else {
-              nextMessages.push(item)
+              const optIdx = item.role === 'user'
+                ? nextMessages.findIndex(m => m.id.startsWith('optimistic-user-') && m.role === 'user' && m.text.trim() === item.text.trim())
+                : -1
+              if (optIdx >= 0) {
+                nextMessages[optIdx] = item
+              } else {
+                nextMessages.push(item)
+              }
             }
           }
         }
@@ -1858,6 +1865,40 @@ export const useHubStore = defineStore('hub', () => {
       content.push({ type: 'text', text: trimmed })
     }
 
+    let optimisticId: string | undefined
+    if (!cur.running) {
+      optimisticId = `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      const latestBefore = sessionsMap.value.get(cur.key) ?? cur
+      const optimisticAttachments = attachments.length > 0
+        ? attachments.map(att => ({
+            kind: att.kind,
+            name: att.name,
+            mimeType: att.mimeType,
+            size: att.size,
+            previewUrl: att.kind === 'image' && att.mimeType && att.dataBase64
+              ? `data:${att.mimeType};base64,${att.dataBase64}`
+              : undefined,
+          }))
+        : undefined
+      sessionsMap.value.set(cur.key, {
+        ...latestBefore,
+        blank: false,
+        lastMessageText: trimmed || latestBefore.lastMessageText,
+        messages: [
+          ...latestBefore.messages,
+          {
+            id: optimisticId,
+            seq: 0,
+            role: 'user',
+            time: Date.now(),
+            text: trimmed,
+            attachments: optimisticAttachments,
+            isSteer: mode === 'steer' ? true : undefined,
+          },
+        ],
+      })
+    }
+
     try {
       await client.callRpc(cur.serverId, 'session.prompt', {
         sessionId: cur.sessionId,
@@ -1869,10 +1910,13 @@ export const useHubStore = defineStore('hub', () => {
       const latest = sessionsMap.value.get(cur.key)
       const msg = error instanceof Error ? error.message : String(error)
       if (latest) {
+        const cleanedMessages = optimisticId
+          ? latest.messages.filter(m => m.id !== optimisticId)
+          : latest.messages
         sessionsMap.value.set(cur.key, {
           ...latest,
           messages: [
-            ...latest.messages,
+            ...cleanedMessages,
             {
               id: `send-err-${Date.now()}`,
               seq: 0,

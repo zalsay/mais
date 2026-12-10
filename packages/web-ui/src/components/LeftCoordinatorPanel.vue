@@ -378,6 +378,8 @@ const {
 
 onBeforeUnmount(() => {
   stopSidebarResize()
+  threadResizeObserver?.disconnect()
+  threadResizeObserver = undefined
   document.removeEventListener('pointerdown', handleOutsidePointerDown)
   if (copyUserResetTimer !== undefined) clearTimeout(copyUserResetTimer)
 })
@@ -492,6 +494,7 @@ function submitDispatch(): void {
     inputText.value = ''
     taskReference.value = undefined
     void store.sendNativeMainMessage(val, 'queue')
+    void nextTick(scrollThreadToBottom)
     return
   }
   const taskId = taskReference.value?.taskId
@@ -499,6 +502,33 @@ function submitDispatch(): void {
   taskReference.value = undefined
   void store.sendCoordinatorDispatch(taskId ? `任务板任务 ID：${taskId}\n${val}` : val)
 }
+
+let threadResizeObserver: ResizeObserver | undefined
+let threadPinnedToBottom = true
+
+function scrollThreadToBottom(): void {
+  if (pagingMainHistory || !threadEl.value) return
+  threadEl.value.scrollTop = threadEl.value.scrollHeight
+  threadPinnedToBottom = true
+}
+
+function onThreadScroll(): void {
+  const pane = threadEl.value
+  if (!pane) return
+  threadPinnedToBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 24
+}
+
+watch(threadEl, (pane) => {
+  threadResizeObserver?.disconnect()
+  threadResizeObserver = undefined
+  if (!pane || typeof ResizeObserver === 'undefined') return
+  threadResizeObserver = new ResizeObserver(() => {
+    if (threadPinnedToBottom && !pagingMainHistory && threadEl.value === pane) {
+      pane.scrollTop = pane.scrollHeight
+    }
+  })
+  threadResizeObserver.observe(pane)
+}, { immediate: true })
 
 async function loadMainHistory(): Promise<void> {
   const pane = threadEl.value
@@ -513,8 +543,16 @@ async function loadMainHistory(): Promise<void> {
   } finally { pagingMainHistory = false }
 }
 
-watch(() => [store.mainChatMessages.length, store.mainChatMessages.at(-1)?.text], () => {
-  if (!pagingMainHistory && threadEl.value) threadEl.value.scrollTop = threadEl.value.scrollHeight
+watch(() => [
+  store.mainChatMessages.length,
+  store.mainChatMessages.at(-1)?.text,
+  store.nativeChat.queue.length,
+  store.nativeChat.pendingQuestion?.id,
+  store.nativeChat.pendingApproval?.id,
+  coordinatorThinkingActive.value,
+  Boolean(store.nativeChat.goal),
+], () => {
+  scrollThreadToBottom()
 }, { flush: 'post' })
 
 defineExpose({
@@ -641,7 +679,8 @@ defineExpose({
     <MaisNativeChatEntry v-else-if="!mainChatAvailable" :state="store.maisNativeWeb" @retry="store.refreshMaisNativeWeb()" />
 
     <div v-else ref="threadEl" class="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain p-4 [overflow-wrap:anywhere]"
-      :class="expanded ? 'w-full max-w-4xl self-center' : undefined">
+      :class="expanded ? 'w-full max-w-4xl self-center' : undefined"
+      @scroll="onThreadScroll">
       <button v-if="nativeMainChat && store.nativeChat.hasMore" type="button" class="mobile-tap self-center rounded-md px-3 py-1 text-xs text-studio-accent" :disabled="store.nativeChat.loadingOlder" @click="loadMainHistory">{{ store.nativeChat.loadingOlder ? '正在读取…' : '加载更早记录' }}</button>
                 <p v-if="nativeMainChat && !store.nativeChat.loaded && !store.nativeChat.syncNotice" role="status" class="text-sm text-studio-muted">正在读取主 Bot 会话…</p>
       <div v-if="legacyMainChat && store.mainChatMessages.length === 0 && !store.coordinatorBusy" class="my-auto flex flex-col gap-2 py-4">
@@ -808,11 +847,13 @@ defineExpose({
         <button
           v-if="nativeMainChat ? store.nativeChat.running : store.coordinatorActiveId"
           type="button"
-          class="mobile-tap shrink-0 px-2 text-xs text-studio-accent disabled:opacity-40"
+          aria-label="停止响应"
+          title="停止响应"
+          class="mobile-tap inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-studio-border bg-studio-panel text-studio-ink transition-colors hover:border-studio-accent/60 hover:text-studio-accent disabled:opacity-40"
           :disabled="nativeMainChat ? store.nativeChat.cancelling || store.nativeChat.cancelRequested : Boolean(store.coordinatorCancelNotice)"
           @click="nativeMainChat ? store.nativeChat.cancel() : store.cancelCoordinatorTurn()"
         >
-          请求取消
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">stop</span>
         </button>
       </div>
 
@@ -970,105 +1011,116 @@ defineExpose({
         @resume="void store.nativeChat.updateGoal({ kind: 'resume' })"
         @clear="void store.nativeChat.updateGoal({ kind: 'clear' })"
       />
-      <MaisQueueDock
-        v-if="nativeMainChat && !selectedAgent && store.nativeChat.queue.length > 0"
-        :items="store.nativeChat.queue"
-        :busy-item-id="store.nativeChat.updatingQueueId"
-        :running="store.nativeChat.running"
-        attached
-        @edit="(itemId, text) => store.nativeChat.updateQueueItem(itemId, { kind: 'edit', text })"
-        @steer="itemId => store.nativeChat.updateQueueItem(itemId, { kind: 'steer' })"
-        @remove="itemId => store.nativeChat.updateQueueItem(itemId, { kind: 'remove' })"
-      />
-
-      <button v-if="!mainChatAvailable && !selectedAgent" type="button"
-        class="mobile-tap rounded-lg px-2 py-1.5 text-xs font-semibold text-studio-accent hover:bg-studio-accent-soft"
-        :aria-expanded="mentionMenuOpen" @click="toggleMentionMenu" @keydown="handleComposerKeydown">@ 选择 Agent</button>
-      <div v-else class="rounded-xl border border-studio-border aurora-surface p-2.5 flex items-center gap-2 focus-within:border-studio-accent transition-colors">
-        <button
-          type="button"
-          aria-label="@ 已加入 Mais Bot 的 Agent"
-          title="@ 已加入 Mais Bot 的 Agent"
-          :aria-expanded="mentionMenuOpen"
-          class="mobile-tap size-7 rounded-lg inline-flex items-center justify-center text-sm font-semibold transition-colors shrink-0"
-          :class="mentionMenuOpen || selectedAgent ? 'bg-studio-accent-soft text-studio-accent' : 'text-studio-muted hover:text-studio-ink hover:bg-studio-panel/80'"
-          @click="toggleMentionMenu"
-        >
-          @
-        </button>
-        <input
-          ref="composer"
-          v-model="inputText"
-          type="text"
-          :placeholder="selectedAgent
-            ? (selectedAgent.canSend ? `向 @${selectedAgent.displayName} 发送消息…` : `@${selectedAgent.displayName} 当前仅只读…`)
-            : (store.coordinatorBusy ? 'Mais Bot 正在处理…' : '向 Mais Bot 发送消息…')"
-          :aria-label="selectedAgent ? `向 @${selectedAgent.displayName} 发送消息` : '向 Mais Bot 发送消息'"
-          class="min-w-0 flex-1 border-0 bg-transparent text-base md:text-sm text-studio-ink placeholder:text-studio-muted focus:ring-0 focus:outline-none p-0"
-          @input="syncMentionFromInput"
-          @keyup="syncMentionFromInput"
-          @compositionend="syncMentionFromInput"
-          @click="syncMentionFromInput"
-          @keydown="handleComposerKeydown"
+      <div class="coord-composer-stack">
+        <MaisQueueDock
+          v-if="nativeMainChat && !selectedAgent && store.nativeChat.queue.length > 0"
+          :items="store.nativeChat.queue"
+          :busy-item-id="store.nativeChat.updatingQueueId"
+          :running="store.nativeChat.running"
+          attached
+          @edit="(itemId, text) => store.nativeChat.updateQueueItem(itemId, { kind: 'edit', text })"
+          @steer="itemId => store.nativeChat.updateQueueItem(itemId, { kind: 'steer' })"
+          @remove="itemId => store.nativeChat.updateQueueItem(itemId, { kind: 'remove' })"
         />
-        <StudioSelect
-          v-if="legacyMainChat && !selectedAgent && store.currentUser"
-          aria-label="Mais Bot 模型选择"
-          variant="icon"
-          icon="auto_awesome"
-          placement="top"
-          align="right"
-          menu-min-width-class="min-w-[17rem] max-w-[20rem]"
-          :title="modelButtonTitle"
-          :model-value="modelSelector.selected"
-          :options="modelSelector.options"
-          :options-disabled="modelSelectorDisabled"
-          :active-indicator="Boolean(modelSelector.selected)"
-          @update:model-value="changeMaisBotModel"
-        >
-          <template #slider="{ openModels, selectedLabel }">
-            <ReasoningEffortSlider
-              :model-value="modelReasoningEffort"
-              :model-label="selectedLabel"
-              interactive-model
-              :disabled="modelSelectorDisabled"
-              @open-models="openModels"
-              @update:model-value="changeMaisBotReasoningEffort"
-            />
-          </template>
-          <template #menu-actions>
-            <button
-              v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
-              type="button"
-              aria-label="刷新 Mais Bot 模型"
-              title="刷新 Mais Bot 模型"
-              class="mobile-tap inline-flex size-6 shrink-0 items-center justify-center rounded-md text-studio-muted hover:bg-studio-bg/60 hover:text-studio-ink"
-              @mousedown.prevent
-              @click.stop="store.refreshMaisBotModelConfig()"
-            >
-              <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
-            </button>
-          </template>
-          <template #menu-header>
-            <p v-if="modelSelectorStatus" role="status" class="px-2 pb-1 text-[11px] text-studio-muted">
-              {{ modelSelectorStatus }}
-            </p>
-          </template>
-        </StudioSelect>
-        <button
-          type="submit"
-          :aria-label="selectedAgent ? `发送给 @${selectedAgent.displayName}` : '发送给 Mais Bot'"
-          :disabled="submitDisabled"
-          class="mobile-tap size-7 rounded-lg bg-studio-ink text-studio-bg flex items-center justify-center hover:opacity-90 disabled:opacity-40 shrink-0"
-        >
-          <span class="material-symbols-outlined">arrow_upward</span>
-        </button>
+
+        <button v-if="!mainChatAvailable && !selectedAgent" type="button"
+          class="mobile-tap rounded-lg px-2 py-1.5 text-xs font-semibold text-studio-accent hover:bg-studio-accent-soft"
+          :aria-expanded="mentionMenuOpen" @click="toggleMentionMenu" @keydown="handleComposerKeydown">@ 选择 Agent</button>
+        <div v-else class="coord-composer-box rounded-xl border border-studio-border aurora-surface p-2.5 flex items-center gap-2 focus-within:border-studio-accent transition-colors">
+          <button
+            type="button"
+            aria-label="@ 已加入 Mais Bot 的 Agent"
+            title="@ 已加入 Mais Bot 的 Agent"
+            :aria-expanded="mentionMenuOpen"
+            class="mobile-tap size-7 rounded-lg inline-flex items-center justify-center text-sm font-semibold transition-colors shrink-0"
+            :class="mentionMenuOpen || selectedAgent ? 'bg-studio-accent-soft text-studio-accent' : 'text-studio-muted hover:text-studio-ink hover:bg-studio-panel/80'"
+            @click="toggleMentionMenu"
+          >
+            @
+          </button>
+          <input
+            ref="composer"
+            v-model="inputText"
+            type="text"
+            :placeholder="selectedAgent
+              ? (selectedAgent.canSend ? `向 @${selectedAgent.displayName} 发送消息…` : `@${selectedAgent.displayName} 当前仅只读…`)
+              : (store.coordinatorBusy ? 'Mais Bot 正在处理…' : '向 Mais Bot 发送消息…')"
+            :aria-label="selectedAgent ? `向 @${selectedAgent.displayName} 发送消息` : '向 Mais Bot 发送消息'"
+            class="min-w-0 flex-1 border-0 bg-transparent text-base md:text-sm text-studio-ink placeholder:text-studio-muted focus:ring-0 focus:outline-none p-0"
+            @input="syncMentionFromInput"
+            @keyup="syncMentionFromInput"
+            @compositionend="syncMentionFromInput"
+            @click="syncMentionFromInput"
+            @keydown="handleComposerKeydown"
+          />
+          <StudioSelect
+            v-if="legacyMainChat && !selectedAgent && store.currentUser"
+            aria-label="Mais Bot 模型选择"
+            variant="icon"
+            icon="auto_awesome"
+            placement="top"
+            align="right"
+            menu-min-width-class="min-w-[17rem] max-w-[20rem]"
+            :title="modelButtonTitle"
+            :model-value="modelSelector.selected"
+            :options="modelSelector.options"
+            :options-disabled="modelSelectorDisabled"
+            :active-indicator="Boolean(modelSelector.selected)"
+            @update:model-value="changeMaisBotModel"
+          >
+            <template #slider="{ openModels, selectedLabel }">
+              <ReasoningEffortSlider
+                :model-value="modelReasoningEffort"
+                :model-label="selectedLabel"
+                interactive-model
+                :disabled="modelSelectorDisabled"
+                @open-models="openModels"
+                @update:model-value="changeMaisBotReasoningEffort"
+              />
+            </template>
+            <template #menu-actions>
+              <button
+                v-if="!store.maisBotModelLoading && !store.maisBotModelSaving"
+                type="button"
+                aria-label="刷新 Mais Bot 模型"
+                title="刷新 Mais Bot 模型"
+                class="mobile-tap inline-flex size-6 shrink-0 items-center justify-center rounded-md text-studio-muted hover:bg-studio-bg/60 hover:text-studio-ink"
+                @mousedown.prevent
+                @click.stop="store.refreshMaisBotModelConfig()"
+              >
+                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
+              </button>
+            </template>
+            <template #menu-header>
+              <p v-if="modelSelectorStatus" role="status" class="px-2 pb-1 text-[11px] text-studio-muted">
+                {{ modelSelectorStatus }}
+              </p>
+            </template>
+          </StudioSelect>
+          <button
+            type="submit"
+            :aria-label="selectedAgent ? `发送给 @${selectedAgent.displayName}` : '发送给 Mais Bot'"
+            :disabled="submitDisabled"
+            class="mobile-tap size-7 rounded-lg bg-studio-ink text-studio-bg flex items-center justify-center hover:opacity-90 disabled:opacity-40 shrink-0"
+          >
+            <span class="material-symbols-outlined">arrow_upward</span>
+          </button>
+        </div>
       </div>
     </form>
   </aside>
 </template>
 
 <style scoped>
+.coord-composer-stack {
+  --qdock-border-width: 1px;
+  --qdock-border-color: var(--color-studio-border);
+}
+
+.coord-composer-stack:has(.coord-composer-box:focus-within) {
+  --qdock-border-color: var(--color-studio-accent);
+}
+
 @media (min-width: 768px) {
   .coordinator-sidebar {
     position: relative;

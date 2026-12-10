@@ -485,6 +485,7 @@ watch(
     store.nativeChat.pendingApproval?.id,
     mainThinkingActive.value,
     mainThinkingLabel.value,
+    currentQueue.value.length,
     activeJoinedSession.value?.messages.length,
     activeJoinedSession.value?.messages.at(-1)?.text,
   ],
@@ -3903,6 +3904,12 @@ onBeforeUnmount(() => {
 .dsb-composer-wrap {
   width: 100%;
   max-width: min(748px, 100%);
+  --qdock-border-width: 1px;
+  --qdock-border-color: var(--bt-line-2);
+}
+
+.dsb-composer-wrap:has(.dsb-composer-shell:focus-within) {
+  --qdock-border-color: var(--bt-accent);
 }
 
 .dsb-composer-error {

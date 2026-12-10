@@ -436,8 +436,13 @@ async function saveEditQueue(id: string): Promise<void> {
         >
           <span
             v-if="session.statusCategory === 'running'"
-            class="material-symbols-outlined shrink-0 text-[12px] text-studio-accent animate-spin"
-          >progress_activity</span>
+            class="session-running-dots session-running-dots--sm text-studio-accent"
+            aria-hidden="true"
+          >
+            <span class="session-running-dot" />
+            <span class="session-running-dot" />
+            <span class="session-running-dot" />
+          </span>
           <span class="truncate">
             <template v-if="session.statusCategory === 'running'">
               {{ statusText(session.statusCategory) }}<template v-if="runningDetail"> · {{ runningDetail }}</template>
@@ -531,7 +536,11 @@ async function saveEditQueue(id: string): Promise<void> {
               class="thinking-glass inline-flex min-w-0 max-w-[22rem] items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-studio-ink"
               :title="runningDetail || statusText(session.statusCategory)"
             >
-              <span class="relative z-10 material-symbols-outlined shrink-0 text-[14px] text-studio-accent animate-spin">progress_activity</span>
+              <span class="relative z-10 session-running-dots text-studio-accent" aria-hidden="true">
+                <span class="session-running-dot" />
+                <span class="session-running-dot" />
+                <span class="session-running-dot" />
+              </span>
               <span class="relative z-10 shrink-0 text-studio-accent">{{ statusText(session.statusCategory) }}</span>
               <span
                 v-if="runningDetail"
@@ -1304,6 +1313,57 @@ async function saveEditQueue(id: string): Promise<void> {
 
 
 <style scoped>
+.session-running-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.session-running-dots--sm {
+  gap: 2.5px;
+}
+
+.session-running-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: currentColor;
+  opacity: 0.4;
+  animation: sessionRunningDotPulse 1.2s ease-in-out infinite;
+}
+
+.session-running-dots--sm .session-running-dot {
+  width: 3.5px;
+  height: 3.5px;
+}
+
+.session-running-dot:nth-child(2) {
+  animation-delay: 0.18s;
+}
+
+.session-running-dot:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+@keyframes sessionRunningDotPulse {
+  0%, 80%, 100% {
+    opacity: 0.35;
+    transform: translateY(0) scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-1.5px) scale(1.15);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-running-dot {
+    animation: none;
+    opacity: 0.8;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .session-switcher-enter-active,
   .session-switcher-leave-active { transition: transform 200ms ease-out; }

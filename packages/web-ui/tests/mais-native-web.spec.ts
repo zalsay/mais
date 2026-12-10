@@ -169,6 +169,74 @@ describe('Mais native Web access', () => {
     } finally { disposePinia(pinia) }
   })
 
+  it('shows idle user messages immediately in mainChatMessages, deduplicates on server echo, and rolls back on failure', async () => {
+    vi.stubGlobal('location', new URL('https://mais.test/'))
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    const pinia = createPinia()
+    try {
+      const history = { messages: [{ id: 'original', seq: 1, role: 'assistant', text: '已有上下文', time: 1 }], running: false, hasMore: false }
+      let stream!: ReadableStreamDefaultController<Uint8Array>
+      const events = new ReadableStream<Uint8Array>({ start: controller => { stream = controller } })
+      const emit = (frame: unknown) => stream.enqueue(new TextEncoder().encode(JSON.stringify(frame) + '\n'))
+      let promptCalls = 0
+      let resolveFirstPrompt!: (res: Response) => void
+      const firstPromptPromise = new Promise<Response>((resolve) => { resolveFirstPrompt = resolve })
+      let resolveSecondPrompt!: (res: Response) => void
+      const secondPromptPromise = new Promise<Response>((resolve) => { resolveSecondPrompt = resolve })
+
+      const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+        switch (new URL(url, 'https://mais.test').pathname) {
+          case '/api/mais-bot/native-web': return Response.json({ url: nativePath })
+          case '/api/mais-bot/chat': return Response.json(history)
+          case '/api/mais-bot/chat/events':
+            init?.signal?.addEventListener('abort', () => stream.close(), { once: true })
+            return new Response(events, { headers: { 'content-type': 'application/x-ndjson' } })
+          case '/api/mais-bot/chat/prompt': {
+            promptCalls += 1
+            return promptCalls === 1 ? firstPromptPromise : secondPromptPromise
+          }
+          default: throw new Error(`Unexpected request: ${url}`)
+        }
+      })
+      vi.stubGlobal('fetch', fetch)
+      const store = useHubStore(pinia)
+      store.currentUser = user('alice')
+      await store.refreshMaisNativeWeb()
+      emit({ type: 'snapshot', ...history })
+      await vi.waitFor(() => expect(store.nativeChat.connected).toBe(true))
+
+      const sendOk = store.sendNativeMainMessage('立即上屏')
+      await vi.waitFor(() => {
+        expect(store.mainChatMessages.map(message => [message.role, message.text])).toEqual([
+          ['assistant', '已有上下文'],
+          ['user', '立即上屏'],
+        ])
+      })
+      const promptCall = fetch.mock.calls.find(([url]) => String(url).endsWith('/chat/prompt'))
+      const sentRequestId = JSON.parse(String(promptCall?.[1]?.body)).requestId as string
+      resolveFirstPrompt(Response.json({ accepted: true }, { status: 202 }))
+      await sendOk
+
+      emit({ type: 'message', message: { id: 'srv-u-1', seq: 2, time: 2, role: 'user', text: '立即上屏', requestId: sentRequestId } })
+      await vi.waitFor(() => {
+        expect(store.mainChatMessages.map(message => [message.id, message.text])).toEqual([
+          ['original', '已有上下文'],
+          ['srv-u-1', '立即上屏'],
+        ])
+      })
+
+      const sendFail = store.sendNativeMainMessage('发送失败消息')
+      await vi.waitFor(() => {
+        expect(store.mainChatMessages.map(message => message.text)).toEqual(['已有上下文', '立即上屏', '发送失败消息'])
+      })
+      resolveSecondPrompt(Response.json({ message: 'Server Error' }, { status: 500 }))
+      await sendFail
+      await vi.waitFor(() => {
+        expect(store.mainChatMessages.map(message => message.text)).toEqual(['已有上下文', '立即上屏'])
+      })
+    } finally { disposePinia(pinia) }
+  })
+
   it('hydrates and resolves Main Bot Ask-User questions and approval prompts via /chat/respond', async () => {
     vi.stubGlobal('location', new URL('https://mais.test/'))
     vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
