@@ -588,6 +588,7 @@ async function dispatchCurrentBotPrompt(
   if (!bot) return
   if (store.activeSession?.key !== bot.key) {
     await store.openSession(bot.serverId, bot.sessionId)
+    if (store.activeSession?.key !== bot.key) return
   }
   const payload = outgoingAttachments.map(att => ({
     kind: att.kind,
@@ -790,7 +791,12 @@ function runSideTopAction(action: 'search' | 'refresh' | 'invite'): void {
 }
 
 // Sidebar row ··· menu + inline rename (synced with workbench via store.renameMaisBotSession)
+const sideCopyFailed = ref(false)
 const sideMenuKey = ref<string>()
+const sideMenuPos = ref<{ top?: string; bottom?: string; right: string } | null>(null)
+const activeSideMenuBot = computed(() =>
+  sideMenuKey.value ? joinedBots.value.find(b => b.key === sideMenuKey.value) : undefined,
+)
 const sideRenamingKey = ref<string>()
 const sideRenameDraft = ref('')
 const sideRenameBusy = ref(false)
@@ -798,12 +804,49 @@ const sideRenameError = ref('')
 const sideRenameInputEl = ref<HTMLInputElement | null>(null)
 let sideRenameAbort: AbortController | undefined
 
-function toggleSideMenu(key: string): void {
-  sideMenuKey.value = sideMenuKey.value === key ? undefined : key
-}
-
 function closeSideMenu(): void {
   sideMenuKey.value = undefined
+  sideMenuPos.value = null
+}
+
+function toggleSideMenu(key: string, event: MouseEvent): void {
+  sideCopyFailed.value = false
+  if (sideMenuKey.value === key) {
+    closeSideMenu()
+    return
+  }
+  sideTopMenuOpen.value = false
+  const rect = (event.currentTarget as HTMLElement | null)?.getBoundingClientRect()
+  if (rect && typeof window !== 'undefined') {
+    const spaceBelow = window.innerHeight - rect.bottom
+    const openUp = spaceBelow < 156 && rect.top > spaceBelow
+    sideMenuPos.value = {
+      right: `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`,
+      ...(openUp
+        ? { bottom: `${Math.max(8, Math.round(window.innerHeight - rect.top + 4))}px` }
+        : { top: `${Math.round(rect.bottom + 4)}px` }),
+    }
+  } else {
+    sideMenuPos.value = null
+  }
+  sideMenuKey.value = key
+}
+
+watch(rosterOpenMobile, (open) => {
+  if (!open) closeSideMenu()
+})
+
+watch(selectedBotKey, () => {
+  closeSideMenu()
+})
+
+async function copySideBotName(bot: JoinedBotItem): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(bot.displayName)
+    if (sideMenuKey.value === bot.key) closeSideMenu()
+  } catch {
+    if (sideMenuKey.value === bot.key) sideCopyFailed.value = true
+  }
 }
 
 function startSideRename(bot: JoinedBotItem): void {
@@ -945,9 +988,15 @@ async function submitJoinedQuestionAnswers(answers: readonly NativeQuestionAnswe
 }
 
 function handleOutsidePointerDown(event: PointerEvent): void {
-  if (!plusMenuOpen.value) return
-  if (event.target instanceof Element && !event.target.closest('[data-bot-plus-menu]')) {
+  const target = event.target instanceof Element ? event.target : null
+  if (plusMenuOpen.value && (!target || !target.closest('[data-bot-plus-menu]'))) {
     plusMenuOpen.value = false
+  }
+  if (sideMenuKey.value && (!target || !target.closest('[data-side-row-menu]'))) {
+    closeSideMenu()
+  }
+  if (sideTopMenuOpen.value && (!target || !target.closest('[data-side-top-menu]'))) {
+    sideTopMenuOpen.value = false
   }
 }
 
@@ -979,7 +1028,10 @@ onMounted(() => {
     syncMobileViewport()
     mobileMediaQuery.addEventListener('change', syncMobileViewport)
   }
-  document.addEventListener('pointerdown', handleOutsidePointerDown)
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', closeSideMenu)
+  }
+  document.addEventListener('pointerdown', handleOutsidePointerDown, true)
 })
 
 const replicaRef = ref<HTMLElement | null>(null)
@@ -1008,7 +1060,10 @@ const {
 onBeforeUnmount(() => {
   stopSidebarResize()
   mobileMediaQuery?.removeEventListener('change', syncMobileViewport)
-  document.removeEventListener('pointerdown', handleOutsidePointerDown)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', closeSideMenu)
+  }
+  document.removeEventListener('pointerdown', handleOutsidePointerDown, true)
   accessAbort?.abort()
   clearAttachments()
 })
@@ -1097,6 +1152,7 @@ onBeforeUnmount(() => {
       <!-- Desktop .bt-side-top -->
       <div class="bt-side-top hidden md:flex">
         <div
+          data-side-top-menu
           class="bt-side-top-menu"
           @keydown.esc.stop="sideTopMenuOpen = false"
           @focusout="($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node | null) || (sideTopMenuOpen = false)"
@@ -1107,7 +1163,7 @@ onBeforeUnmount(() => {
             aria-label="更多操作"
             title="更多操作"
             :aria-expanded="sideTopMenuOpen"
-            @click.stop="sideTopMenuOpen = !sideTopMenuOpen"
+            @click.stop="closeSideMenu(); sideTopMenuOpen = !sideTopMenuOpen"
           >
             <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">more_horiz</span>
           </button>
@@ -1139,7 +1195,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- DS Bot .bt-list -->
-      <div class="bt-list">
+      <div class="bt-list" @scroll="closeSideMenu">
         <!-- Main Bot Spotlight Tile (.bt-tile-wrap > .bt-tile) -->
         <div class="bt-tile-wrap">
           <button
@@ -1266,10 +1322,9 @@ onBeforeUnmount(() => {
             </span>
           </button>
           <div
-            v-if="bot.source === 'web'"
+            data-side-row-menu
             class="bt-row-menu"
             @keydown.esc.stop="closeSideMenu"
-            @focusout="($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node | null) || closeSideMenu()"
           >
             <button
               type="button"
@@ -1277,20 +1332,10 @@ onBeforeUnmount(() => {
               aria-label="更多操作"
               title="更多操作"
               :aria-expanded="sideMenuKey === bot.key"
-              @click.stop="toggleSideMenu(bot.key)"
+              @click.stop="toggleSideMenu(bot.key, $event)"
             >
               <span aria-hidden="true" class="material-symbols-outlined">more_horiz</span>
             </button>
-            <div v-if="sideMenuKey === bot.key" class="studio-dropdown-panel bt-row-dropdown">
-              <button type="button" class="bt-row-dropdown-item" :disabled="sideRenameBusy" @click="startSideRename(bot)">
-                <span aria-hidden="true" class="material-symbols-outlined">edit</span>
-                <span>重命名 Bot</span>
-              </button>
-              <button type="button" class="bt-row-dropdown-item is-danger" :disabled="removeBusy" @click="removeFromSideMenu(bot)">
-                <span aria-hidden="true" class="material-symbols-outlined">logout</span>
-                <span>{{ removeBusy ? '处理中…' : '从 Mais Bot 移除' }}</span>
-              </button>
-            </div>
           </div>
           </template>
           </div>
@@ -2441,6 +2486,49 @@ onBeforeUnmount(() => {
         </template>
       </div>
     </aside>
+
+    <!-- Floating Sidebar Row Menu (rendered directly under .dsb-replica to escape .bt-row-menu transform stacking & .bt-list overflow clipping) -->
+    <div
+      v-if="activeSideMenuBot && sideMenuPos"
+      data-side-row-menu
+      role="menu"
+      class="studio-dropdown-panel bt-row-dropdown bt-row-dropdown--fixed"
+      :style="sideMenuPos"
+      @keydown.esc.stop="closeSideMenu"
+    >
+      <button
+        type="button"
+        role="menuitem"
+        class="bt-row-dropdown-item"
+        @click="copySideBotName(activeSideMenuBot)"
+      >
+        <span aria-hidden="true" class="material-symbols-outlined">content_copy</span>
+        <span>复制 Bot 名称</span>
+      </button>
+      <span v-if="sideCopyFailed" role="status" class="bt-panel-rename-error">未能复制，请检查剪贴板权限。</span>
+      <button
+        type="button"
+        role="menuitem"
+        class="bt-row-dropdown-item"
+        v-if="activeSideMenuBot.source === 'web'"
+        :disabled="sideRenameBusy"
+        @click="startSideRename(activeSideMenuBot)"
+      >
+        <span aria-hidden="true" class="material-symbols-outlined">edit</span>
+        <span>重命名 Bot</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="bt-row-dropdown-item is-danger"
+        v-if="activeSideMenuBot.source === 'web'"
+        :disabled="removeBusy"
+        @click="removeFromSideMenu(activeSideMenuBot)"
+      >
+        <span aria-hidden="true" class="material-symbols-outlined">logout</span>
+        <span>{{ removeBusy ? '处理中…' : '从 Mais Bot 移除' }}</span>
+      </button>
+    </div>
   </section>
 </template>
 
@@ -2750,6 +2838,10 @@ onBeforeUnmount(() => {
   position: relative;
 }
 
+.bt-row-wrap.is-menu-open {
+  z-index: 10;
+}
+
 .bt-row-wrap .bt-row {
   padding-right: 36px;
 }
@@ -2802,6 +2894,14 @@ onBeforeUnmount(() => {
   margin-top: 4px;
   min-width: 168px;
   padding: 4px;
+}
+
+.bt-row-dropdown--fixed {
+  position: fixed;
+  top: auto;
+  right: auto;
+  margin-top: 0;
+  z-index: 60;
 }
 
 .bt-row-dropdown-item {

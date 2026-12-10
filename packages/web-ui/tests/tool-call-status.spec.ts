@@ -19,8 +19,8 @@ async function setup(events: ReturnType<typeof event>[] = []) {
   })
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     if (url === '/api/auth/status') return Response.json({ userAuthEnabled: false })
-    if (url === '/api/nodes') return Response.json({ nodes: [] })
-    if (url === '/api/sessions') return Response.json({ items: [{ serverId: 'node', serverName: 'DSH', sessionId: 'session', updatedAt: 0, running: false, blank: false }], errors: [] })
+    if (url === '/api/nodes') return Response.json({ nodes: [{ serverId: 'node', displayName: 'DSH', status: 'online', transport: 'reverse' }] })
+    if (url === '/api/sessions?serverId=node') return Response.json({ items: [{ serverId: 'node', serverName: 'DSH', sessionId: 'session', updatedAt: 0, running: false, blank: false }], errors: [] })
     const method = JSON.parse(String(init?.body)).method
     const value = method === 'session.history' ? { events: events.map(event => ({ event })), hasMore: false } : null
     return Response.json({ result: { ok: true, value } })

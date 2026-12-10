@@ -16,3 +16,10 @@ it('reuses the unified model menu and renders a reasoning slider only for an adj
   expect(card).toContain(':slider-available="row.efforts.length > 1"')
   expect(card).toMatch(/#slider=[^>]*>[\s\S]*?<ReasoningEffortSlider[^>]*:efforts="row.efforts"/)
 })
+
+it('defaults sliderAvailable to undefined in StudioSelect so composer pickers show the slider view and close on Esc', async () => {
+  const select = await readFile(new URL('../src/components/StudioSelect.vue', import.meta.url), 'utf8')
+  expect(select).toMatch(/withDefaults\(defineProps<[\s\S]*?>\(\),\s*\{[\s\S]*?sliderAvailable:\s*undefined,[\s\S]*?\}\)/)
+  expect(select).toContain('const hasSliderView = computed(() => Boolean(slots.slider) && props.sliderAvailable !== false)')
+  expect(select).toContain('@keydown.esc.stop.prevent="closeMenu(true)"')
+})

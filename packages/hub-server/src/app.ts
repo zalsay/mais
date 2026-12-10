@@ -87,6 +87,8 @@ const updateNodeBodySchema = z.object({
   { message: 'At least one node property must be provided' },
 )
 
+const sessionListQuerySchema = z.object({ serverId: z.string().trim().min(1).optional() })
+
 const rpcBodySchema = z.object({
   method: z.string().min(1),
   payload: z.unknown().default({}),
@@ -875,7 +877,11 @@ export async function buildHubApp(
 
   app.get('/api/sessions', async (request, reply) => {
     if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
-    return registry.listAllSessions()
+    const parsed = sessionListQuerySchema.safeParse(request.query)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_query', message: 'Invalid serverId' })
+    const { serverId } = parsed.data
+    if (serverId !== undefined && !requireOnlineConnection(registry, serverId, reply)) return
+    return registry.listAllSessions(serverId)
   })
 
   app.post<{ Params: { serverId: string } }>('/api/nodes/:serverId/rpc', async (request, reply) => {

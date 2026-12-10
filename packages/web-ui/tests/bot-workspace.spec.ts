@@ -231,7 +231,7 @@ describe('buildJoinedBotsList', () => {
     const pinia = createPinia()
     try {
       const store = useHubStore(pinia)
-      await store.refreshAll()
+      await store.refreshNodes()
       await store.openSession('n1', 'joined-1')
       expect(store.activeSession?.models?.current).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
 
@@ -312,7 +312,7 @@ describe('buildJoinedBotsList', () => {
     const pinia = createPinia()
     try {
       const store = useHubStore(pinia)
-      await store.refreshAll()
+      await store.refreshNodes()
       await store.openSession('n1', 'joined-1')
 
       // 1. Unset reasoningEffort omits reasoningEffort on model switch, and updates optimistically
@@ -410,7 +410,7 @@ describe('buildJoinedBotsList', () => {
     const pinia = createPinia()
     try {
       const store = useHubStore(pinia)
-      await store.refreshAll()
+      await store.refreshNodes()
       await store.openSession('n1', 'joined-1')
       await expect(
         store.selectModel('deepseek', 'deepseek-reasoner', 'n1::joined-1', 'xhigh'),
@@ -695,5 +695,26 @@ describe('isJoinedBotsListLoading', () => {
       sessionsLoading: false,
       accessAvailable: true,
     })).toBe(false)
+  })
+
+  it('offers copy name before rename in the sidebar row menu', async () => {
+    const view = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8')
+    const menu = view.slice(view.indexOf('v-if="activeSideMenuBot && sideMenuPos"'))
+    expect(menu).toMatch(/copySideBotName\(activeSideMenuBot\)[\s\S]*?复制 Bot 名称[\s\S]*?重命名 Bot/)
+    expect(view).toContain('await navigator.clipboard.writeText(bot.displayName)')
+  })
+
+  it('listens for outside pointerdown during capture and removes the same listener', async () => {
+    const view = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8')
+    expect(view).toContain("document.addEventListener('pointerdown', handleOutsidePointerDown, true)")
+    expect(view).toContain("document.removeEventListener('pointerdown', handleOutsidePointerDown, true)")
+  })
+
+  it('renders sidebar row ··· dropdown outside overflow/transform stacking contexts using fixed positioning', async () => {
+    const botView = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8')
+    expect(botView).toContain('data-side-row-menu')
+    expect(botView).toContain('bt-row-dropdown--fixed')
+    expect(botView).toContain('<div class="bt-list" @scroll="closeSideMenu">')
+    expect(botView).toMatch(/\.bt-row-dropdown--fixed\s*\{[\s\S]*position:\s*fixed;[\s\S]*z-index:\s*60;/)
   })
 })

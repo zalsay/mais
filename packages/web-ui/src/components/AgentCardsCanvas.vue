@@ -168,6 +168,8 @@ interface ServerSessionGroup {
   readonly botColor?: string
   readonly rttMs?: number
   readonly lastError?: string
+  readonly sessionListStatus?: 'loading' | 'loaded' | 'error'
+  readonly sessionListError?: string
   readonly groups: SessionTitleGroup[]
   readonly sessionCount: number
   readonly runningCount: number
@@ -260,6 +262,7 @@ const serverGroups = computed<ServerSessionGroup[]>(() => {
   for (const [serverId, titleGroups] of byServer.entries()) {
     const node = nodeMap.get(serverId)
     const sessions = titleGroups.flatMap(group => group.sessions)
+    const load = store.serverSessionLoads.get(serverId)
     const appearance = store.nodeAppearance(serverId)
     result.push({
       serverId,
@@ -271,6 +274,8 @@ const serverGroups = computed<ServerSessionGroup[]>(() => {
       botColor: appearance.botColor,
       rttMs: node?.rttMs,
       lastError: node?.lastError,
+      sessionListStatus: load?.status,
+      sessionListError: load?.status === 'error' ? load.message : undefined,
       groups: titleGroups,
       sessionCount: sessions.length,
       runningCount: sessions.filter(s => s.statusCategory === 'running').length,
@@ -281,8 +286,8 @@ const serverGroups = computed<ServerSessionGroup[]>(() => {
   return result
 })
 
-const allCollapsed = computed(() =>
-  serverGroups.value.length > 0 && serverGroups.value.every(g => !expandedServers.value.has(g.serverId)),
+const allExpanded = computed(() =>
+  serverGroups.value.length > 0 && serverGroups.value.every(group => expandedServers.value.has(group.serverId)),
 )
 
 function isCollapsed(serverId: string): boolean {
@@ -297,12 +302,17 @@ function toggleServerGroup(serverId: string): void {
 }
 
 function toggleAllGroups(): void {
-  if (allCollapsed.value) {
-    expandedServers.value = new Set(serverGroups.value.map(g => g.serverId))
-  } else {
-    expandedServers.value = new Set()
-  }
+  expandedServers.value = allExpanded.value
+    ? new Set()
+    : new Set(serverGroups.value.map(group => group.serverId))
 }
+
+watch(
+  () => store.nodes.filter(node => node.status === 'online' && expandedServers.value.has(node.serverId)).map(node => node.serverId),
+  (ids, previous) => {
+    for (const id of ids) if (!previous.includes(id)) void store.loadServerSessions(id)
+  },
+)
 
 function isTitleGroupExpanded(groupKey: string): boolean {
   return expandedTitleGroups.value.has(groupKey)
@@ -553,13 +563,13 @@ watch(
             v-if="serverGroups.length > 0"
             type="button"
             class="mobile-header-disc"
-            :aria-label="allCollapsed ? '展开服务器' : '收起服务器'"
+            :aria-label="allExpanded ? '全部收起' : '全部展开'"
             @click="toggleAllGroups"
           >
             <span
               aria-hidden="true"
               class="material-symbols-outlined ui-icon-sm transition-transform duration-150"
-              :class="allCollapsed ? '-rotate-90' : ''"
+              :class="allExpanded ? '' : '-rotate-90'"
             >
               expand_more
             </span>
@@ -670,11 +680,11 @@ watch(
           <span
             aria-hidden="true"
             class="material-symbols-outlined transition-transform duration-150"
-            :class="allCollapsed ? '-rotate-90' : ''"
+            :class="allExpanded ? '' : '-rotate-90'"
           >
             expand_more
           </span>
-          <span>{{ allCollapsed ? '展开服务器' : '收起服务器' }}</span>
+          <span>{{ allExpanded ? '全部收起' : '全部展开' }}</span>
         </button>
       </div>
 
@@ -685,7 +695,7 @@ watch(
         v-model="store.searchQuery"
         type="text"
         enterkeyhint="search"
-        placeholder="过滤标题 / 目录 / 服务器..."
+        placeholder="搜索已加载的会话 / 服务器…"
         aria-label="过滤会话"
         class="mobile-tap col-span-2 row-start-2 w-full rounded-full border border-studio-border aurora-surface px-3 py-1 text-base text-studio-ink placeholder:text-studio-muted focus:border-studio-accent focus:outline-none md:col-span-3 md:text-sm"
         @keydown.esc.stop.prevent="closeSearch"
@@ -1002,9 +1012,16 @@ watch(
         v-if="serverGroups.length === 0"
         class="agent-liquid-glass-static rounded-2xl p-10 text-center flex flex-col items-center gap-3"
       >
-        <span class="material-symbols-outlined ui-icon-lg text-studio-accent">hub</span>
-        <p class="text-sm font-medium text-studio-ink">暂无会话</p>
-        <p class="text-xs text-studio-muted">连接节点后，可在对应服务器栏点击「发起对话」开始</p>
+        <p v-if="store.nodesLoading" role="status" class="flex items-center gap-2 text-sm text-studio-muted">
+          <span aria-hidden="true" class="material-symbols-outlined motion-safe:animate-spin">progress_activity</span>
+          正在加载服务器…
+        </p>
+        <p v-else-if="store.connectionError" role="alert" class="text-sm text-rose-300">{{ store.connectionError }}</p>
+        <template v-else>
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-lg text-studio-accent">hub</span>
+          <p class="text-sm font-medium text-studio-ink">{{ store.nodes.length === 0 ? '暂无已接入的服务器' : '没有匹配的已加载会话' }}</p>
+          <p v-if="store.nodes.length > 0" class="text-xs text-studio-muted">清除筛选后，可展开服务器加载会话</p>
+        </template>
       </div>
 
       <div v-else ref="gridEl" class="flex flex-col gap-5">
@@ -1072,7 +1089,10 @@ watch(
               >
                 {{ group.errorCount }} 需处理
               </span>
-              <span class="font-mono text-studio-muted px-2 py-0.5 rounded-full bg-studio-bg/70 border border-studio-border/60">
+              <span
+                v-if="group.sessionListStatus === 'loaded'"
+                class="font-mono text-studio-muted px-2 py-0.5 rounded-full bg-studio-bg/70 border border-studio-border/60"
+              >
                 {{ group.groups.length }} 组 · {{ group.sessionCount }} 个会话
               </span>
               <button
@@ -1099,15 +1119,28 @@ watch(
             class="grid grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fit,minmax(min(100%,15.5rem),1fr))] md:gap-5"
             :class="group.groups.some(item => isTitleGroupExpanded(item.key)) ? 'items-start' : 'items-stretch'"
           >
+            <div v-if="group.sessionListStatus === 'loading'" role="status" class="col-span-full flex items-center gap-2 px-4 py-3 text-xs text-studio-muted">
+              <span aria-hidden="true" class="material-symbols-outlined motion-safe:animate-spin">progress_activity</span>
+              正在加载会话…
+            </div>
             <div
-              v-if="group.groups.length === 0"
+              v-else-if="group.nodeStatus === 'online' && group.sessionListStatus !== 'loaded'"
+              class="col-span-full flex items-center gap-3 px-4 py-3 text-xs text-studio-muted"
+            >
+              <span v-if="group.sessionListStatus === 'error'" role="alert" class="text-rose-300">读取会话失败：{{ group.sessionListError }}</span>
+              <button type="button" class="mobile-tap rounded-lg border border-studio-border px-3 py-1 text-studio-accent" @click="store.loadServerSessions(group.serverId)">
+                {{ group.sessionListStatus === 'error' ? '重试' : '加载会话' }}
+              </button>
+            </div>
+            <div
+              v-else-if="group.groups.length === 0"
               class="col-span-full rounded-xl border border-dashed border-studio-border/75 bg-studio-panel/45 px-4 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-studio-muted"
             >
               <div class="flex flex-col gap-1 min-w-0">
                 <span>
                   {{
                     group.nodeStatus === 'online'
-                      ? (group.isDshNode ? '该 DSH 服务当前暂无会话' : '该 ACP 服务当前暂无会话')
+                      ? (store.searchQuery.trim() || store.statusFilter !== 'all' ? '没有匹配的会话' : '暂无会话')
                       : group.nodeStatus === 'connecting'
                         ? '正在连接该服务…'
                         : '该服务当前已离线，暂无法拉取会话'
