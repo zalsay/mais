@@ -17,13 +17,14 @@ const access = z.array(z.strictObject({
 })).max(100)
 const targetSchema = z.strictObject({ serverId: id, sessionId: id })
 const renameTargetSchema = z.strictObject({ serverId: id, sessionId: id, name: z.string().trim().max(128) })
-const readQuery = z.strictObject({ limit: z.coerce.number().int().min(1).max(30).default(15) })
+const readQuery = z.strictObject({ limit: z.coerce.number().int().min(1).max(30).default(15), beforeSeq: z.coerce.number().int().positive().optional() })
 const requestIdShape = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)
 const sendBody = z.strictObject({ text: z.string().trim().min(1).max(4000).refine(text => !text.startsWith('/')), requestId: requestIdShape.optional() })
 const historyShape = z.object({ events: z.array(z.unknown()), hasMore: z.boolean().optional() })
-const eventShape = z.object({ event: z.object({ seq: z.number(), type: z.string(), data: z.record(z.string(), z.unknown()) }) })
-const recordShape = z.object({ content: z.array(z.unknown()) })
+const eventShape = z.object({ event: z.object({ seq: z.number().int().nonnegative(), type: z.string(), data: z.record(z.string(), z.unknown()) }) })
+const recordShape = z.object({ source: z.object({ kind: z.string() }), content: z.array(z.unknown()) })
 const textShape = z.object({ type: z.literal('text'), text: z.string() })
+type HistoryEvent = z.infer<typeof eventShape>['event']
 const mentionRecordShape = z.strictObject({
   id: z.string().trim().min(1).max(120),
   role: z.enum(['user', 'assistant']),
@@ -46,7 +47,20 @@ function active(grant: BotSessionGrant): boolean {
   return grant.expiresAt === undefined || Date.parse(grant.expiresAt) > Date.now()
 }
 
-function briefHistory(events: unknown[], limit: number) {
+function publicAssistantContent({ type, data }: HistoryEvent, pureAcp: boolean): unknown[] {
+  if (pureAcp && type === 'assistant/chunk') {
+    const chunk = data.chunk as { type?: unknown; text?: unknown } | null
+    return chunk?.type === 'text-delta' && !data.fromResource ? [{ type: 'text', text: chunk.text }] : []
+  }
+  if (pureAcp || type !== 'assistant/message') return []
+  const record = recordShape.safeParse(data.message)
+  return record.success && record.data.source.kind === 'model' ? record.data.content : []
+}
+
+export function briefHistory(history: z.infer<typeof historyShape>, limit: number, pureAcp: boolean, beforeSeq?: number) {
+  const { events } = history
+  let cursor: number | undefined
+  let hasOlder = history.hasMore === true
   const messages: Array<{ seq: number; role: 'user' | 'assistant'; text: string }> = []
   let remaining = 24_000
   let truncated = false
@@ -54,13 +68,21 @@ function briefHistory(events: unknown[], limit: number) {
     const res = eventShape.safeParse(events[i])
     if (!res.success) continue
     const { seq, type, data } = res.data.event
-    const role = type === 'user/message' ? 'user' : type === 'assistant/message' ? 'assistant' : undefined
-    if (!role) continue
-    if (role === 'user' && (data.source as { kind?: unknown } | null)?.kind !== 'user') continue
-    const record = recordShape.safeParse(role === 'user' ? data : data.message)
-    if (!record.success) continue
+    if (beforeSeq !== undefined && seq >= beforeSeq) continue
+    cursor = seq
+    let role: 'user' | 'assistant' = 'assistant'
+    let content: unknown[]
+    if (type === 'user/message' && (data.source as { kind?: unknown } | null)?.kind === 'user' && !data.fromResource) {
+      const record = recordShape.safeParse(data)
+      if (!record.success) continue
+      role = 'user'
+      content = record.data.content
+    } else {
+      content = publicAssistantContent(res.data.event, pureAcp)
+    }
+    if (content.length === 0) continue
     let text = ''
-    for (const block of record.data.content) {
+    for (const block of content) {
       const parsed = textShape.safeParse(block)
       if (!parsed.success) continue
       const take = Math.max(0, Math.min(4000 - text.length, remaining))
@@ -69,9 +91,10 @@ function briefHistory(events: unknown[], limit: number) {
       remaining -= Math.min(parsed.data.text.length, take)
     }
     if (text) messages.push({ seq, role, text })
-    if (remaining === 0 || messages.length >= limit) { truncated ||= i > 0; break }
+    if (remaining === 0 || messages.length >= limit) { hasOlder ||= i > 0; break }
   }
-  return { messages: messages.reverse(), truncated }
+  const hasMore = hasOlder && cursor !== undefined && cursor > 0
+  return { messages: messages.reverse(), hasMore, ...(hasMore ? { nextBeforeSeq: cursor } : {}), ...(truncated ? { truncated: true } : {}) }
 }
 
 type OwnerAuthorizer = (request: FastifyRequest, reply: FastifyReply) => string | undefined
@@ -339,7 +362,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
   async function readFromGrant(bot: SessionRoster, grant: BotSessionGrant, rawQuery: unknown, reply: FastifyReply, reauthorize: () => boolean) {
     if (grant.canRead === false) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话未共享或授权已过期。' })
     const query = readQuery.safeParse(rawQuery)
-    if (!query.success) return reply.code(400).send({ error: 'invalid_limit', message: 'limit 必须是 1–30 的整数。' })
+    if (!query.success) return reply.code(400).send({ error: 'invalid_limit', message: 'limit 必须为 1–30 的整数，beforeSeq 必须为正整数。' })
     const conn = connectionFor(grant, reply)
     if (!conn) return
     try {
@@ -350,13 +373,13 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       if (!session) return reply.code(404).send({ error: 'shared_session_missing', message: '原远程会话不存在。' })
       if (!reauthorize()) return
       if (!isAllowed(bot, grant, 'read')) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话授权已撤销或已过期。' })
-      const rpc = await untilAbort(conn.callRpc('session.history', { sessionId: grant.sessionId, maxMessages: query.data.limit }, randomUUID()), signal)
+      const rpc = await untilAbort(conn.callRpc('session.history', { sessionId: grant.sessionId, maxMessages: query.data.limit, beforeSeq: query.data.beforeSeq }, randomUUID()), signal)
       if (!rpc.result.ok) throw new Error('Remote history unavailable')
       const history = historyShape.parse(rpc.result.value)
       if (!reauthorize()) return
       if (!isAllowed(bot, grant, 'read')) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话授权已撤销或已过期。' })
-      const { messages, truncated } = briefHistory(history.events, query.data.limit)
-      return { shareId: grant.shareId, label: grant.label ?? grant.shareId, running: session.running, messages, hasMore: Boolean(history.hasMore) || truncated }
+      const page = briefHistory(history, query.data.limit, !conn.isDshNode, query.data.beforeSeq)
+      return { shareId: grant.shareId, label: grant.label ?? grant.shareId, running: session.running, ...page }
     } catch {
       return reply.code(502).send({ error: 'remote_history_unavailable', message: '无法读取原会话历史。' })
     }

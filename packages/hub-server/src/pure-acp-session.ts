@@ -121,14 +121,15 @@ export class PureAcpSessionStore {
     text: string,
     time: number,
     messageId?: string,
+    fromResource = false,
   ): void {
     const tail = state.events[state.events.length - 1]
     const prevChunk = tail?.event.type === 'assistant/chunk'
       ? (tail.event.data['chunk'] as { type?: unknown; text?: unknown } | undefined)
       : undefined
-    const data = messageId ? { messageId } : {}
+    const data = { ...(messageId ? { messageId } : {}), ...(fromResource ? { fromResource: true } : {}) }
     if (prevChunk && prevChunk.type === chunkType && typeof prevChunk.text === 'string'
-      && tail?.event.data['messageId'] === messageId) {
+      && Boolean(tail?.event.data['fromResource']) === fromResource && tail?.event.data['messageId'] === messageId) {
       state.events[state.events.length - 1] = {
         event: {
           ...tail!.event,
@@ -269,7 +270,11 @@ export class PureAcpSessionStore {
       const update = notification.update
       if (update.sessionUpdate === 'user_message_chunk') {
         const text = extractAcpContentText(update.content)
-        if (text) pendingUserText += text
+        if (update.content.type === 'text') pendingUserText += text
+        else if (text) {
+          flushUserText(now)
+          this.recordLiveUpdate(state, update, now)
+        }
         continue
       }
       flushUserText(now)
@@ -301,6 +306,7 @@ export class PureAcpSessionStore {
         if (text) {
           this.appendEvent(state, 'user/message', {
             source: { kind: 'user' },
+            ...(update.content.type !== 'text' ? { fromResource: true } : {}),
             content: [{ type: 'text', text }],
           }, time)
         }
@@ -308,7 +314,7 @@ export class PureAcpSessionStore {
       }
       case 'agent_message_chunk': {
         const text = extractAcpContentText(update.content)
-        if (text) this.appendOrMergeChunk(state, 'text-delta', text, time, update.messageId || undefined)
+        if (text) this.appendOrMergeChunk(state, 'text-delta', text, time, update.messageId || undefined, update.content.type !== 'text')
         break
       }
       case 'agent_thought_chunk': {

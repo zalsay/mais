@@ -93,7 +93,7 @@ Web UI 可通过向 `/api/events` 发送控制消息按需过滤事件：
 | DSH 原生工具 | Mais 接口 | 行为 |
 |---|---|---|
 | `mais_list_shared_sessions` | `GET /api/bot-sessions` | 仅列出该凭证的未过期、可读授权，返回 `shareId`、标签、节点是否在线、是否可发送。不触发远端 RPC。 |
-| `mais_read_session` | `GET /api/bot-sessions/:shareId?limit=15` | 返回会话运行状态和近期用户/助手纯文本；`limit` 为 1–30。有更多历史或服务端截断时 `hasMore` 为真。不会输出工具日志、附件或推理字段，也不会对会话文本中的敏感信息自动脱敏。 |
+| `mais_read_session` | `GET /api/bot-sessions/:shareId?limit=15` | 返回会话运行状态和近期用户/助手纯文本；`limit` 为 1–30。有更早的历史时，传回 `beforeSeq=nextBeforeSeq` 继续（过滤后本页可能为空）。正文因长度限制被裁剪时另标 `truncated: true`。不会输出工具日志、附件或推理字段，也不会对会话文本中的敏感信息自动脱敏。 |
 | `mais_send_message` | `POST /api/bot-sessions/:shareId/messages`，请求 `{ "text": "...", "requestId": "..." }` | 必须显式授予 `canSend: true`。仅向原会话普通入队，最多 4000 字符；不允许斜杠命令、中途插话、取消、审批或新建会话。`202` 仅表示节点确认入队，不表示任务执行成功。 |
 
 **配置 Mais：** 将 `docs/examples/mais-bot-session-access.json` 中的 `botSessionAccess` 合入现有 Hub JSON 配置（该示例的占位符必须替换）。为每个 Bot 单独生成 `mais_share_` 前缀加 **32 字节随机数的小写十六进制**的凭证。Mais 配置只保存对完整凭证计算的 SHA-256 十六进制摘要；不要复用 Web Token、个人登录凭证或节点凭证。授权按 `shareId → (serverId, sessionId)` 指定；可选 `expiresAt` 为 UTC ISO 8601 时间（例如 `2026-12-31T00:00:00Z`）。修改配置内的授权或轮换凭证需要重新加载 Hub 配置。撤销不会撤回此前已入队的消息。
