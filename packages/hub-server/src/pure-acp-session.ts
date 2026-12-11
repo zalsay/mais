@@ -1,8 +1,127 @@
 import type {
   ContentBlock,
+  SessionConfigOption,
+  SessionConfigSelect,
+  SessionConfigSelectGroup,
+  SessionConfigSelectOption,
   SessionNotification,
   ToolCallContent,
 } from '@agentclientprotocol/sdk'
+
+export interface PureAcpModelsSnapshot {
+  readonly current: {
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: string
+  }
+  readonly routable: boolean
+  readonly groups: ReadonlyArray<{
+    readonly id: string
+    readonly name: string
+    readonly models: ReadonlyArray<{
+      readonly id: string
+      readonly name: string
+      readonly description?: string
+      readonly reasoning: {
+        readonly efforts: ReadonlyArray<{ readonly id: string; readonly name: string }>
+        readonly defaultEffort?: string
+      }
+    }>
+  }>
+}
+
+type SelectConfigOption = Extract<SessionConfigOption, { type: 'select' }>
+
+export function findAcpModelConfigOption(
+  options?: ReadonlyArray<SessionConfigOption> | null,
+): SelectConfigOption | undefined {
+  if (!Array.isArray(options)) return undefined
+  return options.find((opt): opt is SelectConfigOption => opt.type === 'select' && opt.category === 'model')
+    ?? options.find((opt): opt is SelectConfigOption => opt.type === 'select' && opt.id === 'model')
+}
+
+export function findAcpThoughtConfigOption(
+  options?: ReadonlyArray<SessionConfigOption> | null,
+): SelectConfigOption | undefined {
+  if (!Array.isArray(options)) return undefined
+  return options.find((opt): opt is SelectConfigOption => opt.type === 'select' && opt.category === 'thought_level')
+    ?? options.find(
+      (opt): opt is SelectConfigOption =>
+        opt.type === 'select' && (opt.id === 'thought_level' || opt.id === 'reasoning_effort' || opt.id === 'reasoningEffort'),
+    )
+}
+
+function isConfigSelectGroup(
+  item: SessionConfigSelectOption | SessionConfigSelectGroup,
+): item is SessionConfigSelectGroup {
+  return 'options' in item && Array.isArray(item.options)
+}
+
+export function flattenAcpSelectOptions(option?: SessionConfigSelect | null): SessionConfigSelectOption[] {
+  if (!option || !Array.isArray(option.options)) return []
+  const flat: SessionConfigSelectOption[] = []
+  for (const item of option.options) {
+    if (isConfigSelectGroup(item)) flat.push(...item.options)
+    else flat.push(item)
+  }
+  return flat
+}
+
+export function buildPureAcpModelsSnapshot(
+  options: ReadonlyArray<SessionConfigOption> | null | undefined,
+  agentName?: string,
+): PureAcpModelsSnapshot | undefined {
+  const modelOpt = findAcpModelConfigOption(options)
+  if (!modelOpt || !Array.isArray(modelOpt.options) || modelOpt.options.length === 0) return undefined
+
+  const thoughtOpt = findAcpThoughtConfigOption(options)
+  const efforts = flattenAcpSelectOptions(thoughtOpt).map(opt => ({
+    id: opt.value,
+    name: opt.name.trim() || opt.value,
+  }))
+  const reasoningMeta = {
+    efforts,
+    ...(thoughtOpt?.currentValue ? { defaultEffort: thoughtOpt.currentValue } : {}),
+  }
+
+  const mapModel = (opt: SessionConfigSelectOption) => ({
+    id: opt.value,
+    name: opt.name.trim() || opt.value,
+    ...(opt.description ? { description: opt.description } : {}),
+    reasoning: reasoningMeta,
+  })
+
+  const hasGroups = modelOpt.options.some(isConfigSelectGroup)
+  const groups = hasGroups
+    ? modelOpt.options
+        .filter(isConfigSelectGroup)
+        .filter(group => group.options.length > 0)
+        .map(group => ({
+          id: group.group,
+          name: group.name.trim() || group.group,
+          models: group.options.map(mapModel),
+        }))
+    : [{
+        id: 'acp',
+        name: agentName?.trim() || modelOpt.name?.trim() || 'ACP',
+        models: (modelOpt.options as SessionConfigSelectOption[]).map(mapModel),
+      }]
+
+  if (groups.length === 0 || groups.every(g => g.models.length === 0)) return undefined
+
+  const currentModel = modelOpt.currentValue || groups[0]!.models[0]!.id
+  const currentProvider = groups.find(g => g.models.some(m => m.id === currentModel))?.id ?? groups[0]!.id
+
+  return {
+    routable: true,
+    current: {
+      provider: currentProvider,
+      model: currentModel,
+      ...(thoughtOpt?.currentValue ? { reasoningEffort: thoughtOpt.currentValue } : {}),
+    },
+    groups,
+  }
+}
 
 export interface PureAcpRecordedEvent {
   readonly event: {
@@ -21,6 +140,7 @@ interface PureAcpSessionState {
   seq: number
   events: PureAcpRecordedEvent[]
   captureReplay?: SessionNotification[]
+  configOptions?: SessionConfigOption[]
 }
 
 export function extractAcpContentText(block: ContentBlock | undefined): string {
@@ -121,14 +241,15 @@ export class PureAcpSessionStore {
     text: string,
     time: number,
     messageId?: string,
+    fromResource = false,
   ): void {
     const tail = state.events[state.events.length - 1]
     const prevChunk = tail?.event.type === 'assistant/chunk'
       ? (tail.event.data['chunk'] as { type?: unknown; text?: unknown } | undefined)
       : undefined
-    const data = messageId ? { messageId } : {}
+    const data = { ...(messageId ? { messageId } : {}), ...(fromResource ? { fromResource: true } : {}) }
     if (prevChunk && prevChunk.type === chunkType && typeof prevChunk.text === 'string'
-      && tail?.event.data['messageId'] === messageId) {
+      && Boolean(tail?.event.data['fromResource']) === fromResource && tail?.event.data['messageId'] === messageId) {
       state.events[state.events.length - 1] = {
         event: {
           ...tail!.event,
@@ -187,6 +308,27 @@ export class PureAcpSessionStore {
     state.updatedAt = Date.now()
   }
 
+  recordConfigOptions(
+    sessionId: string,
+    configOptions: ReadonlyArray<SessionConfigOption> | null | undefined,
+  ): void {
+    if (!Array.isArray(configOptions)) return
+    const state = this.ensure(sessionId)
+    state.configOptions = [...configOptions]
+  }
+
+  hasConfigOptions(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.configOptions !== undefined
+  }
+
+  getConfigOptions(sessionId: string): ReadonlyArray<SessionConfigOption> | undefined {
+    return this.sessions.get(sessionId)?.configOptions
+  }
+
+  getModelsSnapshot(sessionId: string, agentName?: string): PureAcpModelsSnapshot | undefined {
+    return buildPureAcpModelsSnapshot(this.sessions.get(sessionId)?.configOptions, agentName)
+  }
+
   hasEvents(sessionId: string): boolean {
     return (this.sessions.get(sessionId)?.events.length ?? 0) > 0
   }
@@ -211,7 +353,7 @@ export class PureAcpSessionStore {
     }))
   }
 
-  beginTurn(sessionId: string, content: ReadonlyArray<Record<string, unknown>>): {
+  beginTurn(sessionId: string, content: ReadonlyArray<Record<string, unknown>>, rpcId: string): {
     readonly turnStart: PureAcpRecordedEvent
     readonly userMessage: PureAcpRecordedEvent
   } {
@@ -221,7 +363,7 @@ export class PureAcpSessionStore {
     state.updatedAt = now
     const turnStart = this.appendEvent(state, 'turn/start', {}, now)
     const userMessage = this.appendEvent(state, 'user/message', {
-      source: { kind: 'user' },
+      source: { kind: 'user', rpcId },
       content: [...content],
     }, now)
     return { turnStart, userMessage }
@@ -269,7 +411,11 @@ export class PureAcpSessionStore {
       const update = notification.update
       if (update.sessionUpdate === 'user_message_chunk') {
         const text = extractAcpContentText(update.content)
-        if (text) pendingUserText += text
+        if (update.content.type === 'text') pendingUserText += text
+        else if (text) {
+          flushUserText(now)
+          this.recordLiveUpdate(state, update, now)
+        }
         continue
       }
       flushUserText(now)
@@ -301,6 +447,7 @@ export class PureAcpSessionStore {
         if (text) {
           this.appendEvent(state, 'user/message', {
             source: { kind: 'user' },
+            ...(update.content.type !== 'text' ? { fromResource: true } : {}),
             content: [{ type: 'text', text }],
           }, time)
         }
@@ -308,7 +455,7 @@ export class PureAcpSessionStore {
       }
       case 'agent_message_chunk': {
         const text = extractAcpContentText(update.content)
-        if (text) this.appendOrMergeChunk(state, 'text-delta', text, time, update.messageId || undefined)
+        if (text) this.appendOrMergeChunk(state, 'text-delta', text, time, update.messageId || undefined, update.content.type !== 'text')
         break
       }
       case 'agent_thought_chunk': {
@@ -354,6 +501,12 @@ export class PureAcpSessionStore {
       case 'session_info_update': {
         if (typeof update.title === 'string' && update.title.trim()) {
           state.title = update.title
+        }
+        break
+      }
+      case 'config_option_update': {
+        if (Array.isArray(update.configOptions)) {
+          state.configOptions = [...update.configOptions]
         }
         break
       }

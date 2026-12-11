@@ -205,10 +205,16 @@ function finishAssistantTurn(message: ChatTimelineNode): ChatTimelineNode {
 export function foldRawEventsToTimeline(
   entries: Array<{ event: { seq: number; time: number; type: string; data: Record<string, unknown> } }>,
   running = true,
-): { messages: ChatTimelineNode[]; todos: TodoEntry[]; goal?: BotGoalState | null } {
+): {
+  messages: ChatTimelineNode[]
+  todos: TodoEntry[]
+  goal?: BotGoalState | null
+  modelSelection?: { provider: string; model: string; reasoningEffort?: string }
+} {
   const messages: ChatTimelineNode[] = []
   let todos: TodoEntry[] = []
   let goal: BotGoalState | null | undefined
+  let modelSelection: { provider: string; model: string; reasoningEffort?: string } | undefined
   let activeAssistant: ChatTimelineNode | undefined
 
   const ensureAssistant = (seq: number, time: number): ChatTimelineNode => {
@@ -313,6 +319,13 @@ export function foldRawEventsToTimeline(
         const nextGoal = parseNativeGoal(event.data)
         if (nextGoal !== undefined) goal = nextGoal
       }
+    } else if (event.type === 'model/selection') {
+      const sel = projectModelSelection(event.data)
+      if (sel) modelSelection = sel
+    } else if (event.type === 'request/header') {
+      const header = event.data['header'] as { config?: unknown } | undefined
+      const sel = projectModelSelection(header?.config)
+      if (sel) modelSelection = sel
     } else if (event.type === 'turn/end') {
       if (activeAssistant) {
         activeAssistant = finishAssistantTurn(activeAssistant)
@@ -343,7 +356,12 @@ export function foldRawEventsToTimeline(
   }
 
   if (!running) finishReplayedAcpReply()
-  return { messages, todos, ...(goal !== undefined ? { goal } : {}) }
+  return {
+    messages,
+    todos,
+    ...(goal !== undefined ? { goal } : {}),
+    ...(modelSelection !== undefined ? { modelSelection } : {}),
+  }
 }
 
 export const useHubStore = defineStore('hub', () => {
@@ -1230,6 +1248,8 @@ export const useHubStore = defineStore('hub', () => {
         const nextMessages = [...cur.messages]
         let nextTodos = cur.todos
         let nextGoal = cur.goal
+        let nextModels = cur.models
+        let nextModelLabel = cur.modelLabel
         if (ev.type === 'tool/result') {
           applyToolResult(nextMessages, ev.data)
         } else if (ev.type === 'turn/end') {
@@ -1241,6 +1261,10 @@ export const useHubStore = defineStore('hub', () => {
           const folded = foldRawEventsToTimeline([{ event: ev }])
           if (folded.todos.length > 0) nextTodos = folded.todos
           if (folded.goal !== undefined) nextGoal = folded.goal
+          if (folded.modelSelection) {
+            nextModels = mergeProjectedModels(cur.models, folded.modelSelection)
+            nextModelLabel = folded.modelSelection.model
+          }
           for (const item of folded.messages) {
             const last = nextMessages[nextMessages.length - 1]
             if (item.role === 'assistant' && last?.role === 'assistant' && (last.isStreaming || cur.running)) {
@@ -1296,6 +1320,8 @@ export const useHubStore = defineStore('hub', () => {
           messages: nextMessages,
           todos: nextTodos,
           ...(nextGoal !== undefined ? { goal: nextGoal } : {}),
+          ...(nextModels !== cur.models ? { models: nextModels } : {}),
+          ...(nextModelLabel !== cur.modelLabel ? { modelLabel: nextModelLabel } : {}),
           summaryText: latestPreview?.text ?? cur.summaryText,
           lastMessageText: latestPreview?.text ?? cur.lastMessageText,
           lastMessageAt: latestPreview?.time ?? cur.lastMessageAt,
@@ -1635,7 +1661,7 @@ export const useHubStore = defineStore('hub', () => {
       })
       try {
         const hasTypert = Boolean(nodes.value.find(n => n.serverId === serverId)?.dshCapabilities?.hasTypertGateway)
-        const [history, models, presetsRes, liveGoal] = await Promise.all([
+        const [history, models, presetsRes, liveGoal, liveProjections] = await Promise.all([
           client.callRpc<{
             events: Array<{ event: { seq: number; time: number; type: string; data: Record<string, unknown> } }>
             hasMore: boolean
@@ -1644,6 +1670,9 @@ export const useHubStore = defineStore('hub', () => {
           client.callRpc<{ presets: AgentPresetItem[] }>(serverId, 'agentPreset.list', {}).catch(() => undefined),
           hasTypert
             ? client.callTypert<Record<string, unknown> | undefined>(serverId, 'goals/get', { agentId: sessionId }).catch(() => undefined)
+            : Promise.resolve(undefined),
+          hasTypert
+            ? client.callTypert<{ values?: Record<string, unknown> } | null | undefined>(serverId, 'session/projections', { request: { sessionId } }).catch(() => undefined)
             : Promise.resolve(undefined),
         ])
         const earliestSeq = history.events[0]?.event.seq
@@ -1654,6 +1683,11 @@ export const useHubStore = defineStore('hub', () => {
         const resolvedGoal = parsedLiveGoal && (!baseGoal || (parsedLiveGoal.id === baseGoal.id && parsedLiveGoal.revision >= baseGoal.revision))
           ? parsedLiveGoal
           : baseGoal
+        const projModel = projectModelSelection(liveProjections?.values?.['modelSelection'])
+        const authoritativeModel = projModel ?? folded.modelSelection
+        const resolvedModels = models
+          ? (authoritativeModel ? mergeProjectedModels(models, authoritativeModel) : models)
+          : (authoritativeModel ? mergeProjectedModels(latest.models, authoritativeModel) : latest.models)
         const latestPreview = extractLatestMessagePreview(folded.messages)
         sessionsMap.value.set(k, {
           ...latest,
@@ -1665,8 +1699,8 @@ export const useHubStore = defineStore('hub', () => {
           historyLoaded: true,
           historyLoading: false,
           historyError: undefined,
-          models: models ?? latest.models,
-          modelLabel: models?.current.model ?? latest.modelLabel,
+          models: resolvedModels,
+          modelLabel: resolvedModels?.current.model ?? latest.modelLabel,
           presets: presetsRes?.presets ?? latest.presets,
           summaryText: latestPreview?.text ?? latest.summaryText,
           lastMessageText: latestPreview?.text ?? latest.lastMessageText,
@@ -1765,15 +1799,23 @@ export const useHubStore = defineStore('hub', () => {
 
   async function refreshSessionModels(serverId: string, sessionId: string): Promise<void> {
     const k = sessionKey(serverId, sessionId)
-    const models = await client.callRpc<SessionModelsSnapshot>(serverId, 'session.models', { sessionId }).catch(() => undefined)
+    const hasTypert = Boolean(nodes.value.find(n => n.serverId === serverId)?.dshCapabilities?.hasTypertGateway)
+    const [models, liveProjections] = await Promise.all([
+      client.callRpc<SessionModelsSnapshot>(serverId, 'session.models', { sessionId }).catch(() => undefined),
+      hasTypert
+        ? client.callTypert<{ values?: Record<string, unknown> } | null | undefined>(serverId, 'session/projections', { request: { sessionId } }).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ])
     if (!models) return
     const latest = sessionsMap.value.get(k)
     if (!latest) return
+    const projModel = projectModelSelection(liveProjections?.values?.['modelSelection'])
+    const baseModels = projModel ? mergeProjectedModels(models, projModel)! : models
     const prevCurrent = latest.models?.current
     const preservedEffort = (
-      models.current.reasoningEffort === undefined
-      && prevCurrent?.provider === models.current.provider
-      && prevCurrent?.model === models.current.model
+      baseModels.current.reasoningEffort === undefined
+      && prevCurrent?.provider === baseModels.current.provider
+      && prevCurrent?.model === baseModels.current.model
       && prevCurrent?.reasoningEffort !== undefined
     )
       ? { reasoningEffort: prevCurrent.reasoningEffort }
@@ -1781,13 +1823,13 @@ export const useHubStore = defineStore('hub', () => {
     sessionsMap.value.set(k, {
       ...latest,
       models: {
-        ...models,
+        ...baseModels,
         current: {
-          ...models.current,
+          ...baseModels.current,
           ...preservedEffort,
         },
       },
-      modelLabel: models.current.model ?? latest.modelLabel,
+      modelLabel: baseModels.current.model ?? latest.modelLabel,
     })
   }
 
@@ -2011,9 +2053,23 @@ export const useHubStore = defineStore('hub', () => {
     const prevModels = cur.models
     const prevModelLabel = cur.modelLabel
     const existingEffort = cur.models?.current.reasoningEffort
+    const targetEntry = cur.models?.groups
+      .find(group => group.id === provider)
+      ?.models.find(m => m.id === model)
+    const supportedEfforts = targetEntry?.reasoning?.efforts?.map(e => e.id)
     const effortToSend = reasoningEffort !== undefined
-      ? normalizeReasoningEffort(reasoningEffort)
-      : (existingEffort !== undefined ? normalizeReasoningEffort(existingEffort) : undefined)
+      ? (supportedEfforts !== undefined
+          ? (supportedEfforts.length === 0
+              ? undefined
+              : (supportedEfforts.includes(reasoningEffort) ? reasoningEffort : (targetEntry?.reasoning?.defaultEffort ?? supportedEfforts[0])))
+          : normalizeReasoningEffort(reasoningEffort))
+      : (existingEffort !== undefined
+          ? (supportedEfforts !== undefined
+              ? (supportedEfforts.length === 0
+                  ? undefined
+                  : (supportedEfforts.includes(existingEffort) ? existingEffort : targetEntry?.reasoning?.defaultEffort))
+              : normalizeReasoningEffort(existingEffort))
+          : undefined)
 
     sessionsMap.value.set(cur.key, {
       ...cur,
@@ -2022,7 +2078,6 @@ export const useHubStore = defineStore('hub', () => {
         routable: cur.models?.routable ?? false,
         groups: cur.models?.groups ?? [],
         current: {
-          ...cur.models?.current,
           provider,
           model,
           ...(effortToSend !== undefined ? { reasoningEffort: effortToSend } : {}),
@@ -2033,6 +2088,7 @@ export const useHubStore = defineStore('hub', () => {
     const sendSelect = (withEffort: boolean) => client.callRpc<{
       selected?: { provider?: string; model?: string; reasoningEffort?: string }
       current?: { provider?: string; model?: string; reasoningEffort?: string }
+      models?: SessionModelsSnapshot
     } | undefined>(cur.serverId, 'session.selectModel', {
       sessionId: cur.sessionId,
       provider,
@@ -2043,6 +2099,7 @@ export const useHubStore = defineStore('hub', () => {
     let res: {
       selected?: { provider?: string; model?: string; reasoningEffort?: string }
       current?: { provider?: string; model?: string; reasoningEffort?: string }
+      models?: SessionModelsSnapshot
     } | undefined
     let usedEffort = effortToSend !== undefined
     try {
@@ -2066,18 +2123,19 @@ export const useHubStore = defineStore('hub', () => {
       throw err
     }
 
+    const latest = sessionsMap.value.get(cur.key) ?? cur
+    const baseModels = res?.models ?? latest.models
     const confirmed = res?.current ?? res?.selected
     const nextProvider = confirmed?.provider ?? provider
     const nextModel = confirmed?.model ?? model
     const resolvedEffort = confirmed?.reasoningEffort ?? (usedEffort ? effortToSend : undefined)
-    const latest = sessionsMap.value.get(cur.key) ?? cur
     sessionsMap.value.set(cur.key, {
       ...latest,
       modelLabel: nextModel,
-      ...(latest.models
+      ...(baseModels
         ? {
             models: {
-              ...latest.models,
+              ...baseModels,
               current: {
                 provider: nextProvider,
                 model: nextModel,

@@ -108,7 +108,15 @@ export interface SessionModelsSnapshot {
   readonly groups: ReadonlyArray<{
     readonly id: string
     readonly name: string
-    readonly models: ReadonlyArray<{ readonly id: string; readonly name: string; readonly description?: string }>
+    readonly models: ReadonlyArray<{
+      readonly id: string
+      readonly name: string
+      readonly description?: string
+      readonly reasoning?: {
+        readonly efforts: ReadonlyArray<{ readonly id: string; readonly name: string }>
+        readonly defaultEffort?: string
+      }
+    }>
   }>
 }
 

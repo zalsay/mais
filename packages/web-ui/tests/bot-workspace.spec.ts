@@ -7,6 +7,7 @@ import type { MaisBotJoinedSession } from '../src/api/hubClient.js'
 import type { HubSessionView } from '../src/types.js'
 import { buildBotDisplayMessages, buildJoinedBotsList, extractLatestMessagePreview, formatCoordinatorThinkingLabel, formatRecentMessageTime, isJoinedBotHistoryLoading, isJoinedBotsListLoading, resolveMentionAppearance, resolveSessionCardPreview, selectConnectionTargets } from '../src/utils/botWorkspace.js'
 import { effectiveBotColor } from '../src/utils/botCatalog.js'
+import { resolveSessionModelEfforts } from '../src/utils/reasoningEffort.js'
 import { useHubStore } from '../src/stores/hubStore.js'
 
 function makeSession(overrides: Partial<HubSessionView> & { serverId: string; sessionId: string }): HubSessionView {
@@ -716,5 +717,442 @@ describe('isJoinedBotsListLoading', () => {
     expect(botView).toContain('bt-row-dropdown--fixed')
     expect(botView).toContain('<div class="bt-list" @scroll="closeSideMenu">')
     expect(botView).toMatch(/\.bt-row-dropdown--fixed\s*\{[\s\S]*position:\s*fixed;[\s\S]*z-index:\s*60;/)
+  })
+})
+
+describe('DSH per-session model projection & catalog effort resolution', () => {
+  it('prefers Typert session/projections modelSelection over stale catalog.default in openSession and refreshSessionModels', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    const typertCalls: Array<{ endpoint?: string; args?: Record<string, unknown> }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://ui.example.test').pathname
+      if (path === '/api/nodes') {
+        return Response.json({
+          nodes: [{
+            serverId: 'n1',
+            displayName: 'MacBook',
+            transport: 'reverse',
+            status: 'online',
+            dshCapabilities: { hasTypertGateway: true },
+          }],
+        })
+      }
+      if (path === '/api/sessions') {
+        return Response.json({
+          items: [{
+            serverId: 'n1',
+            serverName: 'MacBook',
+            sessionId: 'joined-proj',
+            updatedAt: 5000,
+            running: false,
+            blank: false,
+          }],
+          errors: [],
+        })
+      }
+      if (path === '/api/nodes/n1/typert') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { endpoint?: string; args?: Record<string, unknown> }
+        typertCalls.push(body)
+        if (body.endpoint === 'goals/get') {
+          return Response.json({ ok: true, value: null })
+        }
+        if (body.endpoint === 'session/projections') {
+          return Response.json({
+            ok: true,
+            value: {
+              values: {
+                modelSelection: {
+                  lastUsed: { provider: 'sub', model: 'deepseek-v4.1-flash' },
+                  next: { provider: 'sub-claude', model: 'claude-sonnet-4-6', reasoningEffort: 'high' },
+                },
+              },
+            },
+          })
+        }
+      }
+      if (path === '/api/nodes/n1/rpc') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (body.method === 'session.history') {
+          return Response.json({ result: { ok: true, value: { events: [], hasMore: false } } })
+        }
+        if (body.method === 'session.models') {
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                current: { provider: 'sub', model: 'deepseek-v4.1-flash' },
+                routable: true,
+                groups: [{
+                  id: 'sub-claude',
+                  name: 'Claude',
+                  models: [{
+                    id: 'claude-sonnet-4-6',
+                    name: 'Claude Sonnet 4.6',
+                    reasoning: {
+                      defaultEffort: 'medium',
+                      efforts: [
+                        { id: 'low', name: 'Low' },
+                        { id: 'medium', name: 'Medium' },
+                        { id: 'high', name: 'High' },
+                      ],
+                    },
+                  }],
+                }],
+              },
+            },
+          })
+        }
+        if (body.method === 'agentPreset.list') {
+          return Response.json({ result: { ok: true, value: { presets: [] } } })
+        }
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      await store.refreshNodes()
+      await store.openSession('n1', 'joined-proj')
+      expect(typertCalls).toContainEqual({
+        endpoint: 'session/projections',
+        args: { request: { sessionId: 'joined-proj' } },
+      })
+      expect(store.activeSession?.models?.current).toEqual({
+        provider: 'sub-claude',
+        model: 'claude-sonnet-4-6',
+        reasoningEffort: 'high',
+      })
+      expect(store.activeSession?.modelLabel).toBe('claude-sonnet-4-6')
+
+      await store.refreshSessionModels('n1', 'joined-proj')
+      expect(store.activeSession?.models?.current).toEqual({
+        provider: 'sub-claude',
+        model: 'claude-sonnet-4-6',
+        reasoningEffort: 'high',
+      })
+    } finally {
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('folds model/selection and request/header from history and live downlink events when Typert is unavailable', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5173', pathname: '/' })
+    let stream: EventTarget | undefined
+    vi.stubGlobal('WebSocket', class extends EventTarget {
+      constructor() { super(); stream = this }
+      close() {}
+    })
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://ui.example.test').pathname
+      if (path === '/api/auth/status') return Response.json({ userAuthEnabled: false })
+      if (path === '/api/nodes') {
+        return Response.json({
+          nodes: [{ serverId: 'n1', displayName: 'MacBook', transport: 'reverse', status: 'online' }],
+        })
+      }
+      if (path === '/api/sessions') {
+        return Response.json({
+          items: [{
+            serverId: 'n1',
+            serverName: 'MacBook',
+            sessionId: 'joined-hist',
+            updatedAt: 5000,
+            running: false,
+            blank: false,
+          }],
+          errors: [],
+        })
+      }
+      if (path === '/api/nodes/n1/rpc') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (body.method === 'session.history') {
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                hasMore: false,
+                events: [
+                  {
+                    event: {
+                      seq: 1,
+                      time: 100,
+                      type: 'request/header',
+                      data: { header: { config: { provider: 'sub', model: 'gpt-6.2-sol', reasoningEffort: 'medium' } } },
+                    },
+                  },
+                ],
+              },
+            },
+          })
+        }
+        if (body.method === 'session.models') {
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                current: { provider: 'sub', model: 'deepseek-v4.1-flash' },
+                routable: true,
+                groups: [{ id: 'sub', name: 'Sub', models: [{ id: 'deepseek-v4.1-flash', name: 'Flash' }, { id: 'gpt-6.2-sol', name: 'GPT' }] }],
+              },
+            },
+          })
+        }
+        if (body.method === 'agentPreset.list') {
+          return Response.json({ result: { ok: true, value: { presets: [] } } })
+        }
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      await store.connectHub()
+      await store.openSession('n1', 'joined-hist')
+      expect(store.activeSession?.models?.current).toEqual({
+        provider: 'sub',
+        model: 'gpt-6.2-sol',
+        reasoningEffort: 'medium',
+      })
+      expect(store.activeSession?.modelLabel).toBe('gpt-6.2-sol')
+
+      stream?.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({
+          serverId: 'n1',
+          channel: 'mux',
+          frame: {
+            type: 'session/event',
+            sessionId: 'joined-hist',
+            event: {
+              seq: 2,
+              time: 200,
+              type: 'model/selection',
+              data: { provider: 'sub', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+            },
+          },
+        }),
+      }))
+
+      expect(store.activeSession?.models?.current).toEqual({
+        provider: 'sub',
+        model: 'deepseek-v4.1-flash',
+        reasoningEffort: 'high',
+      })
+      expect(store.activeSession?.modelLabel).toBe('deepseek-v4.1-flash')
+    } finally {
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('filters catalog reasoning efforts and avoids sending unsupported xhigh when switching models', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    const selectPayloads: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://ui.example.test').pathname
+      if (path === '/api/nodes') {
+        return Response.json({
+          nodes: [{ serverId: 'n1', displayName: 'MacBook', transport: 'reverse', status: 'online' }],
+        })
+      }
+      if (path === '/api/sessions') {
+        return Response.json({
+          items: [{
+            serverId: 'n1',
+            serverName: 'MacBook',
+            sessionId: 'joined-cat',
+            updatedAt: 5000,
+            running: false,
+            blank: false,
+          }],
+          errors: [],
+        })
+      }
+      if (path === '/api/nodes/n1/rpc') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string; payload?: Record<string, unknown> }
+        if (body.method === 'session.history') {
+          return Response.json({ result: { ok: true, value: { events: [], hasMore: false } } })
+        }
+        if (body.method === 'session.models') {
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                current: { provider: 'openai', model: 'gpt-pro', reasoningEffort: 'xhigh' },
+                routable: true,
+                groups: [
+                  {
+                    id: 'openai',
+                    name: 'OpenAI',
+                    models: [{
+                      id: 'gpt-pro',
+                      name: 'GPT Pro',
+                      reasoning: {
+                        defaultEffort: 'high',
+                        efforts: [
+                          { id: 'low', name: 'Low' },
+                          { id: 'medium', name: 'Medium' },
+                          { id: 'high', name: 'High' },
+                          { id: 'xhigh', name: 'Extra High' },
+                        ],
+                      },
+                    }],
+                  },
+                  {
+                    id: 'sub',
+                    name: 'Sub',
+                    models: [{
+                      id: 'deepseek-v4.1-flash',
+                      name: 'DeepSeek Flash',
+                      reasoning: {
+                        defaultEffort: 'medium',
+                        efforts: [
+                          { id: 'low', name: 'Low' },
+                          { id: 'medium', name: 'Medium' },
+                          { id: 'high', name: 'High' },
+                        ],
+                      },
+                    }],
+                  },
+                ],
+              },
+            },
+          })
+        }
+        if (body.method === 'agentPreset.list') {
+          return Response.json({ result: { ok: true, value: { presets: [] } } })
+        }
+        if (body.method === 'session.selectModel') {
+          selectPayloads.push(body.payload ?? {})
+          return Response.json({ result: { ok: true, value: {} } })
+        }
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      await store.refreshNodes()
+      await store.openSession('n1', 'joined-cat')
+
+      await store.selectModel('sub', 'deepseek-v4.1-flash', 'n1::joined-cat')
+      expect(selectPayloads).toEqual([
+        { sessionId: 'joined-cat', provider: 'sub', model: 'deepseek-v4.1-flash', reasoningEffort: 'medium' },
+      ])
+      expect(resolveSessionModelEfforts(store.activeSession?.models)).toEqual({
+        efforts: [
+          { id: 'low', name: '低' },
+          { id: 'medium', name: '中' },
+          { id: 'high', name: '高' },
+        ],
+        value: 'medium',
+        sliderAvailable: true,
+      })
+    } finally {
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('hides effort slider when catalog declares empty efforts and applies res.models returned by session.selectModel', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    const selectPayloads: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://ui.example.test').pathname
+      if (path === '/api/nodes') {
+        return Response.json({
+          nodes: [{ serverId: 'acp-1', displayName: 'Codex ACP', transport: 'reverse', status: 'online' }],
+        })
+      }
+      if (path === '/api/sessions') {
+        return Response.json({
+          items: [{
+            serverId: 'acp-1',
+            serverName: 'Codex ACP',
+            sessionId: 'acp-s1',
+            updatedAt: 5000,
+            running: false,
+            blank: false,
+          }],
+          errors: [],
+        })
+      }
+      if (path === '/api/nodes/acp-1/rpc') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string; payload?: Record<string, unknown> }
+        if (body.method === 'session.history') {
+          return Response.json({ result: { ok: true, value: { events: [], hasMore: false } } })
+        }
+        if (body.method === 'session.models') {
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                current: { provider: 'acp', model: 'fast', reasoningEffort: 'high' },
+                routable: true,
+                groups: [{
+                  id: 'acp',
+                  name: 'Codex ACP',
+                  models: [
+                    { id: 'fast', name: 'Fast', reasoning: { defaultEffort: 'high', efforts: [{ id: 'high', name: 'High' }] } },
+                    { id: 'basic', name: 'Basic', reasoning: { efforts: [] } },
+                  ],
+                }],
+              },
+            },
+          })
+        }
+        if (body.method === 'agentPreset.list') {
+          return Response.json({ result: { ok: true, value: { presets: [] } } })
+        }
+        if (body.method === 'session.selectModel') {
+          selectPayloads.push(body.payload ?? {})
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                current: { provider: 'acp', model: 'basic' },
+                models: {
+                  current: { provider: 'acp', model: 'basic' },
+                  routable: true,
+                  groups: [{
+                    id: 'acp',
+                    name: 'Codex ACP',
+                    models: [
+                      { id: 'fast', name: 'Fast', reasoning: { efforts: [] } },
+                      { id: 'basic', name: 'Basic', reasoning: { efforts: [] } },
+                    ],
+                  }],
+                },
+              },
+            },
+          })
+        }
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      await store.refreshNodes()
+      await store.openSession('acp-1', 'acp-s1')
+
+      await store.selectModel('acp', 'basic', 'acp-1::acp-s1')
+      expect(selectPayloads).toEqual([
+        { sessionId: 'acp-s1', provider: 'acp', model: 'basic' },
+      ])
+      expect(resolveSessionModelEfforts(store.activeSession?.models)).toEqual({
+        efforts: [],
+        value: '',
+        sliderAvailable: false,
+      })
+    } finally {
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
   })
 })

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ReasoningEffort } from '@dsh-hub/protocol'
-import { formatModelSwitchError, normalizeReasoningEffort } from '../utils/reasoningEffort.js'
+import { formatModelSwitchError, normalizeReasoningEffort, resolveSessionModelEfforts } from '../utils/reasoningEffort.js'
 import { useHubStore } from '../stores/hubStore.js'
 import type { BotGoalState, HubSessionView, QueuedMessageItem, SessionStatusCategory, ToolCallEntry } from '../types.js'
 import { botAccentStyle, botStatusDotStyle, botTextColorStyle, effectiveBotColor, nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
@@ -369,7 +369,7 @@ const joinedBotModelOptions = computed<StudioSelectOption[]>(() => {
 
 const joinedBotCurrentModelValue = computed(() => {
   const current = activeJoinedSession.value?.models?.current
-  return current ? `${current.provider}::${current.model}` : ''
+  return current?.provider && current?.model ? `${current.provider}::${current.model}` : ''
 })
 
 const joinedBotModelDisplayOptions = computed<StudioSelectOption[]>(() =>
@@ -386,8 +386,12 @@ const mainReasoningEffort = computed<ReasoningEffort>(() =>
   normalizeReasoningEffort(store.maisBotModelConfig?.reasoningEffort),
 )
 
-const joinedBotReasoningEffort = computed<ReasoningEffort>(() =>
-  normalizeReasoningEffort(activeJoinedSession.value?.models?.current.reasoningEffort),
+const joinedBotEffortControls = computed(() =>
+  resolveSessionModelEfforts(activeJoinedSession.value?.models),
+)
+
+const joinedBotReasoningEffort = computed<string>(() =>
+  joinedBotEffortControls.value.value,
 )
 
 function ensureJoinedBotModels(): void {
@@ -951,7 +955,7 @@ async function changeJoinedBotModel(nextValue: string): Promise<void> {
   }
 }
 
-async function changeJoinedBotReasoningEffort(effort: ReasoningEffort): Promise<void> {
+async function changeJoinedBotReasoningEffort(effort: string): Promise<void> {
   const current = activeJoinedSession.value?.models?.current
   let provider = current?.provider ?? ''
   let model = current?.model ?? ''
@@ -2022,6 +2026,7 @@ onBeforeUnmount(() => {
                     :model-value="joinedBotCurrentModelValue"
                     :options="joinedBotModelDisplayOptions"
                     :options-disabled="joinedBotModelOptions.length === 0"
+                    :slider-available="joinedBotEffortControls.sliderAvailable"
                     :active-indicator="Boolean(joinedBotCurrentModelValue)"
                     @click="ensureJoinedBotModels"
                     @update:model-value="changeJoinedBotModel"
@@ -2029,6 +2034,7 @@ onBeforeUnmount(() => {
                     <template #slider="{ openModels, selectedLabel }">
                       <ReasoningEffortSlider
                         :model-value="joinedBotReasoningEffort"
+                        :efforts="joinedBotEffortControls.efforts"
                         :model-label="selectedLabel"
                         interactive-model
                         :disabled="joinedBotModelOptions.length === 0 || isCurrentRunning"
@@ -2137,6 +2143,7 @@ onBeforeUnmount(() => {
                     :model-value="joinedBotCurrentModelValue"
                     :options="joinedBotModelDisplayOptions"
                     :options-disabled="joinedBotModelOptions.length === 0"
+                    :slider-available="joinedBotEffortControls.sliderAvailable"
                     :active-indicator="Boolean(joinedBotCurrentModelValue)"
                     @click="ensureJoinedBotModels"
                     @update:model-value="changeJoinedBotModel"
@@ -2144,6 +2151,7 @@ onBeforeUnmount(() => {
                     <template #slider="{ openModels, selectedLabel }">
                       <ReasoningEffortSlider
                         :model-value="joinedBotReasoningEffort"
+                        :efforts="joinedBotEffortControls.efforts"
                         :model-label="selectedLabel"
                         interactive-model
                         :disabled="joinedBotModelOptions.length === 0 || isCurrentRunning"
@@ -2442,9 +2450,10 @@ onBeforeUnmount(() => {
                 :options="joinedBotModelOptions"
                 @update:model-value="changeJoinedBotModel"
               />
-              <div class="mt-3 border-t border-studio-border/60 pt-2.5">
+              <div v-if="joinedBotEffortControls.sliderAvailable !== false" class="mt-3 border-t border-studio-border/60 pt-2.5">
                 <ReasoningEffortSlider
                   :model-value="joinedBotReasoningEffort"
+                  :efforts="joinedBotEffortControls.efforts"
                   :accent-color="activeJoinedBot.botColor"
                   :disabled="joinedBotModelOptions.length === 0 || isCurrentRunning"
                   compact

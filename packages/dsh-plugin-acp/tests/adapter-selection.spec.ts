@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { apply } from '../src/index.js'
 import { resolveAcpApiProxy } from '../src/adapter-selection.js'
+import { createV2ApiProxyShim } from '../src/v2-adapter.js'
 import { resolveNodeConfig } from '../src/config.js'
 import { startReverseTunnelConnector } from '../src/transport.js'
 
@@ -127,5 +128,55 @@ describe('ACP DSH adapter compatibility', () => {
     expect(routes).toHaveLength(1)
     await cleanup?.()
     expect(routes).toHaveLength(0)
+  })
+
+  it('resolves v2 sessions.models current selection from projections before catalog.default', async () => {
+    let modelSelectionProjection: unknown = {
+      lastUsed: { provider: 'openai', model: 'gpt-old' },
+      next: { provider: 'sub-claude', model: 'claude-sonnet-4-6', reasoningEffort: 'high' },
+    }
+    const ctx = {
+      get: (key: string) => key === 'sessionController'
+        ? {
+            modelCatalog: async () => ({
+              default: { provider: 'sub', model: 'deepseek-v4.1-flash' },
+              routableProviders: ['sub', 'sub-claude'],
+              groups: [{ id: 'sub', name: 'Sub', models: [{ id: 'deepseek-v4.1-flash', name: 'DeepSeek Flash' }] }],
+              failures: [],
+            }),
+            state: async () => ({ cursor: 1, active: true, running: false, queue: [], pendingInput: null }),
+            projections: async () => ({ values: { modelSelection: modelSelectionProjection } }),
+          }
+        : undefined,
+    }
+
+    const shim = createV2ApiProxyShim(ctx as never)
+    const withNext = await shim.sessions.models({ payload: { sessionId: 's1' } })
+    expect(withNext.result).toEqual({
+      ok: true,
+      value: {
+        routable: true,
+        current: { provider: 'sub-claude', model: 'claude-sonnet-4-6', reasoningEffort: 'high' },
+        groups: [{ id: 'sub', name: 'Sub', models: [{ id: 'deepseek-v4.1-flash', name: 'DeepSeek Flash' }] }],
+        failures: [],
+      },
+    })
+
+    modelSelectionProjection = {
+      lastUsed: { provider: 'sub', model: 'gpt-6.2-sol' },
+      next: null,
+    }
+    const withLastUsed = await shim.sessions.models({ payload: { sessionId: 's1' } })
+    expect((withLastUsed.result as { ok: true; value: { current: unknown } }).value.current).toEqual({
+      provider: 'sub',
+      model: 'gpt-6.2-sol',
+    })
+
+    modelSelectionProjection = { lastUsed: null, next: null }
+    const withFallback = await shim.sessions.models({ payload: { sessionId: 's1' } })
+    expect((withFallback.result as { ok: true; value: { current: unknown } }).value.current).toEqual({
+      provider: 'sub',
+      model: 'deepseek-v4.1-flash',
+    })
   })
 })

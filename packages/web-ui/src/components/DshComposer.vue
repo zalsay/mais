@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { ReasoningEffort } from '@dsh-hub/protocol'
-import { normalizeReasoningEffort } from '../utils/reasoningEffort.js'
+import { resolveSessionModelEfforts } from '../utils/reasoningEffort.js'
 import type { SessionModelsSnapshot } from '../types.js'
 import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
@@ -374,9 +374,9 @@ const modelOptions = computed<StudioSelectOption[]>(() =>
   ),
 )
 
-const currentReasoningEffort = computed<ReasoningEffort>(() =>
-  normalizeReasoningEffort(props.models?.current.reasoningEffort),
-)
+const effortControls = computed(() => resolveSessionModelEfforts(props.models))
+
+const currentReasoningEffort = computed<string>(() => effortControls.value.value)
 
 function onModelSelect(value: string): void {
   const sep = value.indexOf('::')
@@ -384,7 +384,7 @@ function onModelSelect(value: string): void {
   emit('selectModel', value.slice(0, sep), value.slice(sep + 2))
 }
 
-function onEffortChange(effort: ReasoningEffort): void {
+function onEffortChange(effort: string): void {
   const cur = props.models?.current
   if (cur?.provider && cur?.model) {
     emit('selectModel', cur.provider, cur.model, effort)
@@ -659,6 +659,7 @@ defineExpose({ focus: focusInput })
             placement="top"
             align="right"
             menu-min-width-class="min-w-[17rem]"
+            :slider-available="effortControls.sliderAvailable"
             :accent-color="accentColor"
             title="切换模型"
             aria-label="切换模型"
@@ -667,6 +668,7 @@ defineExpose({ focus: focusInput })
             <template #slider="{ openModels, selectedLabel }">
               <ReasoningEffortSlider
                 :model-value="currentReasoningEffort"
+                :efforts="effortControls.efforts"
                 :model-label="selectedLabel"
                 interactive-model
                 :disabled="running"

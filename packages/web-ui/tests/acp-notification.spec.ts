@@ -107,3 +107,58 @@ it('uses ACP message boundaries for live and reloaded replies, without splitting
     ['收到了', false], ['进度已更新', false], ['结果已完成', false],
   ])
 })
+
+it('updates session models and modelLabel on ACP config_option_update notifications', () => {
+  const updated = applyAcpSessionUpdate(makeSession(), {
+    sessionId: 's1',
+    update: {
+      sessionUpdate: 'config_option_update',
+      configOptions: [
+        {
+          type: 'select',
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          currentValue: 'pro',
+          options: [
+            { value: 'flash', name: 'Flash' },
+            { value: 'pro', name: 'Pro' },
+          ],
+        },
+        {
+          type: 'select',
+          id: 'thought_level',
+          name: 'Thought',
+          category: 'thought_level',
+          currentValue: 'medium',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'medium', name: 'Medium' },
+          ],
+        },
+      ],
+    },
+  } as never, 3000)
+
+  expect(updated.modelLabel).toBe('pro')
+  expect(updated.models).toEqual({
+    routable: true,
+    current: { provider: 'acp', model: 'pro', reasoningEffort: 'medium' },
+    groups: [{
+      id: 'acp',
+      name: 'Muse-1',
+      models: [
+        {
+          id: 'flash',
+          name: 'Flash',
+          reasoning: { defaultEffort: 'medium', efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }] },
+        },
+        {
+          id: 'pro',
+          name: 'Pro',
+          reasoning: { defaultEffort: 'medium', efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }] },
+        },
+      ],
+    }],
+  })
+})

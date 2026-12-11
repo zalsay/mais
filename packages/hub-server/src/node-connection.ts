@@ -44,6 +44,9 @@ import {
 } from '@dsh-hub/protocol'
 import {
   buildAcpPromptBlocks,
+  findAcpModelConfigOption,
+  findAcpThoughtConfigOption,
+  flattenAcpSelectOptions,
   formatAcpErrorMessage,
   PureAcpSessionStore,
 } from './pure-acp-session.js'
@@ -78,6 +81,7 @@ export class AcpNodeConnection {
   private readonly promptTextListeners = new Map<string, (text: string) => void>()
   private readonly pendingPermissions = new Map<string, PendingPermission>()
   private readonly beforePureAcpChunk = new Map<string, () => void>()
+  private readonly pureAcpLoadPromises = new Map<string, Promise<void>>()
   private readonly pureAcp = new PureAcpSessionStore()
   private readonly events: NodeConnectionEvents
 
@@ -140,6 +144,22 @@ export class AcpNodeConnection {
               channel: 'acp',
               notification,
             })
+            if (update.sessionUpdate === 'config_option_update') {
+              const snapshot = this.pureAcp.getModelsSnapshot(notification.sessionId, this.agentInfo?.name)
+              if (snapshot) {
+                this.events.onDownlink({
+                  serverId: this.serverId,
+                  channel: 'mux',
+                  rpcId: randomUUID(),
+                  frame: {
+                    type: 'session/projection',
+                    sessionId: notification.sessionId,
+                    key: 'modelSelection',
+                    value: { next: snapshot.current },
+                  },
+                })
+              }
+            }
           }
         }
       },
@@ -265,6 +285,61 @@ export class AcpNodeConnection {
     })
   }
 
+  private buildPureAcpListProjections(
+    sessionId: string,
+    title: string | undefined,
+  ): { asOfSeq: number; values: Record<string, unknown> } | undefined {
+    const modelSnapshot = this.pureAcp.getModelsSnapshot(sessionId, this.agentInfo?.name)
+    if (!title && !modelSnapshot) return undefined
+    return {
+      asOfSeq: 0,
+      values: {
+        ...(title ? { title } : {}),
+        ...(modelSnapshot ? { modelSelection: { next: modelSnapshot.current } } : {}),
+      },
+    }
+  }
+
+  private ensurePureAcpSessionLoaded(
+    sessionId: string,
+    options: { readonly preferResume: boolean },
+  ): Promise<void> {
+    const existing = this.pureAcpLoadPromises.get(sessionId)
+    if (existing) return existing
+
+    const task = (async () => {
+      const cwd = this.pureAcp.getCwd(sessionId) ?? ''
+      try {
+        if (options.preferResume && this.agentCapabilities?.sessionCapabilities?.resume != null) {
+          const res = await this.resumeSession({ sessionId, cwd, mcpServers: [] })
+          this.pureAcp.recordConfigOptions(sessionId, res?.configOptions)
+          return
+        }
+        if (this.agentCapabilities?.loadSession) {
+          this.pureAcp.beginCapture(sessionId)
+          try {
+            const res = await this.loadSession({ sessionId, cwd, mcpServers: [] })
+            this.pureAcp.recordConfigOptions(sessionId, res?.configOptions)
+          } finally {
+            this.pureAcp.endCapture(sessionId)
+          }
+          return
+        }
+        if (this.agentCapabilities?.sessionCapabilities?.resume != null) {
+          const res = await this.resumeSession({ sessionId, cwd, mcpServers: [] })
+          this.pureAcp.recordConfigOptions(sessionId, res?.configOptions)
+        }
+      } catch {
+        // Some ACP agents reject load/resume for unknown sessions; return available local state.
+      } finally {
+        this.pureAcpLoadPromises.delete(sessionId)
+      }
+    })()
+
+    this.pureAcpLoadPromises.set(sessionId, task)
+    return task
+  }
+
   private async translateRpcToStandardAcp(
     method: string,
     payload: unknown,
@@ -294,7 +369,7 @@ export class AcpNodeConnection {
               running: this.isPureAcpSessionRunning(s.sessionId),
               blank: false,
               cwd: s.cwd,
-              projections: title ? { asOfSeq: 0, values: { title } } : undefined,
+              projections: this.buildPureAcpListProjections(s.sessionId, title),
             }
           })
           // Sessions the Hub knows only from node-pushed updates (e.g. a
@@ -309,7 +384,7 @@ export class AcpNodeConnection {
               running: this.isPureAcpSessionRunning(known.sessionId),
               blank: false,
               cwd: known.cwd ?? '',
-              projections: known.title ? { asOfSeq: 0, values: { title: known.title } } : undefined,
+              projections: this.buildPureAcpListProjections(known.sessionId, known.title),
             })
           }
           return { ok: true, value: { items } }
@@ -318,12 +393,27 @@ export class AcpNodeConnection {
           const cwd = typeof p['cwd'] === 'string' && p['cwd'].trim() ? p['cwd'] : process.cwd()
           const res = await this.newSession({ cwd, mcpServers: [] })
           this.pureAcp.recordSessionMeta(res.sessionId, { cwd, updatedAt: Date.now() })
+          this.pureAcp.recordConfigOptions(res.sessionId, res.configOptions)
           this.events.onDownlink({
             serverId: this.serverId,
             channel: 'host',
             rpcId,
             frame: { type: 'host/session-added', sessionId: res.sessionId, blank: false, cwd },
           })
+          const modelSnapshot = this.pureAcp.getModelsSnapshot(res.sessionId, this.agentInfo?.name)
+          if (modelSnapshot) {
+            this.events.onDownlink({
+              serverId: this.serverId,
+              channel: 'mux',
+              rpcId,
+              frame: {
+                type: 'session/projection',
+                sessionId: res.sessionId,
+                key: 'modelSelection',
+                value: { next: modelSnapshot.current },
+              },
+            })
+          }
           return { ok: true, value: { sessionId: res.sessionId } }
         }
         case 'session.rename': {
@@ -347,18 +437,107 @@ export class AcpNodeConnection {
             return { ok: false, error: { code: 'bad-request', message: 'sessionId is required' } }
           }
           if (!this.pureAcp.hasEvents(sessionId) && !this.isPureAcpSessionRunning(sessionId) && this.agentCapabilities?.loadSession) {
-            this.pureAcp.beginCapture(sessionId)
-            try {
-              await this.loadSession({ sessionId, cwd: this.pureAcp.getCwd(sessionId) ?? '', mcpServers: [] })
-            } catch {
-              // Some ACP agents reject loadSession for unknown sessions; return available local history.
-            } finally {
-              this.pureAcp.endCapture(sessionId)
-            }
+            await this.ensurePureAcpSessionLoaded(sessionId, { preferResume: false })
           }
           const beforeSeq = typeof p['beforeSeq'] === 'number' ? p['beforeSeq'] : undefined
           const maxMessages = typeof p['maxMessages'] === 'number' ? p['maxMessages'] : 50
           return { ok: true, value: this.pureAcp.getHistory(sessionId, { beforeSeq, maxMessages }) }
+        }
+        case 'session.models': {
+          const sessionId = typeof p['sessionId'] === 'string' ? p['sessionId'] : ''
+          if (!sessionId) {
+            return { ok: false, error: { code: 'bad-request', message: 'sessionId is required' } }
+          }
+          if (!this.pureAcp.hasConfigOptions(sessionId) && !this.isPureAcpSessionRunning(sessionId)) {
+            await this.ensurePureAcpSessionLoaded(sessionId, { preferResume: this.pureAcp.hasEvents(sessionId) })
+          }
+          const snapshot = this.pureAcp.getModelsSnapshot(sessionId, this.agentInfo?.name)
+          if (!snapshot) {
+            return { ok: false, error: { code: 'not-supported', message: 'Pure ACP node does not expose model configOptions' } }
+          }
+          return { ok: true, value: snapshot }
+        }
+        case 'session.selectModel': {
+          const sessionId = typeof p['sessionId'] === 'string' ? p['sessionId'] : ''
+          const model = typeof p['model'] === 'string' ? p['model'].trim() : ''
+          const reasoningEffort = typeof p['reasoningEffort'] === 'string' && p['reasoningEffort'].trim()
+            ? p['reasoningEffort'].trim()
+            : undefined
+          if (!sessionId || !model) {
+            return { ok: false, error: { code: 'bad-request', message: 'sessionId and model are required' } }
+          }
+          if (!this.pureAcp.hasConfigOptions(sessionId) && !this.isPureAcpSessionRunning(sessionId)) {
+            await this.ensurePureAcpSessionLoaded(sessionId, { preferResume: this.pureAcp.hasEvents(sessionId) })
+          }
+          const modelOpt = findAcpModelConfigOption(this.pureAcp.getConfigOptions(sessionId))
+          if (!modelOpt) {
+            return { ok: false, error: { code: 'bad-request', message: '该 ACP Agent 未声明可切换的模型配置项。' } }
+          }
+          const allowedModels = flattenAcpSelectOptions(modelOpt)
+          if (!allowedModels.some(item => item.value === model)) {
+            return { ok: false, error: { code: 'bad-request', message: `ACP Agent 未声明模型：${model}` } }
+          }
+
+          let modelChanged = false
+          if (modelOpt.currentValue !== model) {
+            const updated = await this.setSessionConfigOption({
+              sessionId,
+              configId: modelOpt.id,
+              value: model,
+            })
+            this.pureAcp.recordConfigOptions(sessionId, updated?.configOptions)
+            modelChanged = true
+          }
+
+          const thoughtOpt = findAcpThoughtConfigOption(this.pureAcp.getConfigOptions(sessionId))
+          if (reasoningEffort !== undefined) {
+            if (thoughtOpt) {
+              const allowedThoughts = flattenAcpSelectOptions(thoughtOpt)
+              if (!allowedThoughts.some(item => item.value === reasoningEffort)) {
+                return {
+                  ok: false,
+                  error: {
+                    code: 'bad-request',
+                    message: `provider "acp" model "${model}" does not support reasoning effort "${reasoningEffort}"`,
+                  },
+                }
+              }
+              if (thoughtOpt.currentValue !== reasoningEffort) {
+                const updated = await this.setSessionConfigOption({
+                  sessionId,
+                  configId: thoughtOpt.id,
+                  value: reasoningEffort,
+                })
+                this.pureAcp.recordConfigOptions(sessionId, updated?.configOptions)
+              }
+            } else if (!modelChanged) {
+              return { ok: false, error: { code: 'bad-request', message: '该 ACP Agent 未声明思考深度配置项。' } }
+            }
+          }
+
+          const snapshot = this.pureAcp.getModelsSnapshot(sessionId, this.agentInfo?.name)
+          const selectedCurrent = snapshot?.current ?? { provider: 'acp', model }
+          if (snapshot) {
+            this.events.onDownlink({
+              serverId: this.serverId,
+              channel: 'mux',
+              rpcId,
+              frame: {
+                type: 'session/projection',
+                sessionId,
+                key: 'modelSelection',
+                value: { next: snapshot.current },
+              },
+            })
+          }
+          return {
+            ok: true,
+            value: {
+              selected: selectedCurrent,
+              current: selectedCurrent,
+              ...(snapshot ? { models: snapshot } : {}),
+            },
+          }
         }
         case 'session.prompt':
           return await this.runPureAcpPrompt(p, rpcId)
@@ -408,7 +587,7 @@ export class AcpNodeConnection {
     const ensureTurnStarted = (): void => {
       if (turnStartedEmitted) return
       turnStartedEmitted = true
-      const { turnStart, userMessage } = this.pureAcp.beginTurn(sessionId, rawContent)
+      const { turnStart, userMessage } = this.pureAcp.beginTurn(sessionId, rawContent, rpcId)
       this.emitPureAcpSessionStatus(rpcId, sessionId, true)
       this.emitPureAcpMuxEvent(rpcId, sessionId, turnStart.event)
       this.emitPureAcpMuxEvent(rpcId, sessionId, userMessage.event)

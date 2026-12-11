@@ -9,9 +9,11 @@ interface V2SessionController {
   selectModel(request: Record<string, unknown>): Promise<unknown>
   modelCatalog(): Promise<{
     default: { provider: string; model: string }
+    routableProviders?: unknown[]
     groups: unknown[]
     failures?: unknown[]
   }>
+  projections?(request: { sessionId: string }, signal: AbortSignal): Promise<{ values?: Record<string, unknown> } | null>
   rename(request: Record<string, unknown>): Promise<unknown>
   fork(request: Record<string, unknown>): Promise<{ sessionId: string }>
   prompt(request: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
@@ -54,6 +56,26 @@ async function wrapRpc<T>(fn: () => Promise<T>): Promise<{ result: RpcResult<T> 
     return {
       result: { ok: false, error: { code, message } } as unknown as RpcResult<T>,
     }
+  }
+}
+
+function extractProjectedModelSelection(
+  value: unknown,
+): { provider: string; model: string; reasoningEffort?: string } | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const record = value as Record<string, unknown>
+  const candidate = (record['next'] ?? record['lastUsed'] ?? record) as {
+    provider?: unknown
+    model?: unknown
+    reasoningEffort?: unknown
+  }
+  if (typeof candidate?.provider !== 'string' || !candidate.provider || typeof candidate?.model !== 'string' || !candidate.model) {
+    return undefined
+  }
+  return {
+    provider: candidate.provider,
+    model: candidate.model,
+    ...(typeof candidate.reasoningEffort === 'string' && candidate.reasoningEffort ? { reasoningEffort: candidate.reasoningEffort } : {}),
   }
 }
 
@@ -120,12 +142,15 @@ export function createV2ApiProxyShim(ctx: Context): ApiProxy {
       const controller = sc()
       if (!controller) throw new Error('sessionController not mounted')
       const sig = signal ?? new AbortController().signal
-      const [catalog, st] = await Promise.all([
+      const [catalog, st, proj] = await Promise.all([
         controller.modelCatalog(),
         controller.state({ sessionId: req.payload.sessionId }, sig).catch(() => undefined),
+        controller.projections?.({ sessionId: req.payload.sessionId }, sig).catch(() => undefined),
       ])
-      const current = (st?.['model'] as { provider: string; model: string } | undefined) ?? catalog.default
+      const projected = extractProjectedModelSelection(proj?.values?.['modelSelection'])
+      const current = projected ?? (st?.['model'] as { provider: string; model: string; reasoningEffort?: string } | undefined) ?? catalog.default
       return {
+        routable: Array.isArray(catalog.routableProviders) ? catalog.routableProviders.length > 0 : true,
         current,
         groups: catalog.groups ?? [],
         failures: catalog.failures ?? [],

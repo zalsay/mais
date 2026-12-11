@@ -1,7 +1,104 @@
 import type { HubDownlinkEvent } from '@dsh-hub/protocol'
-import type { ChatTimelineNode, HubSessionView, ToolCallEntry } from '../types.js'
+import type { ChatTimelineNode, HubSessionView, SessionModelsSnapshot, ToolCallEntry } from '../types.js'
 
 export type AcpSessionNotification = Extract<HubDownlinkEvent, { channel: 'acp' }>['notification']
+
+interface AcpSelectOption {
+  readonly value: string
+  readonly name: string
+  readonly description?: string | null
+}
+
+interface AcpSelectGroup {
+  readonly group: string
+  readonly name: string
+  readonly options: ReadonlyArray<AcpSelectOption>
+}
+
+interface AcpSelectConfigOption {
+  readonly type: 'select'
+  readonly id: string
+  readonly name?: string
+  readonly category?: string | null
+  readonly currentValue?: string
+  readonly options: ReadonlyArray<AcpSelectOption | AcpSelectGroup>
+}
+
+function isAcpSelectGroup(item: AcpSelectOption | AcpSelectGroup): item is AcpSelectGroup {
+  return Boolean(item && typeof item === 'object' && 'options' in item && Array.isArray(item.options))
+}
+
+function flattenAcpSelectOptions(option?: AcpSelectConfigOption): AcpSelectOption[] {
+  if (!option || !Array.isArray(option.options)) return []
+  const flat: AcpSelectOption[] = []
+  for (const item of option.options) {
+    if (isAcpSelectGroup(item)) flat.push(...item.options)
+    else flat.push(item)
+  }
+  return flat
+}
+
+export function parseAcpConfigOptionsToModels(
+  configOptions: unknown,
+  fallbackGroupName = 'ACP',
+): SessionModelsSnapshot | undefined {
+  if (!Array.isArray(configOptions)) return undefined
+  const selects = configOptions.filter(
+    (opt): opt is AcpSelectConfigOption => Boolean(opt && typeof opt === 'object' && (opt as { type?: unknown }).type === 'select'),
+  )
+  const modelOpt = selects.find(opt => opt.category === 'model') ?? selects.find(opt => opt.id === 'model')
+  if (!modelOpt || !Array.isArray(modelOpt.options) || modelOpt.options.length === 0) return undefined
+
+  const thoughtOpt = selects.find(opt => opt.category === 'thought_level')
+    ?? selects.find(opt => opt.id === 'thought_level' || opt.id === 'reasoning_effort' || opt.id === 'reasoningEffort')
+
+  const efforts = flattenAcpSelectOptions(thoughtOpt).map(opt => ({
+    id: opt.value,
+    name: opt.name?.trim() || opt.value,
+  }))
+  const reasoning = {
+    efforts,
+    ...(thoughtOpt?.currentValue ? { defaultEffort: thoughtOpt.currentValue } : {}),
+  }
+
+  const mapModel = (opt: AcpSelectOption) => ({
+    id: opt.value,
+    name: opt.name?.trim() || opt.value,
+    ...(opt.description ? { description: opt.description } : {}),
+    reasoning,
+  })
+
+  const hasGroups = modelOpt.options.some(isAcpSelectGroup)
+  const groups = hasGroups
+    ? modelOpt.options
+        .filter(isAcpSelectGroup)
+        .filter(group => group.options.length > 0)
+        .map(group => ({
+          id: group.group,
+          name: group.name?.trim() || group.group,
+          models: group.options.map(mapModel),
+        }))
+    : [{
+        id: 'acp',
+        name: fallbackGroupName.trim() || modelOpt.name?.trim() || 'ACP',
+        models: (modelOpt.options as AcpSelectOption[]).map(mapModel),
+      }]
+
+  if (groups.length === 0 || groups.every(g => g.models.length === 0)) return undefined
+
+  const currentModel = modelOpt.currentValue || groups[0]!.models[0]!.id
+  const currentProvider = groups.find(g => g.models.some(m => m.id === currentModel))?.id ?? groups[0]!.id
+
+  return {
+    routable: true,
+    current: {
+      provider: currentProvider,
+      model: currentModel,
+      ...(thoughtOpt?.currentValue ? { reasoningEffort: thoughtOpt.currentValue } : {}),
+    },
+    groups,
+  }
+}
 
 function extractAcpText(block: unknown): string {
   if (!block || typeof block !== 'object') return ''
@@ -72,6 +169,8 @@ export function applyAcpSessionUpdate(
   const nextMessages = [...session.messages]
   let nextTodos = session.todos
   let nextTitle = session.title
+  let nextModels = session.models
+  let nextModelLabel = session.modelLabel
   let nextRunning = session.running
   let nextStepLabel = session.stepLabel
 
@@ -215,6 +314,15 @@ export function applyAcpSessionUpdate(
       }
       break
     }
+    case 'config_option_update': {
+      const fallbackGroup = session.models?.groups[0]?.name || session.serverName || 'ACP'
+      const parsed = parseAcpConfigOptionsToModels(update['configOptions'], fallbackGroup)
+      if (parsed) {
+        nextModels = parsed
+        nextModelLabel = parsed.current.model
+      }
+      break
+    }
     default:
       break
   }
@@ -231,6 +339,8 @@ export function applyAcpSessionUpdate(
   return {
     ...session,
     title: nextTitle,
+    models: nextModels,
+    modelLabel: nextModelLabel,
     blank: false,
     running: nextRunning,
     statusCategory,
