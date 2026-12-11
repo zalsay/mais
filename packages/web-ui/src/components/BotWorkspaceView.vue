@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ReasoningEffort } from '@dsh-hub/protocol'
-import { formatModelSwitchError, normalizeReasoningEffort, resolveSessionModelEfforts } from '../utils/reasoningEffort.js'
+import { formatModelSwitchError, formatReasoningEffortLabel, isReasoningEffort, normalizeReasoningEffort, resolveSessionModelEfforts } from '../utils/reasoningEffort.js'
 import { useHubStore } from '../stores/hubStore.js'
 import type { BotGoalState, HubSessionView, QueuedMessageItem, SessionStatusCategory, ToolCallEntry } from '../types.js'
 import { botAccentStyle, botStatusDotStyle, botTextColorStyle, effectiveBotColor, nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
@@ -393,6 +393,79 @@ const joinedBotEffortControls = computed(() =>
 const joinedBotReasoningEffort = computed<string>(() =>
   joinedBotEffortControls.value.value,
 )
+
+const nativeMainEffectiveSelection = computed(() =>
+  store.nativeChat.modelDetails?.current ?? store.nativeChat.modelDetails?.default ?? null,
+)
+
+const nativeMainModelOptions = computed<StudioSelectOption[]>(() =>
+  (store.nativeChat.modelDetails?.models ?? []).map(m => ({
+    value: `${m.provider}::${m.model}`,
+    label: m.label,
+  })),
+)
+
+const nativeMainModelDisplayOptions = computed<StudioSelectOption[]>(() =>
+  nativeMainModelOptions.value.length > 0
+    ? nativeMainModelOptions.value
+    : [{
+        value: '',
+        label: store.nativeChat.modelPending ? '正在加载模型…' : '暂无可用模型',
+        disabled: true,
+      }],
+)
+
+const nativeMainCurrentModelValue = computed(() => {
+  const sel = nativeMainEffectiveSelection.value
+  return sel?.provider && sel?.model ? `${sel.provider}::${sel.model}` : ''
+})
+
+const nativeMainEffortControls = computed(() => {
+  const sel = nativeMainEffectiveSelection.value
+  const entry = sel
+    ? store.nativeChat.modelDetails?.models.find(m => m.provider === sel.provider && m.model === sel.model)
+    : undefined
+  const rawEfforts = entry?.reasoning?.efforts
+  if (!rawEfforts || rawEfforts.length === 0) {
+    return {
+      efforts: [] as Array<{ readonly id: string; readonly name: string }>,
+      value: '',
+      sliderAvailable: false,
+    }
+  }
+  const efforts = rawEfforts.map(({ id, name }) => ({
+    id,
+    name: id === 'off'
+      ? '关闭'
+      : id === 'max'
+        ? '最高'
+        : isReasoningEffort(id)
+          ? formatReasoningEffortLabel(id)
+          : (name || id),
+  }))
+  const hasId = (candidate: string | undefined): candidate is string =>
+    typeof candidate === 'string' && efforts.some(e => e.id === candidate)
+  const value = hasId(sel?.reasoningEffort)
+    ? sel.reasoningEffort
+    : hasId(entry?.reasoning?.defaultEffort)
+      ? entry.reasoning.defaultEffort
+      : efforts[0]!.id
+  return {
+    efforts,
+    value,
+    sliderAvailable: efforts.length > 1,
+  }
+})
+
+const nativeMainModelError = computed(() =>
+  modelError.value || store.nativeChat.modelError || '',
+)
+
+function ensureNativeMainModels(): void {
+  if (nativeMainChat.value && mainDefaultModelEndpoint.value && !store.nativeChat.modelDetails && !store.nativeChat.modelPending) {
+    void store.nativeChat.loadModels()
+  }
+}
 
 function ensureJoinedBotModels(): void {
   const bot = activeJoinedBot.value
@@ -974,6 +1047,39 @@ async function changeJoinedBotReasoningEffort(effort: string): Promise<void> {
   }
 }
 
+async function changeNativeMainModel(nextValue: string): Promise<void> {
+  const sep = nextValue.indexOf('::')
+  if (sep <= 0) return
+  const provider = nextValue.slice(0, sep)
+  const model = nextValue.slice(sep + 2)
+  if (!provider || !model) return
+  modelError.value = ''
+  try {
+    await store.nativeChat.updateModel('session-model', { provider, model })
+  } catch (err) {
+    modelError.value = formatModelSwitchError(err)
+  }
+}
+
+async function changeNativeMainReasoningEffort(effort: string): Promise<void> {
+  const sel = nativeMainEffectiveSelection.value
+  let provider = sel?.provider ?? ''
+  let model = sel?.model ?? ''
+  if (!provider || !model) {
+    const first = nativeMainModelOptions.value[0]?.value ?? ''
+    const sep = first.indexOf('::')
+    if (sep <= 0) return
+    provider = first.slice(0, sep)
+    model = first.slice(sep + 2)
+  }
+  modelError.value = ''
+  try {
+    await store.nativeChat.updateModel('session-model', { provider, model, reasoningEffort: effort })
+  } catch (err) {
+    modelError.value = formatModelSwitchError(err)
+  }
+}
+
 function mentionAppearance(
   mention: string,
   sessionTarget?: { readonly serverId: string; readonly sessionId: string },
@@ -1018,6 +1124,12 @@ watch(() => store.hubConnected, (connected) => {
 watch([detailsOpen, selectedBotKey], ([open, key]) => {
   if (open && key === 'main' && store.currentUser) void store.refreshMaisBotModelConfig()
 })
+
+watch([() => selectedBotKey.value, mainDefaultModelEndpoint], ([key, endpoint]) => {
+  if (key === 'main' && endpoint && !store.nativeChat.modelDetails && !store.nativeChat.modelPending) {
+    void store.nativeChat.loadModels()
+  }
+}, { immediate: true })
 
 const swipeHandlers = createMobilePaneSwipeHandlers({
   side: 'left',
@@ -2013,6 +2125,57 @@ onBeforeUnmount(() => {
                     </template>
                   </StudioSelect>
                   <StudioSelect
+                    v-else-if="selectedBotKey === 'main' && nativeMainChat && mainDefaultModelEndpoint"
+                    key="desktop-native-main-model"
+                    aria-label="Mais Bot 模型选择"
+                    variant="icon"
+                    icon="auto_awesome"
+                    placement="top"
+                    align="right"
+                    menu-min-width-class="min-w-[17rem] max-w-[20rem]"
+                    trigger-class="dsb-model-btn"
+                    :model-value="nativeMainCurrentModelValue"
+                    :options="nativeMainModelDisplayOptions"
+                    :options-disabled="nativeMainModelOptions.length === 0 || store.nativeChat.modelPending"
+                    :slider-available="nativeMainEffortControls.sliderAvailable"
+                    :active-indicator="Boolean(nativeMainCurrentModelValue)"
+                    @click="ensureNativeMainModels"
+                    @update:model-value="changeNativeMainModel"
+                  >
+                    <template #slider="{ openModels, selectedLabel }">
+                      <ReasoningEffortSlider
+                        :model-value="nativeMainEffortControls.value"
+                        :efforts="nativeMainEffortControls.efforts"
+                        :model-label="selectedLabel"
+                        interactive-model
+                        :disabled="nativeMainModelOptions.length === 0 || store.nativeChat.modelPending"
+                        @open-models="openModels"
+                        @update:model-value="changeNativeMainReasoningEffort"
+                      />
+                      <p v-if="nativeMainModelError" class="mx-2 mb-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200">
+                        {{ nativeMainModelError }}
+                      </p>
+                    </template>
+                    <template #menu-actions>
+                      <button
+                        v-if="!store.nativeChat.modelPending"
+                        type="button"
+                        aria-label="刷新 Mais Bot 模型"
+                        title="刷新 Mais Bot 模型"
+                        class="mobile-tap inline-flex size-6 shrink-0 items-center justify-center rounded-md text-studio-muted hover:bg-studio-bg/60 hover:text-studio-ink"
+                        @mousedown.prevent
+                        @click.stop="store.nativeChat.loadModels()"
+                      >
+                        <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
+                      </button>
+                    </template>
+                    <template v-if="nativeMainModelError" #menu-header>
+                      <p class="mx-2 mb-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200">
+                        {{ nativeMainModelError }}
+                      </p>
+                    </template>
+                  </StudioSelect>
+                  <StudioSelect
                     v-else-if="activeJoinedBot"
                     key="desktop-joined-model"
                     aria-label="Bot 模型选择"
@@ -2129,6 +2292,52 @@ onBeforeUnmount(() => {
                     <template #menu-header>
                       <p v-if="mainModelStatus" role="status" class="px-2 pb-1.5 text-xs text-studio-muted">
                         {{ mainModelStatus }}
+                      </p>
+                    </template>
+                  </StudioSelect>
+                  <StudioSelect
+                    v-else-if="selectedBotKey === 'main' && nativeMainChat && mainDefaultModelEndpoint"
+                    key="mobile-native-main-model"
+                    aria-label="Mais Bot 模型选择"
+                    variant="icon"
+                    icon="auto_awesome"
+                    trigger-class="dsb-model-btn dsb-model-btn--mobile"
+                    :model-value="nativeMainCurrentModelValue"
+                    :options="nativeMainModelDisplayOptions"
+                    :options-disabled="nativeMainModelOptions.length === 0 || store.nativeChat.modelPending"
+                    :slider-available="nativeMainEffortControls.sliderAvailable"
+                    :active-indicator="Boolean(nativeMainCurrentModelValue)"
+                    @click="ensureNativeMainModels"
+                    @update:model-value="changeNativeMainModel"
+                  >
+                    <template #slider="{ openModels, selectedLabel }">
+                      <ReasoningEffortSlider
+                        :model-value="nativeMainEffortControls.value"
+                        :efforts="nativeMainEffortControls.efforts"
+                        :model-label="selectedLabel"
+                        interactive-model
+                        :disabled="nativeMainModelOptions.length === 0 || store.nativeChat.modelPending"
+                        @open-models="openModels"
+                        @update:model-value="changeNativeMainReasoningEffort"
+                      />
+                      <p v-if="nativeMainModelError" class="mx-2 mb-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200">
+                        {{ nativeMainModelError }}
+                      </p>
+                    </template>
+                    <template #menu-actions>
+                      <button
+                        v-if="!store.nativeChat.modelPending"
+                        type="button"
+                        aria-label="刷新 Mais Bot 模型"
+                        class="mobile-header-disc"
+                        @click.stop="store.nativeChat.loadModels()"
+                      >
+                        <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">refresh</span>
+                      </button>
+                    </template>
+                    <template v-if="nativeMainModelError" #menu-header>
+                      <p class="mx-2 mb-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200">
+                        {{ nativeMainModelError }}
                       </p>
                     </template>
                   </StudioSelect>
@@ -2387,7 +2596,7 @@ onBeforeUnmount(() => {
 
       <div class="bt-panel-body">
         <template v-if="selectedBotKey === 'main'">
-          <MaisBotDefaultModelCard v-if="mainDefaultModelEndpoint" :endpoint="mainDefaultModelEndpoint" />
+          <MaisBotDefaultModelCard v-if="mainDefaultModelEndpoint" :endpoint="mainDefaultModelEndpoint" :external-config="store.nativeChat.modelDetails" @updated="store.nativeChat.setModelDetails($event)" />
           <div v-else-if="legacyMainChat && (store.currentUser || store.maisBotModelConfig)" class="bt-panel-sec">
             <div class="bt-panel-label flex items-center justify-between">
               模型

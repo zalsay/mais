@@ -1,9 +1,9 @@
 import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
 import type { BotGoalState, QueuedMessageItem } from '../types.js'
 import {
-  fetchNativeChat, mergeNativeMessages, NativeChatError, parseNativeGoal, postNativeChat, readNativeChatEvents,
-  type NativeChatPage, type NativeMessage, type NativePendingApproval, type NativePendingQuestion,
-  type NativeQuestionAnswerEntry,
+  fetchNativeChat, mergeNativeMessages, NativeChatError, parseNativeGoal, postNativeChat, readNativeChatEvents, requestNativeModel,
+  type NativeChatPage, type NativeDefaultModelDetails, type NativeDefaultModelUpdate, type NativeMessage, type NativeModelTarget,
+  type NativePendingApproval, type NativePendingQuestion, type NativeQuestionAnswerEntry,
 } from '../api/maisNativeChat.js'
 
 const SESSION_EXPIRED = '主 Bot 登录已失效，请重新登录后再试。'
@@ -47,6 +47,9 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   })
   const syncNotice = ref<string>()
   const actionNotice = ref<string>()
+  const modelDetails = ref<NativeDefaultModelDetails>()
+  const modelPending = ref(false)
+  const modelError = ref<string>()
   let uncertainRequest: string | undefined
   let stream: AbortController | undefined
   let older: AbortController | undefined
@@ -54,6 +57,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   let respondAbort: AbortController | undefined
   let queueAbort: AbortController | undefined
   let goalAbort: AbortController | undefined
+  let modelAbort: AbortController | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   let retryCount = 0
   let extendedHistory = false
@@ -78,12 +82,17 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     queueAbort = undefined
     goalAbort?.abort()
     goalAbort = undefined
+    modelAbort?.abort()
+    modelAbort = undefined
     durable.value = []
     transient.value = null
     running.value = loaded.value = connected.value = hasMore.value = loadingOlder.value = false
     submitting.value = cancelling.value = responding.value = cancelRequested.value = false
     updatingQueueId.value = null
     updatingGoal.value = false
+    modelPending.value = false
+    modelDetails.value = undefined
+    modelError.value = undefined
     pendingQuestion.value = undefined
     pendingApproval.value = undefined
     goal.value = null
@@ -438,6 +447,53 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     return sendInteractionResponse('approval', appr.eventId, { outcome })
   }
 
+  function setModelDetails(details: NativeDefaultModelDetails): void {
+    modelDetails.value = details
+    modelError.value = undefined
+  }
+
+  async function loadModels(): Promise<void> {
+    const url = endpoint.value
+    if (!url || !isValid(url) || unauthorized || modelPending.value) return
+    const controller = modelAbort = new AbortController()
+    modelPending.value = true
+    modelError.value = undefined
+    try {
+      const result = await requestNativeModel(url, AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]))
+      if (modelAbort === controller && isValid(url)) modelDetails.value = result
+    } catch (error) {
+      if (modelAbort === controller && isValid(url) && !recordUnauthorized(error)) {
+        modelError.value = error instanceof Error ? error.message : String(error)
+      }
+    } finally {
+      if (modelAbort === controller) { modelAbort = undefined; modelPending.value = false }
+    }
+  }
+
+  async function updateModel(target: NativeModelTarget, selection: NativeDefaultModelUpdate): Promise<void> {
+    const url = endpoint.value
+    if (!url || !isValid(url) || unauthorized) return
+    modelAbort?.abort()
+    const controller = modelAbort = new AbortController()
+    modelPending.value = true
+    modelError.value = undefined
+    try {
+      const result = await requestNativeModel(
+        url,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+        { target, selection },
+      )
+      if (modelAbort === controller && isValid(url)) modelDetails.value = result
+    } catch (error) {
+      if (modelAbort === controller && isValid(url) && !recordUnauthorized(error)) {
+        modelError.value = error instanceof Error ? error.message : String(error)
+      }
+      throw error
+    } finally {
+      if (modelAbort === controller) { modelAbort = undefined; modelPending.value = false }
+    }
+  }
+
   const onVisible = () => { if (document.visibilityState === 'visible') reconnect() }
   const onOnline = () => reconnect()
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
@@ -451,5 +507,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   const canSubmit = computed(() => loaded.value && !submitting.value && !cancelling.value && !unauthorized)
   return { messages, running, loaded, connected, hasMore, loadingOlder, submitting, cancelling, responding,
     updatingQueueId, updatingGoal, cancelRequested, pendingQuestion, pendingApproval, goal, queue, syncNotice, actionNotice,
-    canSubmit, retryConnection, submit, cancel, updateQueueItem, updateGoal, respondQuestion, respondApproval, loadOlder }
+    modelDetails, modelPending, modelError, canSubmit,
+    retryConnection, submit, cancel, updateQueueItem, updateGoal, respondQuestion, respondApproval, loadOlder,
+    setModelDetails, loadModels, updateModel }
 }

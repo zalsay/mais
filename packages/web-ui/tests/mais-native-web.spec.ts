@@ -1,8 +1,10 @@
 import { readFile } from 'node:fs/promises'
 import { createPinia, disposePinia } from 'pinia'
+import { computed, effectScope } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fetchMaisNativeWeb, maisNativeWebEndpoint, parseMaisNativeWebPath } from '../src/api/maisNativeWeb.js'
 import { useHubStore } from '../src/stores/hubStore.js'
+import { useMaisNativeChat } from '../src/stores/maisNativeChat.js'
 
 const nativePath = '/mais-dsh/opaque-owner_1234/'
 const otherPath = '/mais-dsh/opaque-owner_5678/'
@@ -502,5 +504,60 @@ describe('Mais native Web access', () => {
       expect(botView).toContain('store.nodeAppearance(m.sessionTarget.serverId).botColor')
       expect(botView).toContain('botTextColorStyle')
     } finally { disposePinia(pinia) }
+  })
+
+  it('loads and updates native main Bot session-model details via useMaisNativeChat', async () => {
+    const initialDetails = {
+      default: { provider: 'sub', model: 'deepseek-v4.1-flash', reasoningEffort: 'medium' },
+      current: { provider: 'sub', model: 'gpt-6.2-sol', reasoningEffort: 'high' },
+      models: [
+        {
+          provider: 'sub',
+          model: 'deepseek-v4.1-flash',
+          label: 'Sub / DeepSeek Flash',
+          reasoning: { defaultEffort: 'medium', efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }] },
+        },
+        {
+          provider: 'sub',
+          model: 'gpt-6.2-sol',
+          label: 'Sub / GPT 6.2 Sol',
+          reasoning: { defaultEffort: 'high', efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] },
+        },
+      ],
+    }
+    const updatedDetails = {
+      ...initialDetails,
+      current: { provider: 'sub', model: 'deepseek-v4.1-flash', reasoningEffort: 'low' },
+    }
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url)
+      if (target.endsWith('/chat/default-model')) return Response.json(initialDetails)
+      if (target.endsWith('/chat/session-model') && init?.method === 'PUT') return Response.json(updatedDetails)
+      if (target.endsWith('/chat')) return Response.json({ messages: [], running: false, hasMore: false })
+      if (target.endsWith('/chat/events')) {
+        return new Response(null, { status: 200, headers: { 'content-type': 'application/x-ndjson' } })
+      }
+      throw new Error(`Unexpected fetch: ${target}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const scope = effectScope()
+    try {
+      const chat = scope.run(() => useMaisNativeChat(computed(() => `https://mais.test${nativePath}chat`), () => true))!
+      await chat.loadModels()
+      expect(chat.modelDetails.value).toEqual(initialDetails)
+
+      await chat.updateModel('session-model', { provider: 'sub', model: 'deepseek-v4.1-flash', reasoningEffort: 'low' })
+      expect(chat.modelDetails.value).toEqual(updatedDetails)
+      const putCall = fetchMock.mock.calls.find(([u, init]) => String(u).endsWith('/chat/session-model') && init?.method === 'PUT')
+      expect(putCall).toBeDefined()
+      expect(JSON.parse(String(putCall![1]?.body))).toEqual({
+        provider: 'sub',
+        model: 'deepseek-v4.1-flash',
+        reasoningEffort: 'low',
+      })
+    } finally {
+      scope.stop()
+    }
   })
 })

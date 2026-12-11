@@ -23,3 +23,14 @@ it('defaults sliderAvailable to undefined in StudioSelect so composer pickers sh
   expect(select).toContain('const hasSliderView = computed(() => Boolean(slots.slider) && props.sliderAvailable !== false)')
   expect(select).toContain('@keydown.esc.stop.prevent="closeMenu(true)"')
 })
+
+it('wires desktop and mobile composer icon model selectors for the native main Bot synced with the details card', async () => {
+  const view = await readFile(new URL('../src/components/BotWorkspaceView.vue', import.meta.url), 'utf8')
+  expect(view).toContain('key="desktop-native-main-model"')
+  expect(view).toContain('key="mobile-native-main-model"')
+  expect(view).toContain(':slider-available="nativeMainEffortControls.sliderAvailable"')
+  expect(view).toContain('@update:model-value="changeNativeMainModel"')
+  expect(view).toContain('@update:model-value="changeNativeMainReasoningEffort"')
+  expect(view).toContain(':external-config="store.nativeChat.modelDetails"')
+  expect(view).toContain('@updated="store.nativeChat.setModelDetails($event)"')
+})

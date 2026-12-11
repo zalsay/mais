@@ -5,7 +5,11 @@ import { formatReasoningEffortLabel, isReasoningEffort } from '../utils/reasonin
 import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import StudioSelect from './StudioSelect.vue'
 
-const props = defineProps<{ endpoint: string }>()
+const props = defineProps<{
+  endpoint: string
+  externalConfig?: NativeDefaultModelDetails
+}>()
+const emit = defineEmits<{ updated: [config: NativeDefaultModelDetails] }>()
 const config = ref<NativeDefaultModelDetails>()
 const pending = ref(false)
 const notice = ref('')
@@ -48,6 +52,7 @@ async function load(update?: { target: NativeModelTarget; selection: NativeDefau
     const result = await requestNativeModel(props.endpoint, ctrl.signal, update)
     if (!ctrl.signal.aborted) {
       config.value = result
+      emit('updated', result)
       if (update) notice.value = update.target === 'session-model'
         ? '当前会话已切换，下次回复生效。'
         : update.selection.reasoningEffort === undefined ? '默认模型已保存' : '默认思考深度已保存'
@@ -74,6 +79,10 @@ function selectEffort(row: ReturnType<typeof modelRow>, reasoningEffort: string 
     void load({ target: row.target, selection: { provider: selection.provider, model: selection.model, reasoningEffort } })
   }
 }
+
+watch(() => props.externalConfig, (next) => {
+  if (next && next !== config.value) config.value = next
+}, { immediate: true })
 
 watch(() => props.endpoint, () => {
   request?.abort()
