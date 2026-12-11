@@ -2037,7 +2037,7 @@ onBeforeUnmount(() => {
                         :efforts="joinedBotEffortControls.efforts"
                         :model-label="selectedLabel"
                         interactive-model
-                        :disabled="joinedBotModelOptions.length === 0 || isCurrentRunning"
+                        :disabled="joinedBotModelOptions.length === 0"
                         :accent-color="activeJoinedBot.botColor"
                         @open-models="openModels"
                         @update:model-value="changeJoinedBotReasoningEffort"
@@ -2154,7 +2154,7 @@ onBeforeUnmount(() => {
                         :efforts="joinedBotEffortControls.efforts"
                         :model-label="selectedLabel"
                         interactive-model
-                        :disabled="joinedBotModelOptions.length === 0 || isCurrentRunning"
+                        :disabled="joinedBotModelOptions.length === 0"
                         :accent-color="activeJoinedBot.botColor"
                         @open-models="openModels"
                         @update:model-value="changeJoinedBotReasoningEffort"
@@ -2455,7 +2455,7 @@ onBeforeUnmount(() => {
                   :model-value="joinedBotReasoningEffort"
                   :efforts="joinedBotEffortControls.efforts"
                   :accent-color="activeJoinedBot.botColor"
-                  :disabled="joinedBotModelOptions.length === 0 || isCurrentRunning"
+                  :disabled="joinedBotModelOptions.length === 0"
                   compact
                   @update:model-value="changeJoinedBotReasoningEffort"
                 />

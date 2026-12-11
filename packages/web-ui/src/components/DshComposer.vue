@@ -671,7 +671,7 @@ defineExpose({ focus: focusInput })
                 :efforts="effortControls.efforts"
                 :model-label="selectedLabel"
                 interactive-model
-                :disabled="running"
+                :disabled="modelOptions.length === 0"
                 :accent-color="accentColor"
                 @open-models="openModels"
                 @update:model-value="onEffortChange"

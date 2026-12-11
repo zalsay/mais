@@ -243,7 +243,9 @@ function onRangeChange(event: Event): void {
   }
 }
 
-.re-card--disabled {
+.re-card--disabled .re-track,
+.re-card--disabled .re-level,
+.re-card--disabled .re-head--inline {
   opacity: 0.55;
 }
 
