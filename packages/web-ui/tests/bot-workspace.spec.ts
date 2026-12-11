@@ -718,6 +718,21 @@ describe('isJoinedBotsListLoading', () => {
     expect(botView).toContain('<div class="bt-list" @scroll="closeSideMenu">')
     expect(botView).toMatch(/\.bt-row-dropdown--fixed\s*\{[\s\S]*position:\s*fixed;[\s\S]*z-index:\s*60;/)
   })
+
+  it('renders message timestamps before copy/edit buttons for both main and joined Bots', async () => {
+    const [botView, leftPanel] = await Promise.all([
+      readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8'),
+      readFile(resolve(process.cwd(), 'packages/web-ui/src/components/LeftCoordinatorPanel.vue'), 'utf8'),
+    ])
+    const timeMatches = botView.match(/class="bt-msg-time">\{\{ formatMessageTime\(m\.time\) \}\}/g) ?? []
+    expect(timeMatches).toHaveLength(4)
+    expect(botView).toMatch(/class="bt-urow-actions">[\s\S]*?bt-msg-time[\s\S]*?copyMessageText\(m\.id, m\.text\)/)
+    expect(botView).toMatch(/class="bt-msg-actions">[\s\S]*?bt-msg-time[\s\S]*?copyMessageText\(m\.id, m\.text\)/)
+    expect(botView).toMatch(/class="bt-msg-actions"\s*>[\s\S]*?bt-msg-time[\s\S]*?copyMessageText\(m\.id, m\.textParts\.join/)
+
+    const leftTimeMatches = leftPanel.match(/formatRecentMessageTime\(msg\.time\)/g) ?? []
+    expect(leftTimeMatches.length).toBeGreaterThanOrEqual(4)
+  })
 })
 
 describe('DSH per-session model projection & catalog effort resolution', () => {

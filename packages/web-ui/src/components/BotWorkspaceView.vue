@@ -5,7 +5,7 @@ import { formatModelSwitchError, formatReasoningEffortLabel, isReasoningEffort, 
 import { useHubStore } from '../stores/hubStore.js'
 import type { BotGoalState, HubSessionView, QueuedMessageItem, SessionStatusCategory, ToolCallEntry } from '../types.js'
 import { botAccentStyle, botStatusDotStyle, botTextColorStyle, effectiveBotColor, nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
-import { buildBotDisplayMessages, buildJoinedBotsList, formatCoordinatorThinkingLabel, isJoinedBotHistoryLoading, isJoinedBotsListLoading, resolveMentionAppearance, type JoinedBotItem } from '../utils/botWorkspace.js'
+import { buildBotDisplayMessages, buildJoinedBotsList, formatCoordinatorThinkingLabel, formatRecentMessageTime, isJoinedBotHistoryLoading, isJoinedBotsListLoading, resolveMentionAppearance, type JoinedBotItem } from '../utils/botWorkspace.js'
 import { createMobilePaneSwipeHandlers } from '../utils/mobileSwipe.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
 import BotIcon from './BotIcon.vue'
@@ -485,6 +485,10 @@ function insertQuickStartPrompt(prompt: string): void {
   plusMenuOpen.value = false
   draftText.value = prompt
   void nextTick(() => composerEl.value?.focus())
+}
+
+function formatMessageTime(ts?: number): string {
+  return formatRecentMessageTime(ts)
 }
 
 function statusText(status: SessionStatusCategory): string {
@@ -1665,28 +1669,31 @@ onBeforeUnmount(() => {
                         </span>
                         <span>{{ m.text }}</span>
                       </div>
-                      <div v-if="m.text.trim()" class="bt-urow-actions">
-                        <button
-                          type="button"
-                          class="bt-msg-action"
-                          :aria-label="copiedMessageKey === m.id ? '已复制' : '复制消息'"
-                          :title="copiedMessageKey === m.id ? '已复制' : '复制'"
-                          @click="copyMessageText(m.id, m.text)"
-                        >
-                          <span aria-hidden="true" class="material-symbols-outlined">
-                            {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          class="bt-msg-action"
-                          aria-label="编辑重发"
-                          title="编辑重发"
-                          :disabled="!canSendToCurrent"
-                          @click="startEditUserMessage(m.id, m.text)"
-                        >
-                          <span aria-hidden="true" class="material-symbols-outlined">edit</span>
-                        </button>
+                      <div v-if="m.text.trim() || formatMessageTime(m.time)" class="bt-urow-actions">
+                        <span v-if="formatMessageTime(m.time)" class="bt-msg-time">{{ formatMessageTime(m.time) }}</span>
+                        <template v-if="m.text.trim()">
+                          <button
+                            type="button"
+                            class="bt-msg-action"
+                            :aria-label="copiedMessageKey === m.id ? '已复制' : '复制消息'"
+                            :title="copiedMessageKey === m.id ? '已复制' : '复制'"
+                            @click="copyMessageText(m.id, m.text)"
+                          >
+                            <span aria-hidden="true" class="material-symbols-outlined">
+                              {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            class="bt-msg-action"
+                            aria-label="编辑重发"
+                            title="编辑重发"
+                            :disabled="!canSendToCurrent"
+                            @click="startEditUserMessage(m.id, m.text)"
+                          >
+                            <span aria-hidden="true" class="material-symbols-outlined">edit</span>
+                          </button>
+                        </template>
                       </div>
                     </template>
                   </div>
@@ -1726,6 +1733,7 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
                       <div v-if="!mainThinkingActive || m.id !== store.mainChatMessages.at(-1)?.id" class="bt-msg-actions">
+                        <span v-if="formatMessageTime(m.time)" class="bt-msg-time">{{ formatMessageTime(m.time) }}</span>
                         <button
                           type="button"
                           class="bt-msg-action"
@@ -1827,28 +1835,31 @@ onBeforeUnmount(() => {
                           </div>
                           <span v-if="m.text">{{ m.text }}</span>
                         </div>
-                        <div v-if="m.text.trim()" class="bt-urow-actions">
-                          <button
-                            type="button"
-                            class="bt-msg-action"
-                            :aria-label="copiedMessageKey === m.id ? '已复制' : '复制消息'"
-                            :title="copiedMessageKey === m.id ? '已复制' : '复制'"
-                            @click="copyMessageText(m.id, m.text)"
-                          >
-                            <span aria-hidden="true" class="material-symbols-outlined">
-                              {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            class="bt-msg-action"
-                            aria-label="编辑重发"
-                            title="编辑重发"
-                            :disabled="!canSendToCurrent"
-                            @click="startEditUserMessage(m.id, m.text)"
-                          >
-                            <span aria-hidden="true" class="material-symbols-outlined">edit</span>
-                          </button>
+                        <div v-if="m.text.trim() || formatMessageTime(m.time)" class="bt-urow-actions">
+                          <span v-if="formatMessageTime(m.time)" class="bt-msg-time">{{ formatMessageTime(m.time) }}</span>
+                          <template v-if="m.text.trim()">
+                            <button
+                              type="button"
+                              class="bt-msg-action"
+                              :aria-label="copiedMessageKey === m.id ? '已复制' : '复制消息'"
+                              :title="copiedMessageKey === m.id ? '已复制' : '复制'"
+                              @click="copyMessageText(m.id, m.text)"
+                            >
+                              <span aria-hidden="true" class="material-symbols-outlined">
+                                {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              class="bt-msg-action"
+                              aria-label="编辑重发"
+                              title="编辑重发"
+                              :disabled="!canSendToCurrent"
+                              @click="startEditUserMessage(m.id, m.text)"
+                            >
+                              <span aria-hidden="true" class="material-symbols-outlined">edit</span>
+                            </button>
+                          </template>
                         </div>
                       </template>
                     </div>
@@ -1922,6 +1933,7 @@ onBeforeUnmount(() => {
                           v-if="partIdx === m.textParts.length - 1 && !m.isStreaming"
                           class="bt-msg-actions"
                         >
+                          <span v-if="formatMessageTime(m.time)" class="bt-msg-time">{{ formatMessageTime(m.time) }}</span>
                           <button
                             type="button"
                             class="bt-msg-action"
@@ -3811,9 +3823,18 @@ onBeforeUnmount(() => {
 .bt-msg-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 2px;
   margin-top: 10px;
-  margin-left: -6px;
+}
+
+.bt-msg-time {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  color: var(--bt-ink-3);
+  margin-right: 4px;
+  user-select: none;
 }
 
 .bt-msg-action {

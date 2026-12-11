@@ -10,7 +10,7 @@ import MaisQueueDock from './MaisQueueDock.vue'
 import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import MaisNativeChatEntry from './MaisNativeChatEntry.vue'
 import StudioSelect from './StudioSelect.vue'
-import { formatCoordinatorThinkingLabel, resolveMentionAppearance } from '../utils/botWorkspace.js'
+import { formatCoordinatorThinkingLabel, formatRecentMessageTime, resolveMentionAppearance } from '../utils/botWorkspace.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
 import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
 import type { MaisBotJoinedSession } from '../api/hubClient.js'
@@ -616,27 +616,30 @@ defineExpose({
               </span>
               <span>{{ msg.text }}</span>
             </div>
-            <div v-if="msg.text.trim()" class="flex items-center gap-0.5 text-studio-muted">
-              <button
-                type="button"
-                class="inline-flex size-7 items-center justify-center rounded-md hover:bg-studio-panel hover:text-studio-ink transition-colors"
-                :aria-label="copiedUserId === msg.id ? '已复制' : '复制消息'"
-                :title="copiedUserId === msg.id ? '已复制' : '复制'"
-                @click="copyUserMessage(msg.id, msg.text)"
-              >
-                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">
-                  {{ copiedUserId === msg.id ? 'check' : 'content_copy' }}
-                </span>
-              </button>
-              <button
-                type="button"
-                class="inline-flex size-7 items-center justify-center rounded-md hover:bg-studio-panel hover:text-studio-ink transition-colors"
-                aria-label="编辑重发"
-                title="编辑重发"
-                @click="startEditUserMessage(msg.id, msg.text)"
-              >
-                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">edit</span>
-              </button>
+            <div v-if="msg.text.trim() || formatRecentMessageTime(msg.time)" class="flex items-center gap-0.5 text-studio-muted">
+              <span v-if="formatRecentMessageTime(msg.time)" class="font-mono text-[10px] text-studio-muted mr-1">{{ formatRecentMessageTime(msg.time) }}</span>
+              <template v-if="msg.text.trim()">
+                <button
+                  type="button"
+                  class="inline-flex size-7 items-center justify-center rounded-md hover:bg-studio-panel hover:text-studio-ink transition-colors"
+                  :aria-label="copiedUserId === msg.id ? '已复制' : '复制消息'"
+                  :title="copiedUserId === msg.id ? '已复制' : '复制'"
+                  @click="copyUserMessage(msg.id, msg.text)"
+                >
+                  <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">
+                    {{ copiedUserId === msg.id ? 'check' : 'content_copy' }}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex size-7 items-center justify-center rounded-md hover:bg-studio-panel hover:text-studio-ink transition-colors"
+                  aria-label="编辑重发"
+                  title="编辑重发"
+                  @click="startEditUserMessage(msg.id, msg.text)"
+                >
+                  <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">edit</span>
+                </button>
+              </template>
             </div>
           </template>
         </div>
@@ -691,6 +694,7 @@ defineExpose({
             v-if="!(msg.thinkingAgent && (msg.mentionState ?? 'thinking') === 'thinking') && msg.text.trim() && (!coordinatorThinkingActive || msg.id !== store.mainChatMessages.at(-1)?.id)"
             class="flex items-center gap-0.5 pl-[25px] text-studio-muted"
           >
+            <span v-if="formatRecentMessageTime(msg.time)" class="font-mono text-[10px] text-studio-muted mr-1">{{ formatRecentMessageTime(msg.time) }}</span>
             <button
               type="button"
               class="inline-flex size-7 items-center justify-center rounded-md hover:bg-studio-panel hover:text-studio-ink transition-colors"
