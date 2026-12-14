@@ -49,6 +49,8 @@ export type NativeQuestionItem = {
 export type NativePendingQuestion = {
   id: string
   eventId: string
+  callId?: string
+  state?: 'open' | 'continued'
   questions: NativeQuestionItem[]
 }
 
@@ -118,6 +120,7 @@ const respondBodySchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('question'),
     eventId: eventIdSchema,
+    callId: z.string().min(1).max(160).optional(),
     cancelled: z.literal(true).optional(),
     answers: z.array(z.strictObject({
       id: z.string().min(1).max(160),
@@ -171,9 +174,8 @@ export function projectNativeMessage(record: unknown): NativeChatMessage | undef
   return undefined
 }
 
-function projectNativeQuestion(eventId: string, request: Record<string, unknown> | undefined): NativePendingQuestion | undefined {
-  const rawQuestions = request?.questions
-  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return undefined
+function projectNativeQuestionItems(rawQuestions: unknown): NativeQuestionItem[] {
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return []
   const questions: NativeQuestionItem[] = []
   for (const raw of rawQuestions) {
     const q = object(raw)
@@ -202,7 +204,40 @@ function projectNativeQuestion(eventId: string, request: Record<string, unknown>
       ...(intent ? { intent } : {}),
     })
   }
-  return questions.length > 0 ? { id: eventId, eventId, questions } : undefined
+  return questions
+}
+
+function projectNativeQuestion(eventId: string, request: Record<string, unknown> | undefined): NativePendingQuestion | undefined {
+  const questions = projectNativeQuestionItems(request?.questions)
+  if (questions.length === 0) return undefined
+  const wait = object(request?.wait)
+  const callId = typeof wait?.callId === 'string' && wait.callId ? wait.callId : undefined
+  return {
+    id: eventId,
+    eventId,
+    ...(callId ? { callId, state: 'open' as const } : {}),
+    questions,
+  }
+}
+
+function projectNativeUserQuestionsProjection(projectionValue: unknown): NativePendingQuestion | undefined {
+  const projObj = object(projectionValue)
+  const active = projObj?.active
+  if (!Array.isArray(active) || active.length === 0) return undefined
+  for (let i = active.length - 1; i >= 0; i--) {
+    const item = object(active[i])
+    const callId = typeof item?.callId === 'string' && item.callId ? item.callId : undefined
+    const questions = projectNativeQuestionItems(item?.questions)
+    if (!callId || questions.length === 0) continue
+    return {
+      id: callId,
+      eventId: callId,
+      callId,
+      state: item?.state === 'continued' ? 'continued' : 'open',
+      questions,
+    }
+  }
+  return undefined
 }
 
 function projectNativeApproval(eventId: string, request: Record<string, unknown> | undefined): NativePendingApproval | undefined {
@@ -664,13 +699,11 @@ export function registerNativeChatRoutes(
       return reply.code(400).send({ error: 'invalid_interaction_response', message: '提交的确认内容格式无效。' })
     }
     const { eventId, kind } = parsed.data
-    const entry = pendingByOwner.get(target.owner)?.get(eventId)
-    if (!entry || entry.sessionId !== target.runtime.sessionId || entry.kind !== kind || entry.deliveries.size === 0) {
-      return reply.code(409).send({ error: 'pending_interaction_not_found', message: '该请求已失效或已处理，请刷新重试。' })
-    }
     if (parsed.data.kind === 'question' && !parsed.data.cancelled && !parsed.data.answers) {
       return reply.code(400).send({ error: 'invalid_interaction_response', message: '请至少选择一个选项或输入回答。' })
     }
+    const entry = pendingByOwner.get(target.owner)?.get(eventId)
+    const liveValid = entry && entry.sessionId === target.runtime.sessionId && entry.kind === kind && entry.deliveries.size > 0
     const outcome = parsed.data.kind === 'approval'
       ? { kind: 'result', value: parsed.data.outcome }
       : parsed.data.cancelled
@@ -678,19 +711,37 @@ export function registerNativeChatRoutes(
         : { kind: 'result', value: { answers: parsed.data.answers ?? [] } }
 
     try {
-      const clientIds = [...entry.deliveries.values()]
       let lastError: unknown
-      for (const clientId of clientIds) {
-        try {
-          await target.client.callDirect('$events/result', {
-            clientId,
-            eventId,
-            outcome,
-          }, AbortSignal.timeout(12_000))
-          return reply.code(202).send({ accepted: true })
-        } catch (err) {
-          lastError = err
+      if (liveValid) {
+        const clientIds = [...entry.deliveries.values()]
+        for (const clientId of clientIds) {
+          try {
+            await target.client.callDirect('$events/result', {
+              clientId,
+              eventId,
+              outcome,
+            }, AbortSignal.timeout(12_000))
+            return reply.code(202).send({ accepted: true })
+          } catch (err) {
+            lastError = err
+          }
         }
+      }
+      if (parsed.data.kind === 'question' && !parsed.data.cancelled && parsed.data.answers) {
+        const fallbackCallId = parsed.data.callId
+          ?? (entry?.kind === 'question' ? entry.payload.callId : undefined)
+          ?? (!entry ? eventId : undefined)
+        if (fallbackCallId) {
+          const accepted = await target.client.callDirect<boolean>('userQuestions/answer', {
+            agentId: target.runtime.sessionId,
+            callId: fallbackCallId,
+            answer: { answers: parsed.data.answers },
+          }, AbortSignal.timeout(12_000))
+          if (accepted) return reply.code(202).send({ accepted: true })
+        }
+      }
+      if (!liveValid) {
+        return reply.code(409).send({ error: 'pending_interaction_not_found', message: '该请求已失效或已处理，请刷新重试。' })
       }
       if (lastError) return unavailable(reply)
       return unavailable(reply)
@@ -721,6 +772,8 @@ export function registerNativeChatRoutes(
     let partial: { attemptId: string; seq: number; time: number; text: string } | undefined
     let eventsClientId: string | undefined
     let bufferedQuestion: NativePendingQuestion | undefined
+    let activeWaterfallQuestion: NativePendingQuestion | undefined
+    let latestProjectedQuestionId: string | undefined
     let bufferedApproval: NativePendingApproval | undefined
     let latestQueue: NativeQueueItem[] = []
     let latestGoal: NativeGoalState | null = null
@@ -790,6 +843,11 @@ export function registerNativeChatRoutes(
       running = state.running === true
       latestQueue = projectNativeQueue(state.queue)
       latestGoal = projectNativeGoal(projections?.values?.goal, liveGoal)
+      const projectedQ = projectNativeUserQuestionsProjection(projections?.values?.userQuestions)
+      if (projectedQ) {
+        bufferedQuestion = projectedQ
+        latestProjectedQuestionId = projectedQ.eventId
+      }
       const wsBase = runtime.baseUrl.replace(/^http/, 'ws')
       socket = new WebSocket(`${wsBase}/api/remote.mux?interactions=answer`, {
         headers: cookie ? { cookie } : {},
@@ -845,6 +903,27 @@ export function registerNativeChatRoutes(
             if (!value || value.type !== 'projection' || !Array.isArray(value.changes)) return
             for (const rawChange of value.changes) {
               const change = object(rawChange)
+              if (change?.key === 'userQuestions') {
+                const nextQ = projectNativeUserQuestionsProjection('val' in change ? change.val : change.value)
+                if (nextQ) {
+                  const hasSameOpenWaterfall = Boolean(
+                    activeWaterfallQuestion?.callId
+                    && activeWaterfallQuestion.callId === nextQ.callId
+                    && nextQ.state === 'open',
+                  )
+                  if (!hasSameOpenWaterfall && (nextQ.state === 'continued' || latestProjectedQuestionId !== nextQ.eventId)) {
+                    latestProjectedQuestionId = nextQ.eventId
+                    if (sawSnapshot) emit({ type: 'question/requested', question: nextQ })
+                    else bufferedQuestion = nextQ
+                  }
+                } else if (latestProjectedQuestionId) {
+                  const resolvedId = latestProjectedQuestionId
+                  latestProjectedQuestionId = undefined
+                  if (bufferedQuestion?.eventId === resolvedId) bufferedQuestion = undefined
+                  if (sawSnapshot) emit({ type: 'question/resolved', eventId: resolvedId })
+                }
+                continue
+              }
               if (change?.key !== 'goal') continue
               const nextGoal = projectNativeGoal('val' in change ? change.val : change.value)
               if (nextGoal && latestGoal && nextGoal.id === latestGoal.id && nextGoal.revision === latestGoal.revision && !nextGoal.activation && latestGoal.activation) {
@@ -870,6 +949,7 @@ export function registerNativeChatRoutes(
               if (value.event === 'user-questions/request') {
                 const question = projectNativeQuestion(value.eventId, reqPayload)
                 if (!question) return
+                activeWaterfallQuestion = question
                 recordPendingDelivery(owner, connId, eventsClientId, {
                   kind: 'question',
                   eventId: value.eventId,
@@ -897,6 +977,7 @@ export function registerNativeChatRoutes(
               const resolvedKind = existing?.kind
               removePendingDelivery(owner, connId, value.eventId)
               if (bufferedQuestion?.eventId === value.eventId) bufferedQuestion = undefined
+              if (activeWaterfallQuestion?.eventId === value.eventId) activeWaterfallQuestion = undefined
               if (bufferedApproval?.eventId === value.eventId) bufferedApproval = undefined
               if (sawSnapshot) {
                 if (resolvedKind === 'approval') emit({ type: 'approval/resolved', eventId: value.eventId })

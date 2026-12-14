@@ -26,6 +26,7 @@ import { maisNativeChatEndpoint, parseNativeGoal } from '../api/maisNativeChat.j
 import { useMaisNativeChat } from './maisNativeChat.js'
 import type {
   AgentPresetItem,
+  AskQuestionItem,
   BackgroundJobItem,
   BotGoalState,
   ChatAttachmentItem,
@@ -113,6 +114,91 @@ function projectModelSelection(val: unknown): { provider: string; model: string;
     model: candidate.model,
     ...(typeof candidate.reasoningEffort === 'string' && candidate.reasoningEffort ? { reasoningEffort: candidate.reasoningEffort } : {}),
   }
+}
+
+function projectPendingQuestion(
+  val: unknown,
+  sessionId: string,
+): PendingQuestion | undefined {
+  if (!val || typeof val !== 'object') return undefined
+  const active = (val as { active?: unknown }).active
+  if (!Array.isArray(active) || active.length === 0) return undefined
+  for (let i = active.length - 1; i >= 0; i--) {
+    const entry = active[i] as { callId?: unknown; state?: unknown; questions?: unknown } | undefined
+    if (!entry || typeof entry !== 'object') continue
+    const callId = typeof entry.callId === 'string' && entry.callId ? entry.callId : undefined
+    const questions = Array.isArray(entry.questions) ? (entry.questions as AskQuestionItem[]) : []
+    if (!callId || questions.length === 0) continue
+    return {
+      callId,
+      sessionId,
+      state: entry.state === 'continued' ? 'continued' : 'open',
+      questions,
+    }
+  }
+  return undefined
+}
+
+function mergeProjectedQuestion(
+  existing: PendingQuestion | undefined,
+  val: unknown,
+  sessionId: string,
+): PendingQuestion | undefined {
+  const projected = projectPendingQuestion(val, sessionId)
+  if (!projected) {
+    // Only clear an existing question tracked by projection/callId when the active list becomes empty;
+    // leave legacy live RPC questions without callId intact.
+    return existing && !existing.callId ? existing : undefined
+  }
+  const sameCall = existing?.callId && existing.callId === projected.callId
+  return {
+    ...projected,
+    ...(sameCall && existing.rpcId && projected.state === 'open' ? { rpcId: existing.rpcId } : {}),
+  }
+}
+
+function formatQuestionReplyText(
+  questions: ReadonlyArray<AskQuestionItem> | undefined,
+  rawAnswers: unknown,
+): {
+  text: string
+  items: NonNullable<ChatTimelineNode['questionReply']>['items']
+} | undefined {
+  if (!Array.isArray(rawAnswers)) return undefined
+  const byId = new Map<string, { selected: string[]; custom?: string }>()
+  for (const raw of rawAnswers) {
+    if (!raw || typeof raw !== 'object') continue
+    const item = raw as { id?: unknown; selected?: unknown; custom?: unknown }
+    if (typeof item.id !== 'string' || !item.id) continue
+    const selected = Array.isArray(item.selected)
+      ? item.selected.filter((s): s is string => typeof s === 'string')
+      : []
+    const custom = typeof item.custom === 'string' && item.custom.trim() ? item.custom.trim() : undefined
+    byId.set(item.id, { selected, ...(custom ? { custom } : {}) })
+  }
+  const items: Array<NonNullable<ChatTimelineNode['questionReply']>['items'][number]> = []
+  const lines: string[] = []
+  const orderedQuestions: ReadonlyArray<{ readonly id: string; readonly question: string; readonly header?: string }> = questions && questions.length > 0
+    ? questions
+    : [...byId.keys()].map(id => ({ id, question: id }))
+  for (const q of orderedQuestions) {
+    const entry = byId.get(q.id)
+    const answers = [
+      ...(entry?.selected ?? []),
+      ...(entry?.custom ? [entry.custom] : []),
+    ]
+    const skipped = answers.length === 0
+    items.push({
+      id: q.id,
+      ...(q.header ? { header: q.header } : {}),
+      question: q.question,
+      answers,
+      ...(skipped ? { skipped: true } : {}),
+    })
+    lines.push(`${q.question}：${skipped ? '已跳过' : answers.join('、')}`)
+  }
+  if (items.length === 0) return undefined
+  return { text: lines.join('\n'), items }
 }
 
 function mergeProjectedModels(
@@ -216,6 +302,7 @@ export function foldRawEventsToTimeline(
   let goal: BotGoalState | null | undefined
   let modelSelection: { provider: string; model: string; reasoningEffort?: string } | undefined
   let activeAssistant: ChatTimelineNode | undefined
+  const askedQuestionsByCallId = new Map<string, ReadonlyArray<AskQuestionItem>>()
 
   const ensureAssistant = (seq: number, time: number): ChatTimelineNode => {
     if (!activeAssistant) {
@@ -247,7 +334,7 @@ export function foldRawEventsToTimeline(
       activeAssistant = undefined
       const text = extractTextFromBlocks(event.data['content'])
       const attachments = extractAttachmentsFromBlocks(event.data['content'])
-      const source = event.data['source'] as { kind?: string } | undefined
+      const source = event.data['source'] as { kind?: string; callId?: string; outcome?: string } | undefined
       if (source?.kind === 'user' && (text || attachments.length > 0)) {
         messages.push({
           id: `usr-${event.seq}`,
@@ -257,6 +344,38 @@ export function foldRawEventsToTimeline(
           text,
           ...(attachments.length > 0 ? { attachments } : {}),
         })
+      } else if (source?.kind === 'user-question-reply') {
+        let parsedPayload: { kind?: unknown; answers?: unknown } | undefined
+        try {
+          parsedPayload = JSON.parse(text) as { kind?: unknown; answers?: unknown }
+        } catch {
+          parsedPayload = undefined
+        }
+        const cid = typeof source.callId === 'string' ? source.callId : undefined
+        const formatted = parsedPayload?.kind === 'answer_to_pending_question'
+          ? formatQuestionReplyText(cid ? askedQuestionsByCallId.get(cid) : undefined, parsedPayload.answers)
+          : undefined
+        if (formatted) {
+          messages.push({
+            id: `usr-${event.seq}`,
+            seq: event.seq,
+            role: 'user',
+            time: event.time,
+            text: formatted.text,
+            questionReply: {
+              ...(cid ? { callId: cid } : {}),
+              items: formatted.items,
+            },
+          })
+        } else if (text.trim()) {
+          messages.push({
+            id: `usr-${event.seq}`,
+            seq: event.seq,
+            role: 'user',
+            time: event.time,
+            text,
+          })
+        }
       }
     } else if (event.type === 'assistant/chunk') {
       const chunk = event.data['chunk'] as { type?: string; text?: string } | undefined
@@ -294,6 +413,14 @@ export function foldRawEventsToTimeline(
         messages[messages.length - 1] = activeAssistant
       }
     } else if (event.type === 'tool/call') {
+      if (event.data['name'] === 'ask_user_question' && typeof event.data['callId'] === 'string') {
+        try {
+          const parsedArgs = JSON.parse(String(event.data['arguments'] ?? '{}')) as { questions?: unknown }
+          if (Array.isArray(parsedArgs.questions)) {
+            askedQuestionsByCallId.set(event.data['callId'], parsedArgs.questions as AskQuestionItem[])
+          }
+        } catch { /* ignore malformed arguments */ }
+      }
       const target = ensureAssistant(event.seq, event.time)
       const toolCalls = [
         ...(target.toolCalls ?? []),
@@ -854,16 +981,19 @@ export const useHubStore = defineStore('hub', () => {
     const existing = sessionsMap.value.get(k)
     const node = nodes.value.find(n => n.serverId === s.serverId)
     const isPureAcp = node !== undefined && node.dshCapabilities === undefined
-    const statusCategory = deriveStatusCategory({
-      running: s.running,
-      pendingApproval: existing?.pendingApproval,
-      pendingQuestion: existing?.pendingQuestion,
-      lastError: existing?.lastError,
-    })
     const projValues = (s.projections as { values?: Record<string, unknown> } | undefined)?.values
     const projGoal = projValues && 'goal' in projValues ? parseNativeGoal(projValues['goal']) : undefined
     const projQueue = projValues && 'inbox' in projValues ? projectInboxQueue(projValues['inbox']) : undefined
     const projTodos = Array.isArray(projValues?.['todos']) ? (projValues['todos'] as TodoEntry[]) : undefined
+    const projQuestion = projValues && 'userQuestions' in projValues
+      ? mergeProjectedQuestion(existing?.pendingQuestion, projValues['userQuestions'], s.sessionId)
+      : existing?.pendingQuestion
+    const statusCategory = deriveStatusCategory({
+      running: s.running,
+      pendingApproval: existing?.pendingApproval,
+      pendingQuestion: projQuestion,
+      lastError: existing?.lastError,
+    })
     const projModel = projectModelSelection(projValues?.['modelSelection'])
     const resolvedModels = mergeProjectedModels(existing?.models, projModel)
     const view: HubSessionView = {
@@ -878,8 +1008,9 @@ export const useHubStore = defineStore('hub', () => {
       summaryText: existing?.summaryText || (s.cwd ? `工作目录：${s.cwd}` : `Session ${s.sessionId.slice(0, 8)}`),
       lastMessageText: existing?.lastMessageText,
       lastMessageAt: existing?.lastMessageAt,
-      stepLabel: s.running ? '运行中…' : (existing?.stepLabel ?? '就绪'),
+      stepLabel: projQuestion ? '等待回答问题' : s.running ? '运行中…' : (existing?.stepLabel ?? '就绪'),
       statusCategory,
+      pendingQuestion: projQuestion,
       models: resolvedModels,
       queue: projQueue ?? existing?.queue ?? [],
       goal: projGoal !== undefined ? projGoal : (existing?.goal ?? null),
@@ -1158,9 +1289,12 @@ export const useHubStore = defineStore('hub', () => {
           }),
         })
       } else if (f['type'] === 'question/requested') {
+        const callId = typeof f['callId'] === 'string' && f['callId'] ? f['callId'] : undefined
         const question: PendingQuestion = {
           rpcId: event.rpcId,
+          ...(callId ? { callId } : {}),
           sessionId: sid,
+          state: 'open',
           questions: (f['questions'] as PendingQuestion['questions']) ?? [],
         }
         sessionsMap.value.set(k, {
@@ -1170,15 +1304,22 @@ export const useHubStore = defineStore('hub', () => {
           stepLabel: '等待回答问题',
         })
       } else if (f['type'] === 'question/resolved') {
-        sessionsMap.value.set(k, {
-          ...cur,
-          pendingQuestion: undefined,
-          statusCategory: deriveStatusCategory({
-            running: cur.running,
-            pendingApproval: cur.pendingApproval,
-            lastError: cur.lastError,
-          }),
-        })
+        const matchesCurrentOpen = Boolean(
+          cur.pendingQuestion
+          && cur.pendingQuestion.state !== 'continued'
+          && (!event.rpcId || !cur.pendingQuestion.rpcId || cur.pendingQuestion.rpcId === event.rpcId),
+        )
+        if (matchesCurrentOpen) {
+          sessionsMap.value.set(k, {
+            ...cur,
+            pendingQuestion: undefined,
+            statusCategory: deriveStatusCategory({
+              running: cur.running,
+              pendingApproval: cur.pendingApproval,
+              lastError: cur.lastError,
+            }),
+          })
+        }
       } else if (f['type'] === 'session/queue') {
         const rawItems = (f['items'] as Array<{ id: string; placement: 'queued' | 'steering' | 'context'; message?: { content?: unknown } }>) ?? []
         const queue: QueuedMessageItem[] = rawItems
@@ -1200,6 +1341,19 @@ export const useHubStore = defineStore('hub', () => {
         } else if (f['key'] === 'goal') {
           const nextGoal = parseNativeGoal(f['value'])
           if (nextGoal !== undefined) sessionsMap.value.set(k, { ...cur, goal: nextGoal })
+        } else if (f['key'] === 'userQuestions') {
+          const nextQ = mergeProjectedQuestion(cur.pendingQuestion, f['value'], sid)
+          sessionsMap.value.set(k, {
+            ...cur,
+            pendingQuestion: nextQ,
+            statusCategory: deriveStatusCategory({
+              running: cur.running,
+              pendingApproval: cur.pendingApproval,
+              pendingQuestion: nextQ,
+              lastError: cur.lastError,
+            }),
+            stepLabel: nextQ ? '等待回答问题' : cur.stepLabel,
+          })
         } else if (f['key'] === 'modelSelection') {
           const nextModel = projectModelSelection(f['value'])
           if (nextModel) {
@@ -1228,6 +1382,20 @@ export const useHubStore = defineStore('hub', () => {
               next = { ...next, goal: nextGoal }
               changed = true
             }
+          } else if (change?.key === 'userQuestions') {
+            const nextQ = mergeProjectedQuestion(next.pendingQuestion, val, sid)
+            next = {
+              ...next,
+              pendingQuestion: nextQ,
+              statusCategory: deriveStatusCategory({
+                running: next.running,
+                pendingApproval: next.pendingApproval,
+                pendingQuestion: nextQ,
+                lastError: next.lastError,
+              }),
+              stepLabel: nextQ ? '等待回答问题' : next.stepLabel,
+            }
+            changed = true
           } else if (change?.key === 'modelSelection') {
             const nextModel = projectModelSelection(val)
             if (nextModel) {
@@ -1688,12 +1856,23 @@ export const useHubStore = defineStore('hub', () => {
         const resolvedModels = models
           ? (authoritativeModel ? mergeProjectedModels(models, authoritativeModel) : models)
           : (authoritativeModel ? mergeProjectedModels(latest.models, authoritativeModel) : latest.models)
+        const resolvedQuestion = liveProjections?.values && 'userQuestions' in liveProjections.values
+          ? mergeProjectedQuestion(latest.pendingQuestion, liveProjections.values['userQuestions'], sessionId)
+          : latest.pendingQuestion
+        const resolvedStatusCategory = deriveStatusCategory({
+          running: latest.running,
+          pendingApproval: latest.pendingApproval,
+          pendingQuestion: resolvedQuestion,
+          lastError: latest.lastError,
+        })
         const latestPreview = extractLatestMessagePreview(folded.messages)
         sessionsMap.value.set(k, {
           ...latest,
           messages: folded.messages,
           todos: folded.todos.length > 0 ? folded.todos : latest.todos,
           ...(resolvedGoal !== undefined ? { goal: resolvedGoal } : {}),
+          pendingQuestion: resolvedQuestion,
+          statusCategory: resolvedStatusCategory,
           hasMoreHistory: history.hasMore,
           earliestSeq,
           historyLoaded: true,
@@ -2030,14 +2209,76 @@ export const useHubStore = defineStore('hub', () => {
     })
   }
 
-  async function respondQuestion(answers: Record<string, { selected?: string[]; custom?: string }>): Promise<void> {
-    const cur = activeSession.value
+  async function respondQuestion(
+    answers: ReadonlyArray<{ readonly id: string; readonly selected: readonly string[]; readonly custom?: string }>,
+    options?: { readonly targetKey?: string },
+  ): Promise<void> {
+    const cur = options?.targetKey ? sessionsMap.value.get(options.targetKey) : activeSession.value
     if (!cur?.pendingQuestion) return
     const q = cur.pendingQuestion
+    const byId = new Map(answers.map(item => [item.id, item]))
+    const answerList = q.questions.map((item) => {
+      const entry = byId.get(item.id)
+      const custom = entry?.custom?.trim()
+      return {
+        id: item.id,
+        selected: [...(entry?.selected ?? [])],
+        ...(custom ? { custom } : {}),
+      }
+    })
+    const hasTypert = Boolean(nodes.value.find(n => n.serverId === cur.serverId)?.dshCapabilities?.hasTypertGateway)
+    let settled = false
+    if (q.rpcId && q.state !== 'continued') {
+      const receipt = await client.respond(cur.serverId, q.rpcId, 'question', {
+        sessionId: cur.sessionId,
+        ...(q.callId ? { callId: q.callId } : {}),
+        answer: { answers: answerList },
+      })
+      settled = receipt?.accepted !== false
+    }
+    if (!settled && q.callId && hasTypert) {
+      const accepted = await client.callTypert<boolean>(cur.serverId, 'userQuestions/answer', {
+        agentId: cur.sessionId,
+        callId: q.callId,
+        answer: { answers: answerList },
+      })
+      settled = Boolean(accepted)
+    }
+    if (!settled) {
+      throw new Error('当前问题暂不可提交，请刷新后再试。')
+    }
+    const latest = sessionsMap.value.get(cur.key) ?? cur
+    sessionsMap.value.set(cur.key, {
+      ...latest,
+      pendingQuestion: undefined,
+      statusCategory: deriveStatusCategory({
+        running: latest.running,
+        pendingApproval: latest.pendingApproval,
+        lastError: latest.lastError,
+      }),
+    })
+  }
 
-    await client.respond(cur.serverId, q.rpcId, 'question', {
-      sessionId: cur.sessionId,
-      answer: { answers },
+  async function cancelQuestion(options?: { readonly targetKey?: string }): Promise<void> {
+    const cur = options?.targetKey ? sessionsMap.value.get(options.targetKey) : activeSession.value
+    if (!cur?.pendingQuestion) return
+    const q = cur.pendingQuestion
+    if (q.rpcId && q.state !== 'continued') {
+      await client.respond(cur.serverId, q.rpcId, 'question', {
+        sessionId: cur.sessionId,
+        ...(q.callId ? { callId: q.callId } : {}),
+        cancelled: true,
+      }).catch(() => undefined)
+    }
+    const latest = sessionsMap.value.get(cur.key) ?? cur
+    sessionsMap.value.set(cur.key, {
+      ...latest,
+      pendingQuestion: undefined,
+      statusCategory: deriveStatusCategory({
+        running: latest.running,
+        pendingApproval: latest.pendingApproval,
+        lastError: latest.lastError,
+      }),
     })
   }
 
@@ -2821,6 +3062,7 @@ export const useHubStore = defineStore('hub', () => {
     updateSessionGoal,
     respondApproval,
     respondQuestion,
+    cancelQuestion,
     retryErroredSession,
     selectModel,
     selectPreset,

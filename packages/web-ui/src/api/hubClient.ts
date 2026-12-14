@@ -430,12 +430,15 @@ export class HubClient {
     rpcId: string,
     kind: 'approval' | 'question',
     payload: unknown,
-  ): Promise<void> {
-    await this.requestJson(`/api/nodes/${encodeURIComponent(serverId)}/respond`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ rpcId, kind, payload }),
-    })
+  ): Promise<{ readonly accepted?: boolean } | undefined> {
+    return this.requestJson<{ readonly accepted?: boolean } | undefined>(
+      `/api/nodes/${encodeURIComponent(serverId)}/respond`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ rpcId, kind, payload }),
+      },
+    )
   }
 
   async downloadSessionExport(serverId: string, sessionId: string): Promise<void> {

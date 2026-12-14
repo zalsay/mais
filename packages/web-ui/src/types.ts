@@ -31,6 +31,16 @@ export interface ChatTimelineNode {
   readonly isStreaming?: boolean
   readonly isSteer?: boolean
   readonly noticeKind?: 'error' | 'max-tokens' | 'compaction'
+  readonly questionReply?: {
+    readonly callId?: string
+    readonly items: ReadonlyArray<{
+      readonly id: string
+      readonly header?: string
+      readonly question: string
+      readonly answers: readonly string[]
+      readonly skipped?: boolean
+    }>
+  }
 }
 
 export interface PendingApproval {
@@ -58,8 +68,10 @@ export interface AskQuestionItem {
 }
 
 export interface PendingQuestion {
-  readonly rpcId: string
+  readonly rpcId?: string
+  readonly callId?: string
   readonly sessionId: string
+  readonly state?: 'open' | 'continued'
   readonly questions: readonly AskQuestionItem[]
 }
 

@@ -13,6 +13,8 @@ export interface NativeMessage {
 export interface NativePendingQuestion {
   readonly id: string
   readonly eventId: string
+  readonly callId?: string
+  readonly state?: 'open' | 'continued'
   readonly questions: readonly AskQuestionItem[]
 }
 
@@ -111,7 +113,15 @@ export function parseNativePendingQuestion(value: unknown): NativePendingQuestio
   }
   if (questions.length === 0) return
   const id = typeof value.id === 'string' && value.id ? value.id : value.eventId
-  return { id, eventId: value.eventId, questions }
+  const callId = typeof value.callId === 'string' && value.callId ? value.callId : undefined
+  const state = value.state === 'continued' ? 'continued' : value.state === 'open' ? 'open' : undefined
+  return {
+    id,
+    eventId: value.eventId,
+    ...(callId ? { callId } : {}),
+    ...(state ? { state } : {}),
+    questions,
+  }
 }
 
 export function parseNativePendingApproval(value: unknown): NativePendingApproval | undefined {

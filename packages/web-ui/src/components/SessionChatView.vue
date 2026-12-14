@@ -7,6 +7,7 @@ import { nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
 import BotIcon from './BotIcon.vue'
 import DshComposer, { type ComposerMenuItem, type PendingAttachmentPayload } from './DshComposer.vue'
 import MaisGoalBar from './MaisGoalBar.vue'
+import MaisInteractionCards from './MaisInteractionCards.vue'
 import StatusDot from './StatusDot.vue'
 
 const store = useHubStore()
@@ -26,9 +27,6 @@ const titleDraft = ref('')
 // Track collapsed state for reasoning & tool call panels
 const expandedReasoning = ref<Record<string, boolean>>({})
 const expandedTools = ref<Record<string, boolean>>({})
-
-// AskUserQuestion local answer draft
-const questionAnswers = ref<Record<string, { selected: string[]; custom: string }>>({})
 
 // Queue edit state
 const editingQueueId = ref<string | null>(null)
@@ -228,18 +226,6 @@ function toggleAllSwitcherServers(): void {
 }
 
 watch(
-  () => session.value?.pendingQuestion?.rpcId,
-  () => {
-    const next: Record<string, { selected: string[]; custom: string }> = {}
-    for (const q of session.value?.pendingQuestion?.questions ?? []) {
-      next[q.id] = { selected: [], custom: '' }
-    }
-    questionAnswers.value = next
-  },
-  { immediate: true },
-)
-
-watch(
   () => session.value?.messages.length,
   () => {
     void nextTick(() => {
@@ -370,28 +356,6 @@ function selectModelFromComposer(provider: string, model: string, reasoningEffor
 
 function selectPresetFromComposer(presetId: string): void {
   void store.selectPreset(presetId)
-}
-
-function toggleQuestionOption(questionId: string, label: string, multiSelect?: boolean): void {
-  const cur = questionAnswers.value[questionId] ?? { selected: [], custom: '' }
-  if (multiSelect) {
-    const exists = cur.selected.includes(label)
-    cur.selected = exists ? cur.selected.filter(x => x !== label) : [...cur.selected, label]
-  } else {
-    cur.selected = cur.selected.includes(label) ? [] : [label]
-  }
-  questionAnswers.value[questionId] = { ...cur }
-}
-
-async function submitQuestionAnswers(): Promise<void> {
-  const payload: Record<string, { selected?: string[]; custom?: string }> = {}
-  for (const [id, ans] of Object.entries(questionAnswers.value)) {
-    const entry: { selected?: string[]; custom?: string } = {}
-    if (ans.selected.length > 0) entry.selected = ans.selected
-    if (ans.custom.trim()) entry.custom = ans.custom.trim()
-    payload[id] = entry
-  }
-  await store.respondQuestion(payload)
 }
 
 function startEditQueue(id: string, text: string): void {
@@ -635,94 +599,10 @@ async function saveEditQueue(id: string): Promise<void> {
     <div ref="scrollContainerEl" :inert="store.isDrawerOpen" class="mobile-scroll-hidden min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 md:px-6 md:py-5 [overflow-wrap:anywhere]">
       <div class="max-w-3xl w-full mx-auto flex flex-col gap-5">
         <!-- Live Action / Summary Card -->
-        <div v-if="session.pendingApproval || session.pendingQuestion || session.statusCategory === 'error' || session.statusCategory !== 'running'">
-          <!-- Pending Approval -->
-          <div
-            v-if="session.pendingApproval"
-            class="agent-liquid-glass-static rounded-2xl p-4 border-amber-500/40 flex flex-col gap-3"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 text-amber-300">
-                <span class="material-symbols-outlined">pending_actions</span>
-                <span class="text-xs font-semibold">需要权限确认 · {{ session.pendingApproval.toolName }}</span>
-              </div>
-              <span class="font-mono text-[11px] text-studio-muted">{{ session.stepLabel }}</span>
-            </div>
-            <p class="text-xs text-studio-ink/90 leading-relaxed font-mono bg-studio-bg/70 px-3 py-2 rounded-lg border border-studio-border">
-              {{ session.pendingApproval.reason || `请求执行工具 ${session.pendingApproval.toolName}` }}
-            </p>
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-studio-accent text-studio-on-accent text-xs font-semibold hover:opacity-90"
-                @click="store.respondApproval('allowed-once')"
-              >
-                <span class="material-symbols-outlined">check</span>
-                <span>允许一次</span>
-              </button>
-              <button
-                type="button"
-                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 text-xs font-medium text-rose-200 hover:bg-rose-500/25"
-                @click="store.respondApproval('rejected')"
-              >
-                <span>拒绝</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Pending AskUserQuestion -->
-          <div
-            v-else-if="session.pendingQuestion"
-            class="agent-liquid-glass-static rounded-2xl p-4 border-amber-500/40 flex flex-col gap-3"
-          >
-            <div class="flex items-center gap-2 text-amber-300">
-              <span class="material-symbols-outlined">quiz</span>
-              <span class="text-xs font-semibold">Agent 需要你回答以下问题</span>
-            </div>
-
-            <div
-              v-for="q in session.pendingQuestion.questions"
-              :key="q.id"
-              class="flex flex-col gap-2 bg-studio-bg/60 p-3 rounded-xl border border-studio-border"
-            >
-              <div class="text-xs font-semibold text-studio-ink">{{ q.question }}</div>
-              <div v-if="q.options" class="flex flex-wrap gap-2">
-                <button
-                  v-for="opt in q.options"
-                  :key="opt.label"
-                  type="button"
-                  class="px-3 py-1.5 rounded-lg border text-xs transition-colors text-left"
-                  :class="questionAnswers[q.id]?.selected.includes(opt.label)
-                    ? 'border-studio-accent bg-studio-accent-soft text-studio-ink'
-                    : 'border-studio-border bg-studio-panel text-studio-muted hover:text-studio-ink'"
-                  @click="toggleQuestionOption(q.id, opt.label, q.multiSelect)"
-                >
-                  <div class="font-medium">{{ opt.label }}</div>
-                  <div v-if="opt.description" class="text-[10px] opacity-80">{{ opt.description }}</div>
-                </button>
-              </div>
-              <input
-                v-model="questionAnswers[q.id]!.custom"
-                type="text"
-                placeholder="或输入自定义补充说明..."
-                class="rounded-lg border border-studio-border aurora-surface px-3 py-1.5 text-xs text-studio-ink focus:border-studio-accent focus:outline-none"
-              />
-            </div>
-
-            <div class="flex justify-end">
-              <button
-                type="button"
-                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-studio-accent text-studio-on-accent text-xs font-semibold"
-                @click="submitQuestionAnswers"
-              >
-                提交回答
-              </button>
-            </div>
-          </div>
-
+        <div v-if="session.statusCategory === 'error' || (session.statusCategory !== 'running' && !session.pendingApproval && !session.pendingQuestion)">
           <!-- Error -->
           <div
-            v-else-if="session.statusCategory === 'error'"
+            v-if="session.statusCategory === 'error'"
             class="agent-liquid-glass-static rounded-2xl p-4 border-rose-500/35 flex flex-col gap-3"
           >
             <div class="flex items-center justify-between gap-2">
@@ -1038,6 +918,17 @@ async function saveEditQueue(id: string): Promise<void> {
     <!-- Bottom Composer + QueueDock -->
     <div :inert="store.isDrawerOpen" class="mobile-safe-bottom shrink-0 bg-transparent px-3 pb-3 pt-1.5 md:px-6 md:pb-4">
       <div class="max-w-3xl mx-auto flex flex-col gap-2.5">
+        <MaisInteractionCards
+          v-if="session.pendingApproval || session.pendingQuestion"
+          :bot-name="session.title || session.serverName"
+          :pending-approval="session.pendingApproval"
+          :pending-question="session.pendingQuestion"
+          :accent-color="sessionBotColor"
+          allow-cancel-question
+          @respond-approval="store.respondApproval"
+          @respond-question="answers => void store.respondQuestion(answers, { targetKey: session.key })"
+          @cancel-question="() => void store.cancelQuestion({ targetKey: session.key })"
+        />
         <MaisGoalBar
           v-if="session.goal"
           :goal="session.goal"

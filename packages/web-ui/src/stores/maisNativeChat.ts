@@ -438,7 +438,17 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   function respondQuestion(answers: readonly NativeQuestionAnswerEntry[] | { cancelled: true }) {
     const q = pendingQuestion.value
     if (!q) return
-    return sendInteractionResponse('question', q.eventId, Array.isArray(answers) ? { answers } : { cancelled: true })
+    if (!Array.isArray(answers) && q.state === 'continued') {
+      pendingQuestion.value = undefined
+      return
+    }
+    return sendInteractionResponse(
+      'question',
+      q.eventId,
+      Array.isArray(answers)
+        ? { ...(q.callId ? { callId: q.callId } : {}), answers }
+        : { cancelled: true },
+    )
   }
 
   function respondApproval(outcome: 'allowed-once' | 'rejected') {

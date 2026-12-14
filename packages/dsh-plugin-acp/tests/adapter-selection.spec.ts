@@ -179,4 +179,120 @@ describe('ACP DSH adapter compatibility', () => {
       model: 'deepseek-v4.1-flash',
     })
   })
+
+  it('bridges user-questions/request waterfalls through events.mux and respond, with continued answer fallback', async () => {
+    let questionHandler: ((req: Record<string, unknown>, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+    const lateCalls: Array<{ agent: unknown; callId: string; answer: unknown }> = []
+    const liveAgent = { session: { id: 's-q1' } }
+    const ctx = {
+      on: (event: string, listener: (...args: unknown[]) => unknown) => {
+        if (event === 'user-questions/request') questionHandler = listener as typeof questionHandler
+        return () => {
+          if (event === 'user-questions/request') questionHandler = undefined
+        }
+      },
+      get: (key: string) => {
+        if (key === 'userQuestions') {
+          return {
+            answer: (agent: unknown, callId: string, answer: unknown) => {
+              lateCalls.push({ agent, callId, answer })
+              return true
+            },
+          }
+        }
+        if (key === 'agents') {
+          return { get: (id: string) => id === 's-q1' ? liveAgent : undefined }
+        }
+        return undefined
+      },
+    }
+
+    const shim = createV2ApiProxyShim(ctx as never)
+    const muxAc = new AbortController()
+    const stream = shim.events.mux({}, muxAc.signal)
+    const iterator = stream[Symbol.asyncIterator]()
+    const firstFramePromise = iterator.next()
+
+    // 1. Live waterfall question answered with array format
+    const req1Ac = new AbortController()
+    const answerPromise1 = questionHandler!(
+      {
+        agent: liveAgent,
+        wait: { callId: 'call-1', timed: true },
+        questions: [{ id: 'q1', question: '选哪个方案？' }, { id: 'q2', question: '备注？' }],
+        signal: req1Ac.signal,
+      },
+      async () => { throw new Error('fallback should not run') },
+    )
+    const frame1 = await firstFramePromise
+    expect(frame1.done).toBe(false)
+    expect(frame1.value.payload).toEqual({
+      type: 'question/requested',
+      sessionId: 's-q1',
+      callId: 'call-1',
+      timed: true,
+      questions: [{ id: 'q1', question: '选哪个方案？' }, { id: 'q2', question: '备注？' }],
+    })
+    const receipt1 = await shim.respond({
+      type: 'client-response',
+      rpcId: frame1.value.rpcId,
+      result: {
+        ok: true,
+        value: {
+          sessionId: 's-q1',
+          answer: { answers: [{ id: 'q1', selected: ['A'] }] },
+        },
+      },
+    })
+    expect(receipt1).toEqual({ accepted: true })
+    await expect(answerPromise1).resolves.toEqual({
+      answers: [
+        { id: 'q1', selected: ['A'] },
+        { id: 'q2', selected: [] },
+      ],
+    })
+    const resolved1 = await iterator.next()
+    expect(resolved1.value.payload).toMatchObject({ type: 'question/resolved', sessionId: 's-q1', callId: 'call-1' })
+
+    // 2. Cancelled waterfall question rejects with ASK_CANCELLED
+    const frame2Promise = iterator.next()
+    const answerPromise2 = questionHandler!(
+      {
+        agent: liveAgent,
+        wait: { callId: 'call-2', timed: false },
+        questions: [{ id: 'q1', question: '确认继续？' }],
+      },
+      async () => ({}),
+    )
+    const frame2 = await frame2Promise
+    await shim.respond({
+      type: 'client-response',
+      rpcId: frame2.value.rpcId,
+      result: { ok: true, value: { sessionId: 's-q1', cancelled: true } },
+    })
+    await expect(answerPromise2).rejects.toMatchObject({ name: 'UserQuestionError', code: 'ASK_CANCELLED' })
+    await iterator.next()
+
+    // 3. Continued / stale rpcId falls back to ctx.userQuestions.answer
+    const lateReceipt = await shim.respond({
+      type: 'client-response',
+      rpcId: 'missing-rpc',
+      result: {
+        ok: true,
+        value: {
+          sessionId: 's-q1',
+          callId: 'call-late',
+          answer: { answers: [{ id: 'q1', selected: ['B'], custom: 'ok' }] },
+        },
+      },
+    })
+    expect(lateReceipt).toEqual({ accepted: true })
+    expect(lateCalls).toEqual([{
+      agent: liveAgent,
+      callId: 'call-late',
+      answer: { answers: [{ id: 'q1', selected: ['B'], custom: 'ok' }] },
+    }])
+
+    muxAc.abort()
+  })
 })

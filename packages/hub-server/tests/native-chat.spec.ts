@@ -21,6 +21,7 @@ async function startMockDsh(options?: {
   rejectEventsEndpoint?: boolean
   initialQueue?: Array<{ id: string; placement: 'queued' | 'steering' | 'context'; content: Array<{ type: string; text: string }> }>
   initialGoal?: { id: string; revision: number; objective: string; phase: 'active' | 'paused' | 'blocked' | 'complete'; maxGoalRounds: number; activation?: 'armed' | 'disarmed' } | null
+  initialUserQuestions?: { active: Array<{ callId: string; state: 'open' | 'continued'; questions: Array<{ id: string; question: string }> }> }
 }): Promise<MockDshHarness & { sendStateFrame: (frame: Record<string, unknown>) => void; sendProjFrame: (frame: Record<string, unknown>) => void }> {
   const respondPayloads: Array<{ method: string; args: Record<string, unknown> }> = []
   let eventsStreamId = ''
@@ -85,6 +86,7 @@ async function startMockDsh(options?: {
             asOfSeq: 10,
             values: {
               goal: g ? { goal: g, roundsStarted: 1, createdAt: 1, updatedAt: 2 } : null,
+              ...(options?.initialUserQuestions ? { userQuestions: options.initialUserQuestions } : {}),
             },
           },
         },
@@ -141,6 +143,13 @@ async function startMockDsh(options?: {
           value: { type: 'cancel', eventId: args.eventId },
         }))
       }
+      return
+    }
+    if (url.pathname === '/api/userQuestions/answer') {
+      const args = body.payload?.args ?? {}
+      respondPayloads.push({ method: body.method, args })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value: true } }))
       return
     }
     res.writeHead(404).end('not found')
@@ -561,6 +570,78 @@ describe('native-chat Ask-User & Approval bridge', () => {
     })
     expect(clearRes.status).toBe(200)
     expect(await clearRes.json()).toEqual({ accepted: true, goal: null })
+  })
+
+  it('surfaces continued userQuestions projection in snapshot and answers via userQuestions/answer', async () => {
+    const dsh = await startMockDsh({
+      initialUserQuestions: {
+        active: [{
+          callId: 'call-continued-1',
+          state: 'continued',
+          questions: [{ id: 'choice', question: '继续哪一项？' }],
+        }],
+      },
+    })
+    cleanups.push(() => dsh.close())
+
+    const app = Fastify()
+    registerNativeChatRoutes(app, () => 'sisu', () => ({
+      baseUrl: dsh.baseUrl,
+      token: 'secret',
+      sessionId: 'sess-main',
+    }))
+    await app.listen({ host: '127.0.0.1', port: 0 })
+    cleanups.push(() => app.close())
+    const hubAddr = app.server.address() as { port: number }
+    const hubUrl = `http://127.0.0.1:${hubAddr.port}`
+
+    const abort = new AbortController()
+    cleanups.push(async () => abort.abort())
+    const streamRes = await fetch(`${hubUrl}/api/mais-bot/chat/events`, { signal: abort.signal })
+    expect(streamRes.status).toBe(200)
+    const reader = streamRes.body!.getReader()
+
+    const snapFrames = await readNdjsonUntil(reader, list => list.some(f => f.type === 'snapshot'))
+    const snap = snapFrames.find(f => f.type === 'snapshot') as {
+      pendingQuestion?: { id: string; eventId: string; callId?: string; state?: string; questions: Array<{ id: string }> }
+    }
+    expect(snap.pendingQuestion).toMatchObject({
+      id: 'call-continued-1',
+      eventId: 'call-continued-1',
+      callId: 'call-continued-1',
+      state: 'continued',
+    })
+
+    const respondRes = await fetch(`${hubUrl}/api/mais-bot/chat/respond`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'question',
+        eventId: 'call-continued-1',
+        callId: 'call-continued-1',
+        answers: [{ id: 'choice', selected: ['方案 A'] }],
+      }),
+    })
+    expect(respondRes.status).toBe(202)
+    expect(dsh.respondPayloads).toEqual([{
+      method: 'userQuestions/answer',
+      args: {
+        agentId: 'sess-main',
+        callId: 'call-continued-1',
+        answer: { answers: [{ id: 'choice', selected: ['方案 A'] }] },
+      },
+    }])
+
+    dsh.sendProjFrame({
+      type: 'projection',
+      seq: 12,
+      changes: [{ key: 'userQuestions', val: { active: [] } }],
+    })
+    const resolvedFrames = await readNdjsonUntil(reader, list => list.some(f => f.type === 'question/resolved'))
+    expect(resolvedFrames.find(f => f.type === 'question/resolved')).toEqual({
+      type: 'question/resolved',
+      eventId: 'call-continued-1',
+    })
   })
 })
 

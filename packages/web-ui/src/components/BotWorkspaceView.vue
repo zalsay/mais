@@ -1092,14 +1092,11 @@ function mentionAppearance(
 }
 
 async function submitJoinedQuestionAnswers(answers: readonly NativeQuestionAnswerEntry[]): Promise<void> {
-  const payload: Record<string, { selected?: string[]; custom?: string }> = {}
-  for (const ans of answers) {
-    const entry: { selected?: string[]; custom?: string } = {}
-    if (ans.selected.length > 0) entry.selected = [...ans.selected]
-    if (ans.custom?.trim()) entry.custom = ans.custom.trim()
-    payload[ans.id] = entry
-  }
-  await store.respondQuestion(payload)
+  await store.respondQuestion(answers, { targetKey: activeJoinedSession.value?.key })
+}
+
+async function cancelJoinedQuestion(): Promise<void> {
+  await store.cancelQuestion({ targetKey: activeJoinedSession.value?.key })
 }
 
 function handleOutsidePointerDown(event: PointerEvent): void {
@@ -1750,19 +1747,7 @@ onBeforeUnmount(() => {
                   </div>
                 </template>
 
-                <MaisInteractionCards
-                  v-if="nativeMainChat && (store.nativeChat.pendingApproval || store.nativeChat.pendingQuestion)"
-                  bot-name="Mais Bot"
-                  :pending-approval="store.nativeChat.pendingApproval"
-                  :pending-question="store.nativeChat.pendingQuestion"
-                  :busy="store.nativeChat.responding"
-                  allow-cancel-question
-                  @respond-approval="store.nativeChat.respondApproval"
-                  @respond-question="store.nativeChat.respondQuestion"
-                  @cancel-question="store.nativeChat.respondQuestion({ cancelled: true })"
-                />
-
-                <div v-else-if="mainThinkingActive" class="dsb-thinking-row">
+                <div v-if="mainThinkingActive && !(nativeMainChat && (store.nativeChat.pendingApproval || store.nativeChat.pendingQuestion))" class="dsb-thinking-row">
                   <MaisBotThinkingPill :label="mainThinkingLabel" />
                 </div>
               </template>
@@ -1950,14 +1935,6 @@ onBeforeUnmount(() => {
                     </div>
                   </template>
 
-                  <MaisInteractionCards
-                    v-if="activeJoinedSession?.pendingApproval || activeJoinedSession?.pendingQuestion"
-                    :bot-name="activeJoinedBot.displayName"
-                    :pending-approval="activeJoinedSession.pendingApproval"
-                    :pending-question="activeJoinedSession.pendingQuestion"
-                    @respond-approval="store.respondApproval"
-                    @respond-question="submitJoinedQuestionAnswers"
-                  />
                 </template>
               </template>
             </div>
@@ -1967,6 +1944,28 @@ onBeforeUnmount(() => {
         <!-- Bottom DS-Bot Capsule Composer (.dsb-composer-root) -->
         <div class="dsb-composer-root">
           <div class="dsb-composer-wrap">
+            <MaisInteractionCards
+              v-if="selectedBotKey === 'main' && nativeMainChat && (store.nativeChat.pendingApproval || store.nativeChat.pendingQuestion)"
+              bot-name="Mais Bot"
+              :pending-approval="store.nativeChat.pendingApproval"
+              :pending-question="store.nativeChat.pendingQuestion"
+              :busy="store.nativeChat.responding"
+              allow-cancel-question
+              @respond-approval="store.nativeChat.respondApproval"
+              @respond-question="store.nativeChat.respondQuestion"
+              @cancel-question="store.nativeChat.respondQuestion({ cancelled: true })"
+            />
+            <MaisInteractionCards
+              v-else-if="activeJoinedBot && (activeJoinedSession?.pendingApproval || activeJoinedSession?.pendingQuestion)"
+              :bot-name="activeJoinedBot.displayName"
+              :pending-approval="activeJoinedSession.pendingApproval"
+              :pending-question="activeJoinedSession.pendingQuestion"
+              :accent-color="activeJoinedBot.botColor"
+              allow-cancel-question
+              @respond-approval="store.respondApproval"
+              @respond-question="submitJoinedQuestionAnswers"
+              @cancel-question="cancelJoinedQuestion"
+            />
             <div v-if="activeJoinedBot && !activeJoinedBot.online" class="dsb-slot-error" style="margin-bottom: 8px;">
               <span class="dsb-card-error-text">{{ activeJoinedBot.displayName }} 所在节点（{{ activeJoinedBot.serverName }}）当前离线</span>
             </div>

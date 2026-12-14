@@ -79,6 +79,61 @@ function extractProjectedModelSelection(
   }
 }
 
+interface NormalizedQuestionAnswerItem {
+  id: string
+  selected: string[]
+  custom?: string
+}
+
+function normalizeQuestionAnswers(
+  raw: unknown,
+  questionIds?: readonly string[],
+): NormalizedQuestionAnswerItem[] {
+  const byId = new Map<string, NormalizedQuestionAnswerItem>()
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue
+      const entry = item as { id?: unknown; selected?: unknown; custom?: unknown }
+      if (typeof entry.id !== 'string' || !entry.id) continue
+      const selected = Array.isArray(entry.selected)
+        ? entry.selected.filter((x): x is string => typeof x === 'string')
+        : []
+      const custom = typeof entry.custom === 'string' && entry.custom.trim() ? entry.custom : undefined
+      byId.set(entry.id, {
+        id: entry.id,
+        selected,
+        ...(custom !== undefined ? { custom } : {}),
+      })
+    }
+  } else if (raw && typeof raw === 'object') {
+    for (const [id, val] of Object.entries(raw as Record<string, unknown>)) {
+      if (!id || !val || typeof val !== 'object') continue
+      const entry = val as { selected?: unknown; custom?: unknown }
+      const selected = Array.isArray(entry.selected)
+        ? entry.selected.filter((x): x is string => typeof x === 'string')
+        : []
+      const custom = typeof entry.custom === 'string' && entry.custom.trim() ? entry.custom : undefined
+      byId.set(id, {
+        id,
+        selected,
+        ...(custom !== undefined ? { custom } : {}),
+      })
+    }
+  }
+
+  if (questionIds && questionIds.length > 0) {
+    return questionIds.map(id => byId.get(id) ?? { id, selected: [] })
+  }
+  return [...byId.values()]
+}
+
+function createQuestionError(message: string, code: string): Error {
+  const error = new Error(message) as Error & { code: string }
+  error.name = 'UserQuestionError'
+  error.code = code
+  return error
+}
+
 async function* emptyAsyncStream(): AsyncIterable<never> {
   // Keep open until consumer aborts
 }
@@ -92,6 +147,15 @@ export function createV2ApiProxyShim(ctx: Context): ApiProxy {
   const dp = () => ctx.get('directoryPickerController') as V2DirectoryPickerController | undefined
   const fu = () => ctx.get('fileUploads') as V2FileUploads | undefined
   const hostListeners = new Set<(frame: HostFrame) => void>()
+  const pendingQuestions = new Map<string, {
+    readonly sessionId: string
+    readonly callId?: string
+    readonly questionIds: string[]
+    readonly emitResolved: () => void
+    readonly resolve: (answer: { answers: NormalizedQuestionAnswerItem[] }) => void
+    readonly reject: (err: Error) => void
+    readonly cleanup: () => void
+  }>()
 
   const emitHostFrame = (frame: HostFrame): void => {
     for (const listener of hostListeners) {
@@ -268,15 +332,16 @@ export function createV2ApiProxyShim(ctx: Context): ApiProxy {
         return
       }
 
-      const queue: MuxFrame[] = []
+      const queue: Array<{ rpcId?: string; payload: MuxFrame }> = []
       let notify: (() => void) | undefined
-      const push = (frame: MuxFrame): void => {
-        queue.push(frame)
+      const push = (frame: MuxFrame, rpcId?: string): void => {
+        queue.push({ rpcId, payload: frame })
         notify?.()
         notify = undefined
       }
 
       const disposers: CordisUnsubscribe[] = []
+      const ownedQuestionRpcIds = new Set<string>()
       if (typeof cordisCtx.on === 'function') {
         disposers.push(cordisCtx.on('session/event', (session: { id: string }, event: { seq?: number; time?: number; type?: string; data?: unknown }) => {
           if (signal.aborted || !session?.id || !event?.type) return
@@ -308,6 +373,76 @@ export function createV2ApiProxyShim(ctx: Context): ApiProxy {
               data: { chunk: frame.chunk },
             },
           } as unknown as MuxFrame)
+        }, { global: true }))
+
+        disposers.push(cordisCtx.on('user-questions/request', (request: {
+          agent?: { session?: { id?: string } }
+          questions?: Array<{ id?: unknown }>
+          wait?: { callId?: unknown; timed?: unknown }
+          signal?: AbortSignal
+        }, next: () => Promise<{ answers: NormalizedQuestionAnswerItem[] }>) => {
+          const sessionId = typeof request?.agent?.session?.id === 'string' ? request.agent.session.id : ''
+          const questions = Array.isArray(request?.questions) ? request.questions : []
+          if (signal.aborted || request?.signal?.aborted || !sessionId || questions.length === 0) {
+            return next()
+          }
+          const rpcId = randomUUID()
+          const callId = typeof request.wait?.callId === 'string' && request.wait.callId ? request.wait.callId : undefined
+          const questionIds = questions.map(q => String(q?.id ?? ''))
+          return new Promise<{ answers: NormalizedQuestionAnswerItem[] }>((resolve, reject) => {
+            let settled = false
+            const emitResolved = () => {
+              if (!signal.aborted) {
+                push({
+                  type: 'question/resolved',
+                  sessionId,
+                  ...(callId ? { callId } : {}),
+                  rpcId,
+                } as unknown as MuxFrame, rpcId)
+              }
+            }
+            const abortQuestion = () => {
+              if (settled) return
+              settled = true
+              cleanup()
+              emitResolved()
+              reject(createQuestionError('ask_user_question was aborted before the user answered', 'ASK_ABORTED'))
+            }
+            const onRequestAbort = () => abortQuestion()
+            const cleanup = () => {
+              ownedQuestionRpcIds.delete(rpcId)
+              pendingQuestions.delete(rpcId)
+              request.signal?.removeEventListener('abort', onRequestAbort)
+            }
+            request.signal?.addEventListener('abort', onRequestAbort, { once: true })
+            ownedQuestionRpcIds.add(rpcId)
+            pendingQuestions.set(rpcId, {
+              sessionId,
+              ...(callId ? { callId } : {}),
+              questionIds,
+              emitResolved,
+              resolve: (answer) => {
+                if (settled) return
+                settled = true
+                cleanup()
+                resolve(answer)
+              },
+              reject: (err) => {
+                if (settled) return
+                settled = true
+                cleanup()
+                reject(err)
+              },
+              cleanup,
+            })
+            push({
+              type: 'question/requested',
+              sessionId,
+              ...(callId ? { callId } : {}),
+              ...(request.wait?.timed === true ? { timed: true } : {}),
+              questions,
+            } as unknown as MuxFrame, rpcId)
+          })
         }, { global: true }))
       }
 
@@ -350,14 +485,20 @@ export function createV2ApiProxyShim(ctx: Context): ApiProxy {
       try {
         while (!signal.aborted) {
           while (queue.length > 0) {
-            const payload = queue.shift()!
-            yield { rpcId: randomUUID(), payload }
+            const item = queue.shift()!
+            yield { rpcId: item.rpcId ?? randomUUID(), payload: item.payload }
           }
           await new Promise<void>((resolve) => {
             notify = resolve
           })
         }
       } finally {
+        for (const rpcId of [...ownedQuestionRpcIds]) {
+          const entry = pendingQuestions.get(rpcId)
+          if (entry) {
+            entry.reject(createQuestionError('ask_user_question was aborted before the user answered', 'ASK_ABORTED'))
+          }
+        }
         for (const dispose of disposers) {
           try { dispose() } catch { /* ignore */ }
         }
@@ -426,6 +567,46 @@ export function createV2ApiProxyShim(ctx: Context): ApiProxy {
     downloads: {
       sessionLog: async () => new Response('Export via sessionController is not yet wired', { status: 501 }),
     },
-    respond: async () => ({ accepted: false }),
+    respond: async (response: {
+      rpcId?: string
+      result?: { ok?: boolean; value?: Record<string, unknown>; error?: { message?: string } }
+    }) => {
+      const rpcId = typeof response?.rpcId === 'string' ? response.rpcId : ''
+      const value = response?.result?.value as Record<string, unknown> | undefined
+      const pending = rpcId ? pendingQuestions.get(rpcId) : undefined
+      if (pending) {
+        const answerObj = value?.['answer'] as Record<string, unknown> | undefined
+        const cancelled = response?.result?.ok === false
+          || value?.['cancelled'] === true
+          || answerObj?.['cancelled'] === true
+        if (cancelled) {
+          pending.emitResolved()
+          pending.reject(createQuestionError('the user cancelled ask_user_question', 'ASK_CANCELLED'))
+          return { accepted: true }
+        }
+        const answers = normalizeQuestionAnswers(answerObj?.['answers'] ?? value?.['answers'], pending.questionIds)
+        pending.emitResolved()
+        pending.resolve({ answers })
+        return { accepted: true }
+      }
+
+      const sessionId = typeof value?.['sessionId'] === 'string' ? value['sessionId'] : ''
+      const callId = typeof value?.['callId'] === 'string' ? value['callId'] : ''
+      const answerObj = value?.['answer'] as Record<string, unknown> | undefined
+      const cancelled = value?.['cancelled'] === true || answerObj?.['cancelled'] === true
+      if (sessionId && callId && !cancelled) {
+        const uq = ctx.get('userQuestions') as {
+          answer?: (agent: unknown, cid: string, ans: { answers: NormalizedQuestionAnswerItem[] }) => boolean
+        } | undefined
+        const agents = ctx.get('agents') as { get?: (id: string) => unknown } | undefined
+        const agent = agents?.get?.(sessionId)
+        if (agent && typeof uq?.answer === 'function') {
+          const answers = normalizeQuestionAnswers(answerObj?.['answers'] ?? value?.['answers'])
+          const accepted = uq.answer(agent, callId, { answers })
+          return { accepted: Boolean(accepted) }
+        }
+      }
+      return { accepted: false }
+    },
   } as unknown as ApiProxy
 }

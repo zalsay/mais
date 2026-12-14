@@ -8,7 +8,7 @@ import type { HubSessionView } from '../src/types.js'
 import { buildBotDisplayMessages, buildJoinedBotsList, extractLatestMessagePreview, formatCoordinatorThinkingLabel, formatRecentMessageTime, isJoinedBotHistoryLoading, isJoinedBotsListLoading, resolveMentionAppearance, resolveSessionCardPreview, selectConnectionTargets } from '../src/utils/botWorkspace.js'
 import { effectiveBotColor } from '../src/utils/botCatalog.js'
 import { resolveSessionModelEfforts } from '../src/utils/reasoningEffort.js'
-import { useHubStore } from '../src/stores/hubStore.js'
+import { foldRawEventsToTimeline, useHubStore } from '../src/stores/hubStore.js'
 
 function makeSession(overrides: Partial<HubSessionView> & { serverId: string; sessionId: string }): HubSessionView {
   return {
@@ -863,6 +863,7 @@ describe('DSH per-session model projection & catalog effort resolution', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       const path = new URL(url, 'https://ui.example.test').pathname
       if (path === '/api/auth/status') return Response.json({ userAuthEnabled: false })
+      if (path === '/api/mais-bot/native-web') return new Response(null, { status: 404 })
       if (path === '/api/nodes') {
         return Response.json({
           nodes: [{ serverId: 'n1', displayName: 'MacBook', transport: 'reverse', status: 'online' }],
@@ -1165,6 +1166,281 @@ describe('DSH per-session model projection & catalog effort resolution', () => {
         value: '',
         sliderAvailable: false,
       })
+    } finally {
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('supports DSH userQuestions projection recovery, array respondQuestion, Typert fallback, cancelQuestion, and question-reply folding', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5173', pathname: '/' })
+    let stream: EventTarget | undefined
+    vi.stubGlobal('WebSocket', class extends EventTarget {
+      constructor() { super(); stream = this }
+      close() {}
+    })
+    const respondCalls: unknown[] = []
+    const typertCalls: unknown[] = []
+    let respondAccepted = true
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://ui.example.test').pathname
+      if (path === '/api/auth/status') return Response.json({ userAuthEnabled: false })
+      if (path === '/api/mais-bot/native-web') return new Response(null, { status: 404 })
+      if (path === '/api/nodes') {
+        return Response.json({
+          nodes: [{
+            serverId: 'n1',
+            displayName: 'MacBook',
+            transport: 'reverse',
+            status: 'online',
+            dshCapabilities: { hasTypertGateway: true },
+          }],
+        })
+      }
+      if (path === '/api/sessions') {
+        return Response.json({
+          items: [{
+            serverId: 'n1',
+            serverName: 'MacBook',
+            sessionId: 's-uq',
+            updatedAt: 5000,
+            running: true,
+            blank: false,
+          }],
+          errors: [],
+        })
+      }
+      if (path === '/api/nodes/n1/typert') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { endpoint?: string; args?: Record<string, unknown> }
+        typertCalls.push(body)
+        if (body.endpoint === 'session/projections') {
+          return Response.json({
+            ok: true,
+            value: {
+              values: {
+                userQuestions: {
+                  active: [{
+                    callId: 'call-uq-1',
+                    state: 'continued',
+                    questions: [
+                      { id: 'q1', question: '选择部署方式？', options: [{ label: 'Docker (recommended)' }, { label: 'Native' }] },
+                      { id: 'q2', question: '补充备注' },
+                    ],
+                  }],
+                },
+              },
+            },
+          })
+        }
+        if (body.endpoint === 'userQuestions/answer') {
+          return Response.json({ ok: true, value: true })
+        }
+        return Response.json({ ok: true, value: null })
+      }
+      if (path === '/api/nodes/n1/respond') {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        respondCalls.push(body)
+        return Response.json({ accepted: respondAccepted })
+      }
+      if (path === '/api/nodes/n1/rpc') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (body.method === 'session.history') {
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                hasMore: false,
+                events: [
+                  {
+                    event: {
+                      seq: 1,
+                      time: 1000,
+                      type: 'tool/call',
+                      data: {
+                        callId: 'call-hist-1',
+                        name: 'ask_user_question',
+                        arguments: JSON.stringify({
+                          questions: [{ id: 'style', question: '偏好风格？' }],
+                        }),
+                      },
+                    },
+                  },
+                  {
+                    event: {
+                      seq: 2,
+                      time: 1001,
+                      type: 'user/message',
+                      data: {
+                        source: { kind: 'user-question-reply', callId: 'call-hist-1', outcome: 'answered' },
+                        content: [{
+                          type: 'text',
+                          text: JSON.stringify({
+                            kind: 'answer_to_pending_question',
+                            answers: [{ id: 'style', selected: ['极简'] }],
+                          }),
+                        }],
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          })
+        }
+        if (body.method === 'session.models') {
+          return Response.json({
+            result: {
+              ok: true,
+              value: {
+                current: { provider: 'sub', model: 'deepseek' },
+                routable: true,
+                groups: [],
+              },
+            },
+          })
+        }
+        if (body.method === 'agentPreset.list') {
+          return Response.json({ result: { ok: true, value: { presets: [] } } })
+        }
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      await store.connectHub()
+      await store.openSession('n1', 's-uq')
+
+      // 1. Folded user-question-reply appears cleanly in timeline
+      expect(store.activeSession?.messages.some(m => m.role === 'user' && m.text.includes('偏好风格？：极简'))).toBe(true)
+
+      // 2. Continued question recovered from projections submits via Typert userQuestions/answer
+      expect(store.activeSession?.pendingQuestion).toMatchObject({
+        callId: 'call-uq-1',
+        state: 'continued',
+      })
+      await store.respondQuestion([{ id: 'q1', selected: ['Docker (recommended)'] }])
+      expect(typertCalls).toContainEqual({
+        endpoint: 'userQuestions/answer',
+        args: {
+          agentId: 's-uq',
+          callId: 'call-uq-1',
+          answer: {
+            answers: [
+              { id: 'q1', selected: ['Docker (recommended)'] },
+              { id: 'q2', selected: [] },
+            ],
+          },
+        },
+      })
+      expect(store.activeSession?.pendingQuestion).toBeUndefined()
+
+      // 3. Live open question falls back to Typert if /respond returns { accepted: false }
+      stream?.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({
+          serverId: 'n1',
+          channel: 'mux',
+          rpcId: 'rpc-live-q1',
+          frame: {
+            type: 'question/requested',
+            sessionId: 's-uq',
+            callId: 'call-uq-2',
+            questions: [{ id: 'q1', question: '确认继续？' }],
+          },
+        }),
+      }))
+      respondAccepted = false
+      await store.respondQuestion([{ id: 'q1', selected: ['是'] }])
+      expect(respondCalls).toContainEqual({
+        rpcId: 'rpc-live-q1',
+        kind: 'question',
+        payload: {
+          sessionId: 's-uq',
+          callId: 'call-uq-2',
+          answer: { answers: [{ id: 'q1', selected: ['是'] }] },
+        },
+      })
+      expect(typertCalls).toContainEqual({
+        endpoint: 'userQuestions/answer',
+        args: {
+          agentId: 's-uq',
+          callId: 'call-uq-2',
+          answer: { answers: [{ id: 'q1', selected: ['是'] }] },
+        },
+      })
+
+      // 4. Stale question/resolved for old rpcId does not clobber a newly continued question
+      stream?.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({
+          serverId: 'n1',
+          channel: 'mux',
+          rpcId: 'rpc-other',
+          frame: {
+            type: 'session/projection',
+            sessionId: 's-uq',
+            key: 'userQuestions',
+            value: {
+              active: [{
+                callId: 'call-uq-3',
+                state: 'continued',
+                questions: [{ id: 'q1', question: '继续？' }],
+              }],
+            },
+          },
+        }),
+      }))
+      stream?.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({
+          serverId: 'n1',
+          channel: 'mux',
+          rpcId: 'rpc-live-q1',
+          frame: { type: 'question/resolved', sessionId: 's-uq', callId: 'call-uq-3' },
+        }),
+      }))
+      expect(store.activeSession?.pendingQuestion?.callId).toBe('call-uq-3')
+
+      // 5. cancelQuestion sends cancelled: true for open question and clears locally
+      stream?.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({
+          serverId: 'n1',
+          channel: 'mux',
+          rpcId: 'rpc-live-cancel',
+          frame: {
+            type: 'question/requested',
+            sessionId: 's-uq',
+            callId: 'call-uq-4',
+            questions: [{ id: 'q1', question: '取消测试' }],
+          },
+        }),
+      }))
+      respondAccepted = true
+      await store.cancelQuestion()
+      expect(respondCalls).toContainEqual({
+        rpcId: 'rpc-live-cancel',
+        kind: 'question',
+        payload: { sessionId: 's-uq', callId: 'call-uq-4', cancelled: true },
+      })
+      expect(store.activeSession?.pendingQuestion).toBeUndefined()
+
+      // 6. Both SessionChatView and BotWorkspaceView dock MaisInteractionCards with DSH native ask-user controls
+      const [cardsSrc, sessionViewSrc, botViewSrc] = await Promise.all([
+        readFile(resolve(process.cwd(), 'packages/web-ui/src/components/MaisInteractionCards.vue'), 'utf8'),
+        readFile(resolve(process.cwd(), 'packages/web-ui/src/components/SessionChatView.vue'), 'utf8'),
+        readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8'),
+      ])
+      expect(cardsSrc).toContain('计划待审')
+      expect(cardsSrc).toContain('同意执行')
+      expect(cardsSrc).toContain('已继续工作，仍可回答')
+      expect(cardsSrc).toContain('skipCurrent')
+      expect(sessionViewSrc).toContain('<MaisInteractionCards')
+      expect(sessionViewSrc).toContain('store.cancelQuestion')
+      expect(botViewSrc).toContain('cancelJoinedQuestion')
+
+      // Ensure foldRawEventsToTimeline is referenced meaningfully
+      expect(foldRawEventsToTimeline([], false).messages).toEqual([])
     } finally {
       disposePinia(pinia)
       vi.unstubAllGlobals()
