@@ -132,4 +132,49 @@ describe('@dsh-hub/hub-server UserStore & YAML auth', () => {
     })
     expect(afterLogout.status).toBe(401)
   })
+
+  it('persists hashed login sessions in auth-sessions.json across Hub restarts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-hub-auth-sessions-'))
+    tempDirs.push(dir)
+    const usersFile = join(dir, 'users.yaml')
+    const authSessionsFile = join(dir, 'auth-sessions.json')
+    const config = resolveHubConfig({ host: '127.0.0.1', port: 0, usersFile })
+    expect(config.authSessionsFile).toBe(authSessionsFile)
+
+    let hub = await startHubServer(config)
+    cleanups.push(() => hub.close())
+    const setupRes = await fetch(`${hub.url}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'root', password: 'secret-pass' }),
+    })
+    expect(setupRes.status).toBe(200)
+    const { token } = await setupRes.json() as { token: string }
+
+    const persisted = readFileSync(authSessionsFile, 'utf8')
+    expect(persisted).not.toContain(token)
+    expect(persisted).toContain('tokenSha256')
+    expect(statSync(authSessionsFile).mode & 0o777).toBe(0o600)
+
+    await hub.close()
+    hub = await startHubServer(config)
+    const afterRestart = await fetch(`${hub.url}/api/nodes`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    expect(afterRestart.status).toBe(200)
+
+    const logout = await fetch(`${hub.url}/api/auth/logout`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+    })
+    expect(logout.status).toBe(200)
+    expect(JSON.parse(readFileSync(authSessionsFile, 'utf8')).sessions).toEqual([])
+
+    await hub.close()
+    hub = await startHubServer(config)
+    const afterRevokedRestart = await fetch(`${hub.url}/api/nodes`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    expect(afterRevokedRestart.status).toBe(401)
+  })
 })

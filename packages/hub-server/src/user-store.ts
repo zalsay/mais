@@ -246,45 +246,127 @@ export interface AuthSession {
   readonly expiresAt: number
 }
 
-/** In-memory session token registry backed by SHA-256 token digests. */
+interface PersistedAuthSession extends AuthSession {
+  readonly tokenSha256: string
+}
+
+interface PersistedAuthSessionsDocument {
+  readonly version: 1
+  readonly sessions: readonly PersistedAuthSession[]
+}
+
+/** Login session registry persisted as SHA-256 token digests in JSON. */
 export class AuthSessionManager {
   private readonly sessions = new Map<string, AuthSession>()
   private readonly ttlMs: number
+  readonly filePath: string | undefined
+  private loaded = false
 
-  constructor(ttlMs = 7 * 24 * 60 * 60 * 1000) {
+  constructor(ttlMs = 7 * 24 * 60 * 60 * 1000, filePath?: string) {
     this.ttlMs = ttlMs
+    this.filePath = filePath?.trim() || undefined
+    this.ensureLoaded()
   }
 
   issue(user: PublicUserView): { readonly token: string; readonly expiresAt: number } {
+    this.ensureLoaded()
     const token = randomBytes(32).toString('hex')
     const digest = sha256Hex(token)
     const expiresAt = Date.now() + this.ttlMs
     this.sessions.set(digest, { username: user.username, userCreatedAt: user.createdAt, role: user.role, expiresAt })
+    this.save()
     return { token, expiresAt }
   }
 
   verify(token: string | undefined): AuthSession | undefined {
+    this.ensureLoaded()
     if (!token) return undefined
     const digest = sha256Hex(token)
     const entry = this.sessions.get(digest)
     if (!entry) return undefined
     if (Date.now() > entry.expiresAt) {
       this.sessions.delete(digest)
+      this.save()
       return undefined
     }
     return entry
   }
 
   revoke(token: string | undefined): void {
+    this.ensureLoaded()
     if (!token) return
-    this.sessions.delete(sha256Hex(token))
+    if (this.sessions.delete(sha256Hex(token))) this.save()
   }
 
   revokeUser(username: string): void {
+    this.ensureLoaded()
+    let changed = false
     for (const [digest, session] of this.sessions.entries()) {
       if (session.username === username) {
         this.sessions.delete(digest)
+        changed = true
       }
     }
+    if (changed) this.save()
+  }
+
+  private ensureLoaded(): void {
+    if (this.loaded || !this.filePath) {
+      this.loaded = true
+      return
+    }
+    this.loaded = true
+    if (!existsSync(this.filePath)) return
+
+    let parsed: Partial<PersistedAuthSessionsDocument>
+    try {
+      parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<PersistedAuthSessionsDocument>
+    } catch (error) {
+      throw new Error(`Invalid auth sessions JSON file at ${this.filePath}`, { cause: error })
+    }
+    if (parsed.version !== 1 || !Array.isArray(parsed.sessions)) {
+      throw new Error(`Invalid auth sessions JSON file at ${this.filePath}`)
+    }
+
+    let pruned = false
+    const now = Date.now()
+    for (const row of parsed.sessions) {
+      if (
+        !row
+        || typeof row.tokenSha256 !== 'string'
+        || !/^[a-f0-9]{64}$/.test(row.tokenSha256)
+        || typeof row.username !== 'string'
+        || !row.username
+        || typeof row.userCreatedAt !== 'string'
+        || (row.role !== 'admin' && row.role !== 'user')
+        || !Number.isFinite(row.expiresAt)
+      ) {
+        pruned = true
+        continue
+      }
+      if (now > row.expiresAt) {
+        pruned = true
+        continue
+      }
+      this.sessions.set(row.tokenSha256, {
+        username: row.username,
+        userCreatedAt: row.userCreatedAt,
+        role: row.role,
+        expiresAt: row.expiresAt,
+      })
+    }
+    if (pruned) this.save()
+  }
+
+  private save(): void {
+    if (!this.filePath) return
+    mkdirSync(dirname(this.filePath), { recursive: true })
+    const doc: PersistedAuthSessionsDocument = {
+      version: 1,
+      sessions: [...this.sessions.entries()].map(([tokenSha256, session]) => ({ tokenSha256, ...session })),
+    }
+    const tmpPath = `${this.filePath}.${process.pid}.tmp`
+    writeFileSync(tmpPath, JSON.stringify(doc, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    renameSync(tmpPath, this.filePath)
   }
 }

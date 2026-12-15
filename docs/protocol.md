@@ -31,7 +31,7 @@
 
 ## 2. Hub <-> 统一 Web UI 接口契约
 
-所有 `/api/*` 请求在配置了 `webTokens` 时均需携带 `Authorization: Bearer <web-token>`。
+所有 `/api/*` 请求在配置了 `webTokens` 时均需携带 `Authorization: Bearer <web-token>`。个人账户登录会话默认保存在 `usersFile` 同目录的 `auth-sessions.json`，也可通过 `DSH_HUB_AUTH_SESSIONS_FILE` 或 `authSessionsFile` 指定位置；文件只保存令牌的 SHA-256 摘要、账户标识和到期时间，权限为 `0600`。会话固定 7 天到期，退出登录会立即删除对应摘要，Hub 重启不会使仍有效的会话失效。
 
 | 接口 | 方法 | 用途 |
 |---|---|---|

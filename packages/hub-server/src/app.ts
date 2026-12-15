@@ -276,7 +276,7 @@ export async function buildHubApp(
   const coordinator = coordination?.coordinator
   const userStore = new UserStore(config.usersFile)
   const apiKeyStore = new ApiKeyStore(config.apiKeysFile)
-  const sessionManager = new AuthSessionManager()
+  const sessionManager = new AuthSessionManager(undefined, config.authSessionsFile)
   const verifiedWsKeyMap = new WeakMap<FastifyRequest, VerifiedApiKeyPrincipal>()
   const verifiedTrustedSocketMap = new WeakMap<FastifyRequest, PersistedTrustedNodeRecord>()
   const app = Fastify({

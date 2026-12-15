@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { sha256Hex, type MaisBotModel, type TokenDigestEntry } from '@dsh-hub/protocol'
 
 export interface BotSessionGrant {
@@ -102,6 +103,8 @@ export interface HubServerConfig {
   readonly nodesFile?: string
   /** Optional YAML file path for user accounts & passwords (`users.yaml`). */
   readonly usersFile?: string
+  /** Optional JSON file path for persistent login sessions. Defaults beside usersFile. */
+  readonly authSessionsFile?: string
   /** Optional YAML file path for persistent node registration API keys (`api-keys.yaml`). */
   readonly apiKeysFile?: string
   readonly webhookConnectors: readonly MaisWebhookConnectorConfig[]
@@ -128,6 +131,7 @@ export interface RawHubConfigFile {
   botDispatchLedgerFile?: string
   nodesFile?: string
   usersFile?: string
+  authSessionsFile?: string
   apiKeysFile?: string
   webhookConnectors?: MaisWebhookConnectorConfig[]
 }
@@ -155,6 +159,9 @@ export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
       tags: k.tags,
     })),
   ]
+  const usersFile = raw.usersFile?.trim() || undefined
+  const authSessionsFile = raw.authSessionsFile?.trim()
+    || (usersFile ? join(dirname(usersFile), 'auth-sessions.json') : undefined)
   return {
     host: raw.host ?? '127.0.0.1',
     port: raw.port ?? 4080,
@@ -172,7 +179,8 @@ export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
     botSessionAccess: raw.botSessionAccess ?? [],
     botDispatchLedgerFile: raw.botDispatchLedgerFile,
     nodesFile: raw.nodesFile,
-    usersFile: raw.usersFile,
+    usersFile,
+    authSessionsFile,
     apiKeysFile: raw.apiKeysFile,
     webhookConnectors: raw.webhookConnectors ?? [],
   }
@@ -194,6 +202,7 @@ export function loadHubConfigFromEnv(configPath?: string): HubServerConfig {
     port: process.env['DSH_HUB_PORT'] ? Number(process.env['DSH_HUB_PORT']) : fileRaw.port,
     nodesFile: process.env['DSH_HUB_NODES_FILE'] ?? fileRaw.nodesFile ?? './data/nodes.json',
     usersFile: process.env['DSH_HUB_USERS_FILE'] ?? fileRaw.usersFile ?? './data/users.yaml',
+    authSessionsFile: process.env['DSH_HUB_AUTH_SESSIONS_FILE'] ?? fileRaw.authSessionsFile,
     apiKeysFile: process.env['DSH_HUB_API_KEYS_FILE'] ?? fileRaw.apiKeysFile ?? './data/api-keys.yaml',
     webDistDir: process.env['DSH_HUB_WEB_DIST'] ?? fileRaw.webDistDir,
     webTokens: [
