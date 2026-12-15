@@ -985,6 +985,10 @@ export async function buildHubApp(
         request: { sessionId, attachment },
       })
       if (!res.ok) {
+        request.log.warn(
+          { serverId: request.params.serverId, sessionId, code: res.error?.code, message: res.error?.message },
+          'node media fetch failed',
+        )
         const status = res.error?.code === 'session/attachment-invalid' ? 404 : 502
         return reply.code(status).send({ error: res.error?.code ?? 'media_fetch_failed', message: res.error?.message })
       }
@@ -1017,6 +1021,10 @@ export async function buildHubApp(
       options: {},
     })
     if (!res.ok) {
+      request.log.warn(
+        { serverId: request.params.serverId, sessionId, code: res.error?.code, message: res.error?.message },
+        'node media fetch failed',
+      )
       const code = res.error?.code
       const status = code === 'workspace-file/too-large'
         ? 413

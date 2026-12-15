@@ -693,12 +693,27 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
           const namespace = req.endpoint.slice(0, slash)
           const op = req.endpoint.slice(slash + 1)
           try {
+            const connectionService = typeof deps.ctx?.get === 'function'
+              ? (deps.ctx.get('connection' as never) as { browserPeer?: { signal?: { aborted?: boolean } } } | undefined)
+              : undefined
+            const liveBrowserPeer = connectionService?.browserPeer
+            const peer = liveBrowserPeer?.signal && !liveBrowserPeer.signal.aborted
+              ? liveBrowserPeer
+              : {
+                  id: `acp-bridge:${randomUUID()}`,
+                  ctx: deps.ctx,
+                  principal: { kind: 'owner' as const },
+                  interactions: 'answer' as const,
+                  signal: connectionAbort.signal,
+                  dispose: async () => {},
+                }
             const value = await deps.typertGateway.invoke({
               namespace,
               method: op,
               args: req.args ?? {},
+              peer,
               signal: connectionAbort.signal,
-            })
+            } as Parameters<TypertGateway['invoke']>[0])
             return { ok: true, value: encodeTypertValueForJson(value) } satisfies DshTypertExtResult as unknown as Record<string, unknown>
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
