@@ -15,7 +15,7 @@ test('configured private chat pairs one account and replies only to its prompt i
   const isolated = source.replace("import * as lark from '@larksuiteoapi/node-sdk';", 'const lark = globalThis.fakeLark;').replaceAll("./turn-watchdog.js", "./turn-watchdog.mjs").replaceAll("./ask-bridge.js", "./ask-bridge.mjs");
   const module = path.join(folder,'gateway.mjs');
   await writeFile(module, isolated);
-  const main = 'session-00000000-0000-4000-8000-000000000001';
+  const main = 'session-7dd5e9eb-bc2d-4b2b-8ea4-f5f9f823546a';
   let handlers, eventListener;
   const effects = [];
   let askHandler;
