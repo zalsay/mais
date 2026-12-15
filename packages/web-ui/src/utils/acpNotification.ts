@@ -1,5 +1,5 @@
 import type { HubDownlinkEvent } from '@dsh-hub/protocol'
-import type { ChatTimelineNode, HubSessionView, SessionModelsSnapshot, ToolCallEntry } from '../types.js'
+import type { ChatAttachmentItem, ChatTimelineNode, HubSessionView, SessionModelsSnapshot, ToolCallEntry } from '../types.js'
 
 export type AcpSessionNotification = Extract<HubDownlinkEvent, { channel: 'acp' }>['notification']
 
@@ -112,6 +112,53 @@ function extractAcpText(block: unknown): string {
   return ''
 }
 
+function extractAcpImage(block: unknown): ChatAttachmentItem | undefined {
+  if (!block || typeof block !== 'object') return undefined
+  const b = block as { type?: unknown; mimeType?: unknown; mediaType?: unknown; data?: unknown; name?: unknown }
+  if (b.type !== 'image' || typeof b.data !== 'string' || !b.data) return undefined
+  const rawMime = typeof b.mimeType === 'string' ? b.mimeType : (typeof b.mediaType === 'string' ? b.mediaType : '')
+  const mime = rawMime.trim().toLowerCase()
+  if (!/^image\/(?:png|jpeg|jpg|webp|gif|bmp|avif)$/i.test(mime)) return undefined
+  return {
+    kind: 'image',
+    name: typeof b.name === 'string' && b.name.trim() ? b.name.trim() : '图片',
+    mimeType: mime === 'image/jpg' ? 'image/jpeg' : mime,
+    previewUrl: `data:${mime === 'image/jpg' ? 'image/jpeg' : mime};base64,${b.data}`,
+  }
+}
+
+function mergeAcpAttachments(
+  existing: readonly ChatAttachmentItem[] | undefined,
+  incoming: readonly ChatAttachmentItem[],
+): ChatAttachmentItem[] {
+  if (!existing || existing.length === 0) return [...incoming]
+  const seen = new Set(existing.map(a => a.previewUrl || `${a.kind}:${a.name}`))
+  const next = [...existing]
+  for (const att of incoming) {
+    const key = att.previewUrl || `${att.kind}:${att.name}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    next.push(att)
+  }
+  return next
+}
+
+function extractAcpToolImages(content: unknown): ChatAttachmentItem[] {
+  if (!Array.isArray(content)) return []
+  const items: ChatAttachmentItem[] = []
+  for (const raw of content) {
+    if (!raw || typeof raw !== 'object') continue
+    const item = raw as { type?: unknown; content?: unknown }
+    const direct = extractAcpImage(item)
+    if (direct) items.push(direct)
+    else if (item.type === 'content' && item.content) {
+      const nested = extractAcpImage(item.content)
+      if (nested) items.push(nested)
+    }
+  }
+  return items
+}
+
 function extractAcpToolOutput(content: unknown, rawOutput: unknown): string {
   if (Array.isArray(content) && content.length > 0) {
     const parts: string[] = []
@@ -214,13 +261,20 @@ export function applyAcpSessionUpdate(
     }
     case 'agent_message_chunk': {
       const text = extractAcpText(update['content'])
-      if (text) {
+      const image = extractAcpImage(update['content'])
+      if (text || image) {
         const messageId = update['messageId']
-        if (typeof messageId === 'string' && messageId) {
+        if (text && typeof messageId === 'string' && messageId) {
           appendIdentifiedAcpText(nextMessages, messageId, text, now, 0)
         } else {
           const target = ensureStreamingAssistant()
-          nextMessages[nextMessages.length - 1] = { ...target, text: target.text + text, isStreaming: true }
+          const nextAtts = image ? mergeAcpAttachments(target.attachments, [image]) : target.attachments
+          nextMessages[nextMessages.length - 1] = {
+            ...target,
+            text: target.text + text,
+            ...(nextAtts ? { attachments: nextAtts } : {}),
+            isStreaming: true,
+          }
         }
         nextRunning = true
         nextStepLabel = '运行中…'
@@ -275,6 +329,7 @@ export function applyAcpSessionUpdate(
           const output = update['content'] || update['rawOutput'] !== undefined
             ? extractAcpToolOutput(update['content'], update['rawOutput'])
             : prev.output
+          const toolImages = extractAcpToolImages(update['content'])
           const nextName = typeof update['name'] === 'string' && update['name']
             ? update['name']
             : typeof update['title'] === 'string' && update['title']
@@ -286,9 +341,17 @@ export function applyAcpSessionUpdate(
             name: nextName,
             status,
             ...(output !== undefined ? { output } : {}),
+            ...(toolImages.length > 0 ? { attachments: mergeAcpAttachments(prev.attachments, toolImages) } : {}),
             ...(status === 'failed' ? { isError: true } : {}),
           }
-          nextMessages[i] = { ...msg, toolCalls: updatedCalls }
+          const nextMsgAtts = toolImages.length > 0
+            ? mergeAcpAttachments(msg.attachments, toolImages)
+            : msg.attachments
+          nextMessages[i] = {
+            ...msg,
+            toolCalls: updatedCalls,
+            ...(nextMsgAtts ? { attachments: nextMsgAtts } : {}),
+          }
           break
         }
       }

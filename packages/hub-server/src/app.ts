@@ -28,6 +28,13 @@ import { MAIS_MEMORY_KEY } from './coordinator-journal.js'
 import { createCoordinator } from './coordinator-runtime.js'
 import { MaisScheduler } from './mais-scheduler.js'
 import { configureMaisWebhooks } from './mais-webhook.js'
+import {
+  decodeTypertBytes,
+  imageMimeForPath,
+  MAX_IMAGE_BYTES,
+  MEDIA_SECURITY_HEADERS,
+  parseAttachmentQuery,
+} from './media.js'
 import { registerNativeChatRoutes } from './native-chat.js'
 import { createNativeWebAccess, nativeWebOwner } from './native-web-access.js'
 import type { AcpNodeConnection } from './node-connection.js'
@@ -950,6 +957,84 @@ export async function buildHubApp(
     return reply
       .header('content-type', exported.contentType)
       .header('content-disposition', `attachment; filename="${exported.filename}"`)
+      .send(buffer)
+  })
+
+  app.get<{
+    Params: { serverId: string }
+    Querystring: Record<string, unknown>
+  }>('/api/nodes/:serverId/media', async (request, reply) => {
+    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager, true).ok) return
+    const conn = requireOnlineConnection(registry, request.params.serverId, reply)
+    if (!conn) return
+    if (!conn.isDshNode) {
+      return reply.code(400).send({ error: 'dsh_extension_unsupported' })
+    }
+    const q = request.query ?? {}
+    const sessionId = typeof q.sessionId === 'string' ? q.sessionId.trim() : ''
+    if (!sessionId) {
+      return reply.code(400).send({ error: 'invalid_request', message: 'sessionId query parameter is required' })
+    }
+
+    if (typeof q.attachmentId === 'string' && q.attachmentId.trim()) {
+      const attachment = parseAttachmentQuery(q)
+      if (!attachment) {
+        return reply.code(400).send({ error: 'invalid_attachment_query' })
+      }
+      const res = await conn.callDshTypert('session/attachment', {
+        request: { sessionId, attachment },
+      })
+      if (!res.ok) {
+        const status = res.error?.code === 'session/attachment-invalid' ? 404 : 502
+        return reply.code(status).send({ error: res.error?.code ?? 'media_fetch_failed', message: res.error?.message })
+      }
+      const rawData = (res.value as { data?: unknown } | undefined)?.data
+      const buffer = decodeTypertBytes(rawData)
+      if (!buffer) {
+        return reply.code(502).send({ error: 'invalid_media_payload' })
+      }
+      if (buffer.byteLength > MAX_IMAGE_BYTES) {
+        return reply.code(413).send({ error: 'media_too_large' })
+      }
+      return reply
+        .headers(MEDIA_SECURITY_HEADERS)
+        .header('content-type', attachment.mediaType)
+        .header('cache-control', 'private, max-age=31536000, immutable')
+        .send(buffer)
+    }
+
+    const filePath = typeof q.path === 'string' ? q.path.trim() : ''
+    if (!filePath || filePath.includes('\0')) {
+      return reply.code(400).send({ error: 'invalid_request', message: 'path or attachmentId is required' })
+    }
+    const mime = imageMimeForPath(filePath)
+    if (!mime) {
+      return reply.code(400).send({ error: 'unsupported_media_type' })
+    }
+    const res = await conn.callDshTypert('workspaceFiles/readBytes', {
+      workspaceFileScopeId: sessionId,
+      path: filePath,
+      options: {},
+    })
+    if (!res.ok) {
+      const code = res.error?.code
+      const status = code === 'workspace-file/too-large'
+        ? 413
+        : (code === 'workspace-file/not-found' || code === 'gateway/lookup-not-found' ? 404 : 502)
+      return reply.code(status).send({ error: code ?? 'media_fetch_failed', message: res.error?.message })
+    }
+    const rawData = (res.value as { data?: unknown } | undefined)?.data
+    const buffer = decodeTypertBytes(rawData)
+    if (!buffer) {
+      return reply.code(502).send({ error: 'invalid_media_payload' })
+    }
+    if (buffer.byteLength > MAX_IMAGE_BYTES) {
+      return reply.code(413).send({ error: 'media_too_large' })
+    }
+    return reply
+      .headers(MEDIA_SECURITY_HEADERS)
+      .header('content-type', mime)
+      .header('cache-control', 'private, max-age=300')
       .send(buffer)
   })
 

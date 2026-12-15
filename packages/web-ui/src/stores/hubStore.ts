@@ -44,7 +44,15 @@ import type {
 } from '../types.js'
 import { appendIdentifiedAcpText, applyAcpSessionUpdate } from '../utils/acpNotification.js'
 import { extractLatestMessagePreview } from '../utils/botWorkspace.js'
+import { basenameOfPath, buildNodeMediaUrl, isImageFilePath } from '../utils/mediaUrl.js'
 import { groupSessionsByTitle, isWorkspaceVisibleSession } from '../utils/sessionGroups.js'
+
+export interface TimelineMediaContext {
+  readonly baseUrl?: string
+  readonly token?: string
+  readonly serverId: string
+  readonly sessionId: string
+}
 
 function sessionKey(serverId: string, sessionId: string): string {
   return `${serverId}::${sessionId}`
@@ -217,7 +225,24 @@ function mergeProjectedModels(
   }
 }
 
-function extractAttachmentsFromBlocks(content: unknown): ChatAttachmentItem[] {
+function mergeChatAttachments(
+  existing: readonly ChatAttachmentItem[] | undefined,
+  incoming: readonly ChatAttachmentItem[] | undefined,
+): ChatAttachmentItem[] | undefined {
+  if (!incoming || incoming.length === 0) return existing ? [...existing] : undefined
+  if (!existing || existing.length === 0) return [...incoming]
+  const seen = new Set(existing.map(a => a.previewUrl || a.attachmentRef?.attachmentId || a.filePath || `${a.kind}:${a.name}`))
+  const next = [...existing]
+  for (const att of incoming) {
+    const key = att.previewUrl || att.attachmentRef?.attachmentId || att.filePath || `${att.kind}:${att.name}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    next.push(att)
+  }
+  return next
+}
+
+function extractAttachmentsFromBlocks(content: unknown, mediaCtx?: TimelineMediaContext): ChatAttachmentItem[] {
   if (!Array.isArray(content)) return []
   const items: ChatAttachmentItem[] = []
   for (const raw of content) {
@@ -228,19 +253,75 @@ function extractAttachmentsFromBlocks(content: unknown): ChatAttachmentItem[] {
       data?: string
       name?: string
       size?: number
+      url?: string
+      path?: string
       attachment?: {
+        attachmentId?: string
         name?: string
         mediaType?: string
         bytes?: number
+        width?: number
+        height?: number
       }
     }
     if (block.type === 'image') {
-      const mimeType = block.mediaType ?? block.attachment?.mediaType
-      const name = block.name ?? block.attachment?.name ?? '图片'
-      const previewUrl = typeof block.data === 'string' && mimeType
-        ? `data:${mimeType};base64,${block.data}`
-        : undefined
-      items.push({ kind: 'image', name, mimeType, size: block.attachment?.bytes, previewUrl })
+      const ref = block.attachment
+      if (ref
+        && typeof ref.attachmentId === 'string' && ref.attachmentId
+        && typeof ref.mediaType === 'string' && ref.mediaType.startsWith('image/')
+        && typeof ref.bytes === 'number' && Number.isSafeInteger(ref.bytes) && ref.bytes > 0
+        && typeof ref.width === 'number' && Number.isSafeInteger(ref.width) && ref.width > 0
+        && typeof ref.height === 'number' && Number.isSafeInteger(ref.height) && ref.height > 0) {
+        const attachmentRef = {
+          attachmentId: ref.attachmentId,
+          mediaType: ref.mediaType,
+          bytes: ref.bytes,
+          width: ref.width,
+          height: ref.height,
+          ...(typeof ref.name === 'string' && ref.name.trim() ? { name: ref.name.trim() } : {}),
+        }
+        const name = attachmentRef.name ?? block.name ?? '图片'
+        const previewUrl = mediaCtx
+          ? buildNodeMediaUrl({ ...mediaCtx, attachment: attachmentRef })
+          : undefined
+        items.push({
+          kind: 'image',
+          name,
+          mimeType: ref.mediaType,
+          size: ref.bytes,
+          attachmentRef,
+          ...(previewUrl ? { previewUrl } : {}),
+        })
+        continue
+      }
+      const mimeType = block.mediaType ?? ref?.mediaType
+      const name = block.name ?? ref?.name ?? '图片'
+      if (typeof block.data === 'string' && block.data && mimeType && /^image\/(?:png|jpeg|jpg|webp|gif|bmp|avif)$/i.test(mimeType)) {
+        items.push({
+          kind: 'image',
+          name,
+          mimeType,
+          size: ref?.bytes,
+          previewUrl: `data:${mimeType};base64,${block.data}`,
+        })
+      } else if (typeof block.path === 'string' && isImageFilePath(block.path)) {
+        const cleanPath = block.path.trim()
+        items.push({
+          kind: 'image',
+          name: block.name?.trim() || basenameOfPath(cleanPath),
+          filePath: cleanPath,
+          ...(mediaCtx ? { previewUrl: buildNodeMediaUrl({ ...mediaCtx, path: cleanPath }) } : {}),
+        })
+      } else if (typeof block.url === 'string' && /^https?:\/\//i.test(block.url.trim())) {
+        items.push({
+          kind: 'image',
+          name,
+          mimeType,
+          previewUrl: block.url.trim(),
+        })
+      } else {
+        items.push({ kind: 'image', name, mimeType, size: ref?.bytes })
+      }
     } else if (block.type === 'file') {
       items.push({
         kind: 'file',
@@ -252,7 +333,11 @@ function extractAttachmentsFromBlocks(content: unknown): ChatAttachmentItem[] {
   return items
 }
 
-function applyToolResult(messages: ChatTimelineNode[], data: Record<string, unknown>): ChatTimelineNode | undefined {
+function applyToolResult(
+  messages: ChatTimelineNode[],
+  data: Record<string, unknown>,
+  mediaCtx?: TimelineMediaContext,
+): ChatTimelineNode | undefined {
   const result = data['message'] as {
     source?: { kind?: string; callId?: string }
     content?: Array<{ type?: string; toolCallId?: string; callId?: string; content?: unknown; isError?: boolean }>
@@ -263,19 +348,48 @@ function applyToolResult(messages: ChatTimelineNode[], data: Record<string, unkn
   if (!callId || !block) return
   const isError = Boolean(data['error'] || block.isError)
   const content = block.content
-  const output = typeof content === 'string' ? content : Array.isArray(content)
-    && content.every(item => item?.type === 'text' && typeof item.text === 'string')
-    ? content.map(item => item.text).join('\n')
-    : JSON.stringify(content ?? '', null, 2)
+  const toolImages = extractAttachmentsFromBlocks(content, mediaCtx).filter(att => att.kind === 'image')
+  let output: string
+  if (typeof content === 'string') {
+    output = content
+  } else if (Array.isArray(content)) {
+    const textParts = content
+      .filter((item): item is { type?: string; text?: string } => Boolean(item && item.type === 'text' && typeof item.text === 'string'))
+      .map(item => item.text!)
+    if (textParts.length > 0 && textParts.length + toolImages.length === content.length) {
+      output = textParts.join('\n')
+    } else if (toolImages.length > 0 && textParts.length > 0) {
+      output = textParts.join('\n')
+    } else if (toolImages.length > 0) {
+      output = toolImages.map(img => `[图片: ${img.name}]`).join('\n')
+    } else {
+      output = JSON.stringify(content ?? '', null, 2)
+    }
+  } else {
+    output = JSON.stringify(content ?? '', null, 2)
+  }
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]!
     const calls = message.toolCalls
     const index = calls?.findIndex(call => call.callId === callId) ?? -1
     if (!calls || index < 0) continue
     const toolCalls = [...calls]
-    toolCalls[index] = { ...toolCalls[index]!, status: isError ? 'failed' : 'completed', output, isError }
-    messages[i] = { ...message, toolCalls }
-    return message
+    toolCalls[index] = {
+      ...toolCalls[index]!,
+      status: isError ? 'failed' : 'completed',
+      output,
+      isError,
+      ...(toolImages.length > 0 ? { attachments: toolImages } : {}),
+    }
+    const nextAttachments = toolImages.length > 0
+      ? mergeChatAttachments(message.attachments, toolImages)
+      : message.attachments
+    messages[i] = {
+      ...message,
+      toolCalls,
+      ...(nextAttachments ? { attachments: nextAttachments } : {}),
+    }
+    return messages[i]
   }
 }
 
@@ -291,6 +405,7 @@ function finishAssistantTurn(message: ChatTimelineNode): ChatTimelineNode {
 export function foldRawEventsToTimeline(
   entries: Array<{ event: { seq: number; time: number; type: string; data: Record<string, unknown> } }>,
   running = true,
+  mediaCtx?: TimelineMediaContext,
 ): {
   messages: ChatTimelineNode[]
   todos: TodoEntry[]
@@ -333,7 +448,7 @@ export function foldRawEventsToTimeline(
       finishReplayedAcpReply()
       activeAssistant = undefined
       const text = extractTextFromBlocks(event.data['content'])
-      const attachments = extractAttachmentsFromBlocks(event.data['content'])
+      const attachments = extractAttachmentsFromBlocks(event.data['content'], mediaCtx)
       const source = event.data['source'] as { kind?: string; callId?: string; outcome?: string } | undefined
       if (source?.kind === 'user' && (text || attachments.length > 0)) {
         messages.push({
@@ -401,13 +516,18 @@ export function foldRawEventsToTimeline(
         if (block.type === 'text' && block.text) text += block.text
         else if (block.type === 'reasoning' && block.text) reasoning += block.text
       }
+      const attachments = extractAttachmentsFromBlocks(msg?.content, mediaCtx).filter(att => att.kind === 'image')
       const cleanText = text.trim() ? text : ''
-      if (cleanText || reasoning || activeAssistant) {
+      if (cleanText || reasoning || attachments.length > 0 || activeAssistant) {
         const target = ensureAssistant(event.seq, event.time)
+        const nextAttachments = attachments.length > 0
+          ? mergeChatAttachments(target.attachments, attachments)
+          : target.attachments
         activeAssistant = {
           ...target,
           text: cleanText || target.text,
           reasoning: reasoning || target.reasoning,
+          ...(nextAttachments ? { attachments: nextAttachments } : {}),
           isStreaming: false,
         }
         messages[messages.length - 1] = activeAssistant
@@ -434,8 +554,35 @@ export function foldRawEventsToTimeline(
       activeAssistant = { ...target, toolCalls }
       messages[messages.length - 1] = activeAssistant
     } else if (event.type === 'tool/result') {
-      const updated = applyToolResult(messages, event.data)
-      if (updated && updated === activeAssistant) activeAssistant = messages[messages.length - 1]
+      const updated = applyToolResult(messages, event.data, mediaCtx)
+      if (updated && activeAssistant && updated.id === activeAssistant.id) {
+        activeAssistant = messages[messages.length - 1]
+      }
+    } else if (event.type === 'deliverables/presented') {
+      const files = Array.isArray(event.data['files']) ? event.data['files'] : []
+      const presentedImages: ChatAttachmentItem[] = []
+      for (const rawFile of files) {
+        if (!rawFile || typeof rawFile !== 'object') continue
+        const file = rawFile as { path?: unknown; description?: unknown }
+        if (typeof file.path !== 'string' || !isImageFilePath(file.path)) continue
+        const cleanPath = file.path.trim()
+        const desc = typeof file.description === 'string' && file.description.trim() ? file.description.trim() : undefined
+        presentedImages.push({
+          kind: 'image',
+          name: desc || basenameOfPath(cleanPath),
+          filePath: cleanPath,
+          ...(mediaCtx ? { previewUrl: buildNodeMediaUrl({ ...mediaCtx, path: cleanPath }) } : {}),
+        })
+      }
+      if (presentedImages.length > 0) {
+        const target = ensureAssistant(event.seq, event.time)
+        const nextAttachments = mergeChatAttachments(target.attachments, presentedImages)
+        activeAssistant = {
+          ...target,
+          ...(nextAttachments ? { attachments: nextAttachments } : {}),
+        }
+        messages[messages.length - 1] = activeAssistant
+      }
     } else if (event.type === 'todo/write') {
       const list = event.data['todos'] as TodoEntry[] | undefined
       if (Array.isArray(list)) todos = list
@@ -554,7 +701,13 @@ export const useHubStore = defineStore('hub', () => {
   const legacyMainMessages = computed(() => [...coordinatorMessages.value, ...coordinatorRemoteMessages.value]
     .sort((a, b) => a.time - b.time || a.id.localeCompare(b.id, undefined, { numeric: true })))
   const mainChatMessages = computed<readonly CoordinatorMessage[]>(() => maisNativeWeb.value.kind === 'native'
-    ? [...nativeChat.messages.map(message => ({ id: message.id, role: message.role, text: message.text, time: message.time })),
+    ? [...nativeChat.messages.map(message => ({
+          id: message.id,
+          role: message.role,
+          text: message.text,
+          time: message.time,
+          ...(message.attachments?.length ? { attachments: [...message.attachments] } : {}),
+        })),
         ...coordinatorRemoteMessages.value].sort((a, b) => a.time - b.time)
     : legacyMainMessages.value)
   let nativeWebRequest: AbortController | undefined
@@ -1418,15 +1571,21 @@ export const useHubStore = defineStore('hub', () => {
         let nextGoal = cur.goal
         let nextModels = cur.models
         let nextModelLabel = cur.modelLabel
+        const mediaCtx: TimelineMediaContext = {
+          baseUrl: hubBaseUrl.value,
+          token: webToken.value,
+          serverId: event.serverId,
+          sessionId: sid,
+        }
         if (ev.type === 'tool/result') {
-          applyToolResult(nextMessages, ev.data)
+          applyToolResult(nextMessages, ev.data, mediaCtx)
         } else if (ev.type === 'turn/end') {
           const index = nextMessages.findLastIndex(message => message.role !== 'system-notice')
           const tail = nextMessages[index]
           if (tail?.role === 'assistant') nextMessages[index] = finishAssistantTurn(tail)
         }
         if (!alreadyHaveSeq && ev.type !== 'tool/result') {
-          const folded = foldRawEventsToTimeline([{ event: ev }])
+          const folded = foldRawEventsToTimeline([{ event: ev }], true, mediaCtx)
           if (folded.todos.length > 0) nextTodos = folded.todos
           if (folded.goal !== undefined) nextGoal = folded.goal
           if (folded.modelSelection) {
@@ -1436,6 +1595,7 @@ export const useHubStore = defineStore('hub', () => {
           for (const item of folded.messages) {
             const last = nextMessages[nextMessages.length - 1]
             if (item.role === 'assistant' && last?.role === 'assistant' && (last.isStreaming || cur.running)) {
+              const mergedAtts = mergeChatAttachments(last.attachments, item.attachments)
               nextMessages[nextMessages.length - 1] = {
                 ...last,
                 seq: item.seq || last.seq,
@@ -1448,6 +1608,7 @@ export const useHubStore = defineStore('hub', () => {
                 toolCalls: item.toolCalls?.length
                   ? mergeToolCalls(last.toolCalls ?? [], item.toolCalls)
                   : last.toolCalls,
+                ...(mergedAtts ? { attachments: mergedAtts } : {}),
                 isStreaming: item.isStreaming,
               }
             } else {
@@ -1845,7 +2006,13 @@ export const useHubStore = defineStore('hub', () => {
         ])
         const earliestSeq = history.events[0]?.event.seq
         const latest = sessionsMap.value.get(k) ?? cur
-        const folded = foldRawEventsToTimeline(history.events, latest.running)
+        const mediaCtx: TimelineMediaContext = {
+          baseUrl: hubBaseUrl.value,
+          token: webToken.value,
+          serverId,
+          sessionId,
+        }
+        const folded = foldRawEventsToTimeline(history.events, latest.running, mediaCtx)
         const baseGoal = folded.goal !== undefined ? folded.goal : latest.goal
         const parsedLiveGoal = liveGoal ? parseNativeGoal(liveGoal) : undefined
         const resolvedGoal = parsedLiveGoal && (!baseGoal || (parsedLiveGoal.id === baseGoal.id && parsedLiveGoal.revision >= baseGoal.revision))
@@ -2028,7 +2195,12 @@ export const useHubStore = defineStore('hub', () => {
         beforeSeq: cur.earliestSeq,
         maxMessages: 50,
       })
-      const folded = foldRawEventsToTimeline(history.events, false)
+      const folded = foldRawEventsToTimeline(history.events, false, {
+        baseUrl: hubBaseUrl.value,
+        token: webToken.value,
+        serverId: cur.serverId,
+        sessionId: cur.sessionId,
+      })
       const latest = sessionsMap.value.get(cur.key) ?? cur
       sessionsMap.value.set(cur.key, {
         ...latest,

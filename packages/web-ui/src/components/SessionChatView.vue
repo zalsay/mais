@@ -3,9 +3,12 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 import type { HubSessionView, SessionStatusCategory, ToolCallEntry } from '../types.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
+import type { MarkdownImageContext } from '../utils/mediaUrl.js'
 import { nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
 import BotIcon from './BotIcon.vue'
+import ChatImageGallery from './ChatImageGallery.vue'
 import DshComposer, { type ComposerMenuItem, type PendingAttachmentPayload } from './DshComposer.vue'
+import ImageLightbox from './ImageLightbox.vue'
 import MaisGoalBar from './MaisGoalBar.vue'
 import MaisInteractionCards from './MaisInteractionCards.vue'
 import StatusDot from './StatusDot.vue'
@@ -14,6 +17,20 @@ const store = useHubStore()
 const session = computed<HubSessionView>(() => store.activeSession!)
 const sessionBotColor = computed(() => store.nodeAppearance(session.value.serverId).botColor)
 const sessionThemeStyle = computed(() => serverThemeStyle(sessionBotColor.value))
+const previewImage = ref<{ src: string; alt: string } | null>(null)
+const sessionMarkdownImageCtx = computed<MarkdownImageContext>(() => ({
+  kind: 'node',
+  baseUrl: store.hubBaseUrl,
+  token: store.webToken,
+  serverId: session.value.serverId,
+  sessionId: session.value.sessionId,
+  cwd: session.value.cwd,
+}))
+function onSessionMarkdownClick(event: MouseEvent): void {
+  handleMarkdownClick(event, (src, alt) => {
+    previewImage.value = { src, alt }
+  })
+}
 
 const scrollContainerEl = ref<HTMLElement | null>(null)
 const switcherButton = ref<HTMLButtonElement | null>(null)
@@ -747,24 +764,19 @@ async function saveEditQueue(id: string): Promise<void> {
               </div>
               <template v-else>
                 <div class="bg-studio-accent text-studio-on-accent font-medium rounded-2xl rounded-tr-sm px-4 py-2.5 text-sm leading-relaxed flex flex-col gap-2">
-                  <div v-if="m.attachments && m.attachments.length > 0" class="flex flex-wrap gap-1.5">
-                    <template v-for="(att, idx) in m.attachments" :key="`${m.id}-att-${idx}`">
-                      <img
-                        v-if="att.kind === 'image' && att.previewUrl"
-                        :src="att.previewUrl"
-                        :alt="att.name"
-                        class="w-20 h-20 rounded-lg object-cover border border-white/20"
-                      />
-                      <span
-                        v-else
-                        class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black/15 text-[11px] font-mono"
-                      >
-                        <span class="material-symbols-outlined ui-icon-sm">
-                          {{ att.kind === 'image' ? 'image' : 'description' }}
-                        </span>
-                        <span class="truncate max-w-44">{{ att.name }}</span>
-                      </span>
-                    </template>
+                  <ChatImageGallery
+                    v-if="m.attachments?.some(a => a.kind === 'image')"
+                    :images="m.attachments!"
+                  />
+                  <div v-if="m.attachments?.some(a => a.kind !== 'image')" class="flex flex-wrap gap-1.5">
+                    <span
+                      v-for="(att, idx) in m.attachments!.filter(a => a.kind !== 'image')"
+                      :key="`${m.id}-file-${idx}`"
+                      class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black/15 text-[11px] font-mono"
+                    >
+                      <span class="material-symbols-outlined ui-icon-sm">description</span>
+                      <span class="truncate max-w-44">{{ att.name }}</span>
+                    </span>
                   </div>
                   <div v-if="m.text" class="whitespace-pre-wrap">
                     <span v-if="m.isSteer" class="inline-block mr-1.5 px-1.5 py-0.5 rounded bg-slate-950/20 text-[10px] font-mono">STEER</span>
@@ -878,6 +890,11 @@ async function saveEditQueue(id: string): Promise<void> {
                           <div v-if="tc.output" :class="tc.isError ? 'text-rose-300' : 'text-studio-ink'" class="whitespace-pre-wrap break-all">
                             {{ tc.output }}
                           </div>
+                          <ChatImageGallery
+                            v-if="tc.attachments?.length"
+                            :images="tc.attachments"
+                            compact
+                          />
                         </div>
                       </div>
                     </div>
@@ -888,8 +905,12 @@ async function saveEditQueue(id: string): Promise<void> {
                 <div
                   v-if="m.text.trim()"
                   class="dsh-markdown text-sm text-studio-ink"
-                  v-html="renderSafeMarkdown(m.text)"
-                  @click="handleMarkdownClick"
+                  v-html="renderSafeMarkdown(m.text, { imageContext: sessionMarkdownImageCtx })"
+                  @click="onSessionMarkdownClick"
+                />
+                <ChatImageGallery
+                  v-if="m.attachments?.some(a => a.kind === 'image')"
+                  :images="m.attachments!"
                 />
               </div>
               <div class="flex items-center gap-1 px-1">
@@ -1206,6 +1227,12 @@ async function saveEditQueue(id: string): Promise<void> {
       </aside>
     </Transition>
   </section>
+  <ImageLightbox
+    v-if="previewImage"
+    :src="previewImage.src"
+    :alt="previewImage.alt"
+    @close="previewImage = null"
+  />
 </template>
 
 

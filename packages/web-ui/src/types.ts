@@ -2,6 +2,15 @@ import type { HubNodeInfo, HubSessionSummary } from '@dsh-hub/protocol'
 
 export type SessionStatusCategory = 'running' | 'pending' | 'error' | 'idle'
 
+export interface ChatImageAttachmentRef {
+  readonly attachmentId: string
+  readonly mediaType: string
+  readonly bytes: number
+  readonly width: number
+  readonly height: number
+  readonly name?: string
+}
+
 export interface ToolCallEntry {
   readonly callId: string
   readonly name: string
@@ -9,6 +18,7 @@ export interface ToolCallEntry {
   readonly status: 'running' | 'completed' | 'failed' | 'unconfirmed'
   readonly output?: string
   readonly isError?: boolean
+  readonly attachments?: ChatAttachmentItem[]
 }
 
 export interface ChatAttachmentItem {
@@ -17,6 +27,8 @@ export interface ChatAttachmentItem {
   readonly mimeType?: string
   readonly size?: number
   readonly previewUrl?: string
+  readonly attachmentRef?: ChatImageAttachmentRef
+  readonly filePath?: string
 }
 
 export interface ChatTimelineNode {
@@ -178,6 +190,7 @@ export interface CoordinatorMessage {
   readonly id: string
   readonly role: 'user' | 'assistant'
   readonly text: string
+  readonly attachments?: readonly ChatAttachmentItem[]
   readonly badge?: string
   readonly thinkingAgent?: string
   readonly mentionState?: 'thinking' | 'done' | 'pending' | 'error'

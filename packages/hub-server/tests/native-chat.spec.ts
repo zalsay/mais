@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import Fastify from 'fastify'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer, type WebSocket } from 'ws'
-import { registerNativeChatRoutes } from '../src/native-chat.js'
+import { registerNativeChatRoutes, projectNativeMessage } from '../src/native-chat.js'
 import { resolveHubConfig, startHubServer, UserStore } from '../src/index.js'
 
 interface MockDshHarness {
@@ -37,6 +37,22 @@ async function startMockDsh(options?: {
       res.end('ok')
       return
     }
+    if (url.pathname === '/api/file') {
+      const p = url.searchParams.get('path')
+      const v = url.searchParams.get('v')
+      if (!v) {
+        res.writeHead(302, { location: `/api/file?path=${encodeURIComponent(p ?? '')}&v=1` })
+        res.end()
+        return
+      }
+      if (p === '/workspace/out/diagram.png') {
+        res.writeHead(200, { 'content-type': 'image/png' })
+        res.end(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+        return
+      }
+      res.writeHead(404).end('not found')
+      return
+    }
     const chunks: Buffer[] = []
     for await (const c of req) chunks.push(c as Buffer)
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
@@ -66,6 +82,39 @@ async function startMockDsh(options?: {
       respondPayloads.push({ method: body.method, args: reqPayload ?? {} })
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value: { accepted: true } } }))
+      return
+    }
+    if (url.pathname === '/api/session/attachment') {
+      const reqPayload = body.payload?.args?.request as { attachment?: Record<string, unknown> } | undefined
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        type: 'server-response',
+        rpcId,
+        result: {
+          ok: true,
+          value: {
+            attachment: reqPayload?.attachment,
+            data: Buffer.from([137, 80, 78, 71, 1, 2, 3, 4]).toString('base64'),
+          },
+        },
+      }))
+      return
+    }
+    if (url.pathname === '/api/workspaceFiles/stat') {
+      const args = body.payload?.args ?? {}
+      const rel = String(args.path ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        type: 'server-response',
+        rpcId,
+        result: {
+          ok: true,
+          value: {
+            absolutePath: rel === 'out/diagram.png' ? '/workspace/out/diagram.png' : `/workspace/${rel}`,
+            version: 'v1',
+          },
+        },
+      }))
       return
     }
     if (url.pathname === '/api/session/page') {
@@ -642,6 +691,116 @@ describe('native-chat Ask-User & Approval bridge', () => {
       type: 'question/resolved',
       eventId: 'call-continued-1',
     })
+  })
+
+  it('projects DSH image events and serves /api/mais-bot/chat/media for attachments and workspace files', async () => {
+    expect(projectNativeMessage({
+      event: {
+        seq: 1,
+        time: 1000,
+        type: 'user/message',
+        data: {
+          source: { kind: 'user', rpcId: 'r1' },
+          content: [
+            { type: 'text', text: '看下截图' },
+            {
+              type: 'image',
+              attachment: { attachmentId: 'sha256:att1', mediaType: 'image/png', bytes: 8, width: 10, height: 10, name: 'screen.png' },
+            },
+          ],
+        },
+      },
+    })).toMatchObject({
+      seq: 1,
+      role: 'user',
+      attachments: [{
+        kind: 'image',
+        name: 'screen.png',
+        mimeType: 'image/png',
+        size: 8,
+        previewUrl: '/api/mais-bot/chat/media?attachmentId=sha256%3Aatt1&mediaType=image%2Fpng&bytes=8&width=10&height=10&name=screen.png',
+      }],
+    })
+
+    expect(projectNativeMessage({
+      event: {
+        seq: 2,
+        time: 2000,
+        type: 'tool/result',
+        data: {
+          message: {
+            content: [{
+              type: 'tool-result',
+              toolCallId: 'tc-img',
+              content: [
+                { type: 'text', text: 'read screenshot' },
+                { type: 'image', attachment: { attachmentId: 'sha256:att2', mediaType: 'image/webp', bytes: 20, width: 12, height: 12 } },
+              ],
+            }],
+          },
+        },
+      },
+    })).toMatchObject({
+      seq: 2,
+      role: 'assistant',
+      text: '',
+      attachments: [{ kind: 'image', mimeType: 'image/webp' }],
+    })
+
+    expect(projectNativeMessage({
+      event: {
+        seq: 3,
+        time: 3000,
+        type: 'deliverables/presented',
+        data: {
+          turn: 1,
+          callId: 'c-present',
+          files: [
+            { path: '/workspace/out/diagram.png', description: '架构图' },
+            { path: '/workspace/notes.md', description: '说明' },
+          ],
+        },
+      },
+    })).toEqual({
+      id: 'native-3',
+      seq: 3,
+      time: 3000,
+      role: 'assistant',
+      text: '',
+      attachments: [{
+        kind: 'image',
+        name: '架构图',
+        mimeType: 'image/png',
+        previewUrl: '/api/mais-bot/chat/media?path=%2Fworkspace%2Fout%2Fdiagram.png',
+      }],
+    })
+
+    const dsh = await startMockDsh()
+    cleanups.push(() => dsh.close())
+
+    const app = Fastify()
+    registerNativeChatRoutes(app, () => 'sisu', () => ({
+      baseUrl: dsh.baseUrl,
+      token: 'secret',
+      sessionId: 'sess-main',
+    }))
+    await app.listen({ host: '127.0.0.1', port: 0 })
+    cleanups.push(() => app.close())
+    const hubAddr = app.server.address() as { port: number }
+    const hubUrl = `http://127.0.0.1:${hubAddr.port}`
+
+    const bad = await fetch(`${hubUrl}/api/mais-bot/chat/media?path=/workspace/secret.txt`)
+    expect(bad.status).toBe(400)
+
+    const att = await fetch(`${hubUrl}/api/mais-bot/chat/media?attachmentId=sha256:1&mediaType=image/png&bytes=8&width=4&height=4`)
+    expect(att.status).toBe(200)
+    expect(att.headers.get('content-type')).toBe('image/png')
+    expect(Buffer.from(await att.arrayBuffer())).toEqual(Buffer.from([137, 80, 78, 71, 1, 2, 3, 4]))
+
+    const relFile = await fetch(`${hubUrl}/api/mais-bot/chat/media?path=out/diagram.png`)
+    expect(relFile.status).toBe(200)
+    expect(relFile.headers.get('content-type')).toBe('image/png')
+    expect(Buffer.from(await relFile.arrayBuffer())).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
   })
 })
 

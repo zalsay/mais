@@ -1,6 +1,8 @@
 import { Marked, Renderer, type Tokens } from 'marked'
+import { resolveMarkdownImageSrc, type MarkdownImageContext } from './mediaUrl.js'
 
 const SAFE_URL_RE = /^(?:https?:|mailto:|\/(?!\/)|#)/i
+let activeImageContext: MarkdownImageContext | undefined
 
 function escapeHtml(raw: string): string {
   return raw
@@ -52,10 +54,10 @@ renderer.link = function ({ href, title, tokens }: Tokens.Link): string {
 }
 
 renderer.image = function ({ href, text, title }: Tokens.Image): string {
-  const safeHref = isSafeUrl(href)
+  const safeHref = resolveMarkdownImageSrc(href, activeImageContext)
   if (!safeHref) return escapeHtml(text || '')
   const titleAttr = title ? ` title="${escapeHtml(title)}"` : ''
-  return `<img src="${escapeHtml(safeHref)}" alt="${escapeHtml(text || '')}"${titleAttr} loading="lazy">`
+  return `<img class="dsh-md-img" src="${escapeHtml(safeHref)}" alt="${escapeHtml(text || '')}"${titleAttr} loading="lazy" data-md-img>`
 }
 
 renderer.table = function (token: Tokens.Table): string {
@@ -69,15 +71,33 @@ const marked = new Marked({
 })
 
 /** Render markdown safely by escaping raw HTML and sanitizing links while keeping code blocks verbatim. */
-export function renderSafeMarkdown(source: string): string {
+export function renderSafeMarkdown(
+  source: string,
+  options?: { readonly imageContext?: MarkdownImageContext },
+): string {
   if (!source) return ''
-  return marked.parse(source, { async: false }) as string
+  activeImageContext = options?.imageContext
+  try {
+    return marked.parse(source, { async: false }) as string
+  } finally {
+    activeImageContext = undefined
+  }
 }
 
-/** Handle copy-button clicks inside rendered `.md-code-block` containers. */
-export function handleMarkdownClick(event: MouseEvent): void {
+/** Handle copy-button and image clicks inside rendered markdown containers. */
+export function handleMarkdownClick(
+  event: MouseEvent,
+  onImageClick?: (src: string, alt: string) => void,
+): void {
   const target = event.target
   if (!(target instanceof Element)) return
+  if (onImageClick) {
+    const img = target.closest('img[data-md-img]')
+    if (img instanceof HTMLImageElement && img.src) {
+      onImageClick(img.src, img.alt || '图片')
+      return
+    }
+  }
   const button = target.closest('[data-md-copy]')
   if (!(button instanceof HTMLButtonElement)) return
   const block = button.closest('.md-code-block')

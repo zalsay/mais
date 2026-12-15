@@ -8,7 +8,10 @@ import { botAccentStyle, botStatusDotStyle, botTextColorStyle, effectiveBotColor
 import { buildBotDisplayMessages, buildJoinedBotsList, formatCoordinatorThinkingLabel, formatRecentMessageTime, isJoinedBotHistoryLoading, isJoinedBotsListLoading, resolveMentionAppearance, type JoinedBotItem } from '../utils/botWorkspace.js'
 import { createMobilePaneSwipeHandlers } from '../utils/mobileSwipe.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
+import type { MarkdownImageContext } from '../utils/mediaUrl.js'
 import BotIcon from './BotIcon.vue'
+import ChatImageGallery from './ChatImageGallery.vue'
+import ImageLightbox from './ImageLightbox.vue'
 import MaisBotDefaultModelCard from './MaisBotDefaultModelCard.vue'
 import MaisBotThinkingPill from './MaisBotThinkingPill.vue'
 import MaisGoalBar from './MaisGoalBar.vue'
@@ -53,6 +56,16 @@ const legacyMainChat = computed(() => store.maisNativeWeb.kind === 'legacy')
 const nativeMainChat = computed(() => store.maisNativeWeb.kind === 'native')
 const mainDefaultModelEndpoint = computed(() => nativeMainChat.value ? maisNativeChatEndpoint(store.hubBaseUrl) : undefined)
 const mainChatAvailable = computed(() => legacyMainChat.value || nativeMainChat.value)
+const previewImage = ref<{ src: string; alt: string } | null>(null)
+const nativeMarkdownImageCtx = computed<MarkdownImageContext>(() => ({
+  kind: 'native',
+  baseUrl: store.hubBaseUrl,
+}))
+function onBotMarkdownClick(event: MouseEvent): void {
+  handleMarkdownClick(event, (src, alt) => {
+    previewImage.value = { src, alt }
+  })
+}
 let pagingMainHistory = false
 const localRosterOpenMobile = ref(false)
 const rosterOpenMobile = computed({
@@ -219,6 +232,18 @@ const activeJoinedSession = computed<HubSessionView | undefined>(() => {
   if (!bot) return undefined
   if (store.activeSession?.key === bot.key) return store.activeSession
   return store.sessions.find(s => s.key === bot.key)
+})
+const joinedMarkdownImageCtx = computed<MarkdownImageContext | undefined>(() => {
+  const bot = activeJoinedBot.value
+  if (!bot) return undefined
+  return {
+    kind: 'node',
+    baseUrl: store.hubBaseUrl,
+    token: store.webToken,
+    serverId: bot.serverId,
+    sessionId: bot.sessionId,
+    cwd: activeJoinedSession.value?.cwd,
+  }
 })
 
 const isActiveJoinedHistoryLoading = computed(() =>
@@ -1664,7 +1689,20 @@ onBeforeUnmount(() => {
                             <span :style="botTextColorStyle(mentionAppearance(mention, m.sessionTarget).botColor)">{{ mention }}</span>
                           </span>
                         </span>
-                        <span>{{ m.text }}</span>
+                        <ChatImageGallery
+                          v-if="m.attachments?.some(a => a.kind === 'image')"
+                          :images="m.attachments!"
+                        />
+                        <div v-if="m.attachments?.some(a => a.kind !== 'image')" class="dsb-uatt-row">
+                          <span
+                            v-for="(att, idx) in m.attachments!.filter(a => a.kind !== 'image')"
+                            :key="`${m.id}-file-${idx}`"
+                            class="dsb-ufile-pill"
+                          >
+                            {{ att.name }}
+                          </span>
+                        </div>
+                        <span v-if="m.text">{{ m.text }}</span>
                       </div>
                       <div v-if="m.text.trim() || formatMessageTime(m.time)" class="bt-urow-actions">
                         <span v-if="formatMessageTime(m.time)" class="bt-msg-time">{{ formatMessageTime(m.time) }}</span>
@@ -1695,7 +1733,7 @@ onBeforeUnmount(() => {
                     </template>
                   </div>
 
-                  <div v-else-if="m.text.trim() || m.badge || m.thinkingAgent" class="bt-astack">
+                  <div v-else-if="m.text.trim() || m.badge || m.thinkingAgent || (m.attachments?.length ?? 0) > 0" class="bt-astack">
                     <div
                       v-if="m.thinkingAgent || m.badge"
                       class="bt-claim flex flex-wrap items-center gap-1.5 min-w-0"
@@ -1723,15 +1761,25 @@ onBeforeUnmount(() => {
                     <div v-if="m.thinkingAgent && (m.mentionState ?? 'thinking') === 'thinking'" class="dsb-thinking-row">
                       <MaisBotThinkingPill :label="`${m.thinkingAgent} 正在思考…`" />
                     </div>
-                    <div v-else-if="m.text.trim()" class="bt-msg">
+                    <div v-else-if="m.text.trim() || (m.attachments?.length ?? 0) > 0" class="bt-msg">
                       <div class="bt-msg-line">
-                        <div class="bt-bubble">
-                          <div class="bt-md" v-html="renderSafeMarkdown(m.text)" @click="handleMarkdownClick" />
+                        <div class="bt-bubble flex flex-col gap-2">
+                          <div
+                            v-if="m.text.trim()"
+                            class="bt-md"
+                            v-html="renderSafeMarkdown(m.text, { imageContext: nativeMarkdownImageCtx })"
+                            @click="onBotMarkdownClick"
+                          />
+                          <ChatImageGallery
+                            v-if="m.attachments?.some(a => a.kind === 'image')"
+                            :images="m.attachments!"
+                          />
                         </div>
                       </div>
                       <div v-if="!mainThinkingActive || m.id !== store.mainChatMessages.at(-1)?.id" class="bt-msg-actions">
                         <span v-if="formatMessageTime(m.time)" class="bt-msg-time">{{ formatMessageTime(m.time) }}</span>
                         <button
+                          v-if="m.text.trim()"
                           type="button"
                           class="bt-msg-action"
                           :aria-label="copiedMessageKey === m.id ? '已复制' : '复制回复'"
@@ -1812,11 +1860,18 @@ onBeforeUnmount(() => {
                       </div>
                       <template v-else>
                         <div class="bt-ubody">
-                          <div v-if="m.attachments?.length" class="dsb-uatt-row">
-                            <template v-for="(att, idx) in m.attachments" :key="`${m.id}-att-${idx}`">
-                              <img v-if="att.kind === 'image' && att.previewUrl" :src="att.previewUrl" :alt="att.name" class="dsb-uimg" />
-                              <span v-else class="dsb-ufile-pill">{{ att.name }}</span>
-                            </template>
+                          <ChatImageGallery
+                            v-if="m.attachments?.some(a => a.kind === 'image')"
+                            :images="m.attachments!"
+                          />
+                          <div v-if="m.attachments?.some(a => a.kind !== 'image')" class="dsb-uatt-row">
+                            <span
+                              v-for="(att, idx) in m.attachments!.filter(a => a.kind !== 'image')"
+                              :key="`${m.id}-file-${idx}`"
+                              class="dsb-ufile-pill"
+                            >
+                              {{ att.name }}
+                            </span>
                           </div>
                           <span v-if="m.text">{{ m.text }}</span>
                         </div>
@@ -1855,7 +1910,7 @@ onBeforeUnmount(() => {
                       </div>
                     </div>
 
-                    <div v-else-if="m.role === 'assistant' && (m.reasoning || m.toolCalls.length > 0 || m.text.trim())" class="bt-astack">
+                    <div v-else-if="m.role === 'assistant' && (m.reasoning || m.toolCalls.length > 0 || m.attachments.length > 0 || m.text.trim())" class="bt-astack">
                       <!-- Unified quiet DS-Bot style Thought + Tools fold -->
                       <div v-if="m.reasoning || (m.toolCalls && m.toolCalls.length > 0)" class="dsb-thought-block">
                         <button
@@ -1902,24 +1957,43 @@ onBeforeUnmount(() => {
                               <div v-if="expandedTools[tc.callId]" class="dsb-tool-body">
                                 <pre class="dsb-tool-pre">{{ tc.argumentsRaw }}</pre>
                                 <pre v-if="tc.output" class="dsb-tool-pre">{{ tc.output }}</pre>
+                                <ChatImageGallery
+                                  v-if="tc.attachments?.length"
+                                  :images="tc.attachments"
+                                  compact
+                                />
                               </div>
                             </div>
                           </div>
                         </div>
                       </div>
 
-                      <div v-for="(part, partIdx) in m.textParts" :key="`${m.id}-txt-${partIdx}`" class="bt-msg">
+                      <div
+                        v-for="(part, partIdx) in (m.textParts.length ? m.textParts : (m.attachments.length ? [''] : []))"
+                        :key="`${m.id}-txt-${partIdx}`"
+                        class="bt-msg"
+                      >
                         <div class="bt-msg-line">
-                          <div class="bt-bubble">
-                            <div class="bt-md" v-html="renderSafeMarkdown(part)" @click="handleMarkdownClick" />
+                          <div class="bt-bubble flex flex-col gap-2">
+                            <div
+                              v-if="part.trim()"
+                              class="bt-md"
+                              v-html="renderSafeMarkdown(part, { imageContext: joinedMarkdownImageCtx })"
+                              @click="onBotMarkdownClick"
+                            />
+                            <ChatImageGallery
+                              v-if="partIdx === (m.textParts.length || 1) - 1 && m.attachments.length > 0"
+                              :images="m.attachments"
+                            />
                           </div>
                         </div>
                         <div
-                          v-if="partIdx === m.textParts.length - 1 && !m.isStreaming"
+                          v-if="partIdx === (m.textParts.length || 1) - 1 && !m.isStreaming"
                           class="bt-msg-actions"
                         >
                           <span v-if="formatMessageTime(m.time)" class="bt-msg-time">{{ formatMessageTime(m.time) }}</span>
                           <button
+                            v-if="m.textParts.length > 0"
                             type="button"
                             class="bt-msg-action"
                             :aria-label="copiedMessageKey === m.id ? '已复制' : '复制回复'"
@@ -2490,6 +2564,12 @@ onBeforeUnmount(() => {
     </Teleport>
 
     <!-- Mobile details backdrop scrim -->
+    <ImageLightbox
+      v-if="previewImage"
+      :src="previewImage.src"
+      :alt="previewImage.alt"
+      @close="previewImage = null"
+    />
     <div
       v-if="detailsOpen"
       class="dsb-details-scrim md:hidden"

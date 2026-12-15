@@ -1446,4 +1446,122 @@ describe('DSH per-session model projection & catalog effort resolution', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('folds DSH attachmentRef, tool/result, and deliverables/presented images across timeline and Bot display messages', async () => {
+    const mediaCtx = {
+      baseUrl: 'https://hub.example.test',
+      token: 'tok-img',
+      serverId: 'n1',
+      sessionId: 's-img',
+    }
+    const folded = foldRawEventsToTimeline([
+      {
+        event: {
+          seq: 1,
+          time: 1000,
+          type: 'user/message',
+          data: {
+            source: { kind: 'user' },
+            content: [
+              { type: 'text', text: '分析这张图' },
+              {
+                type: 'image',
+                attachment: { attachmentId: 'att-user-1', mediaType: 'image/png', bytes: 2048, width: 100, height: 80, name: 'input.png' },
+              },
+            ],
+          },
+        },
+      },
+      {
+        event: {
+          seq: 2,
+          time: 1010,
+          type: 'tool/call',
+          data: { callId: 'call-read-img', name: 'read_image', arguments: '{"file_path":"/workspace/shot.png"}' },
+        },
+      },
+      {
+        event: {
+          seq: 3,
+          time: 1020,
+          type: 'tool/result',
+          data: {
+            message: {
+              source: { kind: 'tool', callId: 'call-read-img' },
+              content: [{
+                type: 'tool-result',
+                toolCallId: 'call-read-img',
+                content: [
+                  { type: 'text', text: '<path>/workspace/shot.png</path>\n<type>image</type>\n<content>\nimage/png\n</content>' },
+                  { type: 'image', attachment: { attachmentId: 'att-tool-1', mediaType: 'image/png', bytes: 4096, width: 400, height: 300, name: 'shot.png' } },
+                ],
+              }],
+            },
+          },
+        },
+      },
+      {
+        event: {
+          seq: 4,
+          time: 1030,
+          type: 'deliverables/presented',
+          data: {
+            turn: 1,
+            callId: 'call-present-1',
+            files: [
+              { path: '/workspace/out/result.webp', description: '生成结果图' },
+              { path: '/workspace/out/readme.md', description: '文本说明' },
+            ],
+          },
+        },
+      },
+      {
+        event: {
+          seq: 5,
+          time: 1040,
+          type: 'assistant/message',
+          data: {
+            message: {
+              content: [{ type: 'text', text: '处理完成，见上方图片。' }],
+            },
+          },
+        },
+      },
+    ], false, mediaCtx)
+
+    expect(folded.messages).toHaveLength(2)
+    expect(folded.messages[0]?.attachments).toMatchObject([
+      {
+        kind: 'image',
+        name: 'input.png',
+        previewUrl: 'https://hub.example.test/api/nodes/n1/media?sessionId=s-img&attachmentId=att-user-1&mediaType=image%2Fpng&bytes=2048&width=100&height=80&name=input.png&token=tok-img',
+      },
+    ])
+    expect(folded.messages[1]?.toolCalls?.[0]?.attachments).toHaveLength(1)
+    expect(folded.messages[1]?.attachments).toHaveLength(2)
+    expect(folded.messages[1]?.attachments?.[1]).toMatchObject({
+      kind: 'image',
+      name: '生成结果图',
+      filePath: '/workspace/out/result.webp',
+      previewUrl: 'https://hub.example.test/api/nodes/n1/media?sessionId=s-img&path=%2Fworkspace%2Fout%2Fresult.webp&token=tok-img',
+    })
+
+    const display = buildBotDisplayMessages(folded.messages)
+    expect(display).toHaveLength(2)
+    const assistant = display[1]
+    expect(assistant?.role).toBe('assistant')
+    if (assistant?.role === 'assistant') {
+      expect(assistant.attachments).toHaveLength(2)
+    }
+
+    const [botViewSrc, sessionViewSrc] = await Promise.all([
+      readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8'),
+      readFile(resolve(process.cwd(), 'packages/web-ui/src/components/SessionChatView.vue'), 'utf8'),
+    ])
+    expect(botViewSrc).toContain('ChatImageGallery')
+    expect(botViewSrc).toContain('nativeMarkdownImageCtx')
+    expect(botViewSrc).toContain('joinedMarkdownImageCtx')
+    expect(sessionViewSrc).toContain('ChatImageGallery')
+    expect(sessionViewSrc).toContain('sessionMarkdownImageCtx')
+  })
 })

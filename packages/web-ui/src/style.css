@@ -436,6 +436,21 @@ html {
   padding-right: 0;
 }
 
+.dsh-markdown img,
+.bt-md img {
+  display: block;
+  max-width: 100%;
+  max-height: 420px;
+  width: auto;
+  height: auto;
+  border-radius: 10px;
+  margin: 10px 0;
+  object-fit: contain;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.22);
+  cursor: zoom-in;
+}
+
 
 .workspace-viewport {
   height: var(--workspace-viewport-height, 100vh);

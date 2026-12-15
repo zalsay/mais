@@ -1,6 +1,12 @@
 import type { HubNodeInfo } from '@dsh-hub/protocol'
 import type { MaisBotJoinedSession } from '../api/hubClient.js'
-import type { ChatTimelineNode, HubSessionView, SessionStatusCategory, ToolCallEntry } from '../types.js'
+import type {
+  ChatAttachmentItem,
+  ChatTimelineNode,
+  HubSessionView,
+  SessionStatusCategory,
+  ToolCallEntry,
+} from '../types.js'
 
 export interface JoinedBotItem {
   readonly key: string
@@ -109,6 +115,7 @@ export interface BotDisplayAssistantNode {
   readonly time: number
   readonly text: string
   readonly textParts: readonly string[]
+  readonly attachments: readonly ChatAttachmentItem[]
   readonly reasoning: string
   readonly toolCalls: readonly ToolCallEntry[]
   readonly isStreaming: boolean
@@ -122,7 +129,26 @@ export type BotDisplayNonAssistantNode = Omit<ChatTimelineNode, 'role'> & {
 export type BotDisplayMessage = BotDisplayNonAssistantNode | BotDisplayAssistantNode
 
 function hasVisibleAssistantContent(node: ChatTimelineNode): boolean {
-  return Boolean(node.reasoning?.trim() || (node.toolCalls && node.toolCalls.length > 0) || node.text.trim())
+  return Boolean(
+    node.reasoning?.trim()
+    || (node.toolCalls && node.toolCalls.length > 0)
+    || (node.attachments && node.attachments.length > 0)
+    || node.text.trim(),
+  )
+}
+
+function mergeAttachments(group: ReadonlyArray<ChatTimelineNode>): ChatAttachmentItem[] {
+  const merged: ChatAttachmentItem[] = []
+  const seen = new Set<string>()
+  for (const node of group) {
+    for (const att of node.attachments ?? []) {
+      const key = att.previewUrl || att.attachmentRef?.attachmentId || att.filePath || `${att.kind}:${att.name}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      merged.push(att)
+    }
+  }
+  return merged
 }
 
 function mergeToolCallLists(group: ReadonlyArray<ChatTimelineNode>): ToolCallEntry[] {
@@ -166,6 +192,7 @@ export function buildBotDisplayMessages(messages: ReadonlyArray<ChatTimelineNode
       .map(n => n.reasoning ?? '')
       .filter(r => r.trim().length > 0)
     const toolCalls = mergeToolCallLists(visible)
+    const attachments = mergeAttachments(visible)
     result.push({
       id: first.id,
       seq: first.seq,
@@ -173,10 +200,11 @@ export function buildBotDisplayMessages(messages: ReadonlyArray<ChatTimelineNode
       time: first.time,
       text: textParts.join('\n\n'),
       textParts,
+      attachments,
       reasoning: reasoningParts.join('\n\n'),
       toolCalls,
       isStreaming: Boolean(last.isStreaming),
-      isThoughtStreaming: Boolean(last.isStreaming && !last.text.trim()),
+      isThoughtStreaming: Boolean(last.isStreaming && !last.text.trim() && attachments.length === 0),
     })
   }
 

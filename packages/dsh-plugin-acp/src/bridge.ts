@@ -87,6 +87,23 @@ interface InflightPrompt {
   readonly reject: (error: Error) => void
 }
 
+function encodeTypertValueForJson(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value instanceof Uint8Array) {
+    return { $base64: Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64') }
+  }
+  if (!value || typeof value !== 'object') return value
+  if (seen.has(value)) return value
+  seen.add(value)
+  if (Array.isArray(value)) {
+    return value.map(item => encodeTypertValueForJson(item, seen))
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = encodeTypertValueForJson(v, seen)
+  }
+  return out
+}
+
 function toRequestError(error: { code: string; message: string; details?: unknown }): RequestError {
   if (error.code === 'bad-request' || error.code === 'invalid-time-zone' || error.code === 'title-invalid') {
     return RequestError.invalidParams(error.details, error.message)
@@ -682,7 +699,7 @@ export function createDshAcpBridge(deps: BridgeDependencies): (conn: AgentSideCo
               args: req.args ?? {},
               signal: connectionAbort.signal,
             })
-            return { ok: true, value } satisfies DshTypertExtResult as unknown as Record<string, unknown>
+            return { ok: true, value: encodeTypertValueForJson(value) } satisfies DshTypertExtResult as unknown as Record<string, unknown>
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
             const code = typeof (error as { code?: unknown })?.code === 'string'

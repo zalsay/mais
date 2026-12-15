@@ -1,4 +1,4 @@
-import type { AskQuestionItem, AskQuestionOption, BotGoalState, QueuedMessageItem } from '../types.js'
+import type { AskQuestionItem, AskQuestionOption, BotGoalState, ChatAttachmentItem, QueuedMessageItem } from '../types.js'
 import { maisNativeWebEndpoint } from './maisNativeWeb.js'
 
 export interface NativeMessage {
@@ -8,6 +8,7 @@ export interface NativeMessage {
   readonly text: string
   readonly time: number
   readonly requestId?: string
+  readonly attachments?: readonly ChatAttachmentItem[]
 }
 
 export interface NativePendingQuestion {
@@ -75,13 +76,41 @@ function isSeq(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
+function parseNativeAttachments(value: unknown): ChatAttachmentItem[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined
+  const items: ChatAttachmentItem[] = []
+  for (const raw of value) {
+    if (!isRecord(raw)) continue
+    const kind = raw.kind === 'image' || raw.kind === 'file' ? raw.kind : undefined
+    const name = typeof raw.name === 'string' && raw.name ? raw.name : undefined
+    if (!kind || !name) continue
+    items.push({
+      kind,
+      name,
+      ...(typeof raw.mimeType === 'string' && raw.mimeType ? { mimeType: raw.mimeType } : {}),
+      ...(typeof raw.size === 'number' && Number.isFinite(raw.size) ? { size: raw.size } : {}),
+      ...(typeof raw.previewUrl === 'string' && raw.previewUrl ? { previewUrl: raw.previewUrl } : {}),
+    })
+  }
+  return items.length > 0 ? items : undefined
+}
+
 export function parseNativeMessage(value: unknown): NativeMessage | undefined {
   if (!isRecord(value) || typeof value.id !== 'string' || !value.id || !isSeq(value.seq)
     || (value.role !== 'user' && value.role !== 'assistant') || typeof value.text !== 'string'
     || typeof value.time !== 'number' || !Number.isFinite(value.time)
     || (value.requestId !== undefined && typeof value.requestId !== 'string')) return
   const { id, seq, role, text, time, requestId } = value
-  return { id, seq, role, text, time, ...(requestId !== undefined ? { requestId } : {}) }
+  const attachments = parseNativeAttachments(value.attachments)
+  return {
+    id,
+    seq,
+    role,
+    text,
+    time,
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(attachments ? { attachments } : {}),
+  }
 }
 
 export function parseNativePendingQuestion(value: unknown): NativePendingQuestion | undefined {
