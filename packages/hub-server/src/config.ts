@@ -79,6 +79,14 @@ interface NativeWebConfig {
   }[]
 }
 
+export interface MaisApnsConfig {
+  readonly environment: 'sandbox' | 'production'
+  readonly teamId: string
+  readonly keyId: string
+  readonly keyFile: string
+  readonly stateFile: string
+}
+
 export interface HubServerConfig {
   readonly host: string
   readonly port: number
@@ -98,6 +106,7 @@ export interface HubServerConfig {
   readonly webDistDir?: string
   readonly coordinator?: CoordinatorConfig
   readonly nativeWeb?: NativeWebConfig
+  readonly apns?: MaisApnsConfig
   readonly botSessionAccess: readonly BotSessionAccess[]
   readonly botDispatchLedgerFile?: string
   /** Optional JSON file path for persisting dynamically added/removed forward and trusted nodes. */
@@ -128,6 +137,7 @@ export interface RawHubConfigFile {
   webDistDir?: string
   coordinator?: CoordinatorConfig
   nativeWeb?: NativeWebConfig
+  apns?: MaisApnsConfig
   botSessionAccess?: BotSessionAccess[]
   botDispatchLedgerFile?: string
   nodesFile?: string
@@ -177,6 +187,7 @@ export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
     webDistDir: raw.webDistDir,
     coordinator: raw.coordinator,
     nativeWeb: raw.nativeWeb,
+    apns: raw.apns,
     botSessionAccess: raw.botSessionAccess ?? [],
     botDispatchLedgerFile: raw.botDispatchLedgerFile,
     nodesFile: raw.nodesFile,

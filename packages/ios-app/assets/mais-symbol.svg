@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" width="320" height="320" fill="none">
+  <defs>
+    <linearGradient id="mais-aurora" x1="48" y1="36" x2="272" y2="284" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7B7DDA"/>
+      <stop offset="55%" stop-color="#4B4EC2"/>
+      <stop offset="100%" stop-color="#6567CE"/>
+    </linearGradient>
+    <radialGradient id="mais-bg-glow" cx="50%" cy="42%" r="58%">
+      <stop offset="0%" stop-color="#6567CE" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#F8F9FA" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="320" height="320" fill="#F8F9FA"/>
+  <rect width="320" height="320" fill="url(#mais-bg-glow)"/>
+  <g transform="translate(-13 10) scale(1.22)">
+    <g stroke="url(#mais-aurora)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 144 128 L 140 74 C 139 58 165 57 166 73 L 167 125"/>
+      <path d="M 167 125 L 177 82 C 180 67 204 72 200 88 L 188 134"/>
+      <path d="M 188 134 L 203 106 C 210 93 230 102 223 116 L 209 148 C 204 184 182 206 154 206 C 122 206 98 184 96 152 C 94 126 116 112 138 122 C 141 124 143 126 144 128"/>
+      <circle cx="122" cy="148" r="15"/>
+    </g>
+    <path transform="translate(78 96)" d="M 0 -22 L 6.5 -6.5 L 22 0 L 6.5 6.5 L 0 22 L -6.5 6.5 L -22 0 L -6.5 -6.5 Z" fill="#6567CE" opacity="0.95"/>
+  </g>
+</svg>

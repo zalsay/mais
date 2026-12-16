@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { isReasoningEffort, sha256Hex, type CoordinatorExecutionStatus, type CoordinatorRunKind, type CoordinatorUsage, type CoordinatorTurnState, type MaisBotModelPreference, type MaisMemoryEntry, type MaisTask, type MaisTaskRun, type MaisTaskStatus, type MaisSchedule, type MaisScheduleOutcome, type ReasoningEffort } from '@dsh-hub/protocol'
+import { isReasoningEffort, sha256Hex, type CoordinatorExecutionStatus, type CoordinatorRunKind, type CoordinatorUsage, type CoordinatorTurnState, type MaisBotModelPreference, type MaisMemoryEntry, type MaisTask, type MaisTaskConfirmation, type MaisTaskRun, type MaisTaskStatus, type MaisSchedule, type MaisScheduleOutcome, type ReasoningEffort } from '@dsh-hub/protocol'
 import { openPrivateSqlite } from './private-sqlite.js'
 
 export interface ChildBinding {
@@ -95,6 +95,9 @@ export class CoordinatorJournal {
       }
       if (!db.prepare('PRAGMA table_info(mais_bot_models)').all().some(column => column.name === 'reasoning_effort')) {
         db.exec('ALTER TABLE mais_bot_models ADD COLUMN reasoning_effort TEXT')
+      }
+      if (!db.prepare('PRAGMA table_info(mais_task)').all().some(column => column.name === 'confirmation')) {
+        db.exec("ALTER TABLE mais_task ADD COLUMN confirmation TEXT CHECK (confirmation IN ('text', 'ask_user'))")
       }
       db.prepare("UPDATE coordinator_turn SET status = 'unconfirmed', updated_at = ? WHERE status = 'running'").run(Date.now())
       db.prepare("UPDATE coordinator_run SET status = 'unconfirmed', updated_at = ? WHERE status = 'running'").run(Date.now())
@@ -334,8 +337,8 @@ export class CoordinatorJournal {
     return rows.map(row => ({ ...row, children: children.all(owner, row.requestId) as unknown as CoordinatorTurnState['children'] }))
   }
 
-  private task(owner: string, taskId: string): Omit<MaisTask, 'runs'> | undefined {
-    return this.db.prepare(`SELECT task_id AS taskId, title, details, status, updated_at AS updatedAt
+  task(owner: string, taskId: string): Omit<MaisTask, 'runs'> | undefined {
+    return this.db.prepare(`SELECT task_id AS taskId, title, details, status, updated_at AS updatedAt, confirmation
       FROM mais_task WHERE owner = ? AND task_id = ?`).get(owner, taskId) as Omit<MaisTask, 'runs'> | undefined
   }
 
@@ -343,34 +346,43 @@ export class CoordinatorJournal {
     const runs = this.db.prepare(`SELECT r.run_id AS runId, r.kind, r.server_id AS serverId, r.session_id AS sessionId, r.status
       FROM mais_task_run AS link JOIN coordinator_run AS r USING (owner, request_id, run_id)
       WHERE link.owner = ? AND link.task_id = ? ORDER BY r.rowid DESC LIMIT 10`).all(owner, task.taskId) as unknown as MaisTaskRun[]
-    return { ...task, runs }
+    const { confirmation, ...fields } = task
+    return { ...fields, ...(confirmation ? { confirmation } : {}), runs }
   }
 
-  listTasks(owner: string, status?: MaisTaskStatus): MaisTask[] {
-    const rows = this.db.prepare(`SELECT task_id AS taskId, title, details, status, updated_at AS updatedAt
+  listTasks(owner: string, status?: MaisTaskStatus, confirmationOnly = false): MaisTask[] {
+    const rows = this.db.prepare(`SELECT task_id AS taskId, title, details, status, updated_at AS updatedAt, confirmation
       FROM mais_task WHERE owner = ? ${status ? 'AND status = ?' : ''}
+      ${confirmationOnly ? "AND confirmation IS NOT NULL AND status NOT IN ('done', 'cancelled')" : ''}
       ORDER BY updated_at DESC, task_id LIMIT 50`).all(...(status ? [owner, status] : [owner])) as unknown as Omit<MaisTask, 'runs'>[]
     return rows.map(task => this.withRuns(owner, task))
   }
 
-  createTask(owner: string, input: { title: string; details?: string }): MaisTask {
-    const taskId = randomUUID()
-    const updatedAt = Date.now()
-    this.db.prepare('INSERT INTO mais_task VALUES (?, ?, ?, ?, ?, ?)')
-      .run(owner, taskId, input.title, input.details ?? '', 'todo', updatedAt)
-    return { taskId, title: input.title, details: input.details ?? '', status: 'todo', updatedAt, runs: [] }
+  confirmationTask(owner: string, taskId: string): Omit<MaisTask, 'runs'> | undefined {
+    const task = this.task(owner, taskId)
+    return task?.confirmation && task.status !== 'done' && task.status !== 'cancelled' ? task : undefined
   }
 
-  updateTask(owner: string, input: { taskId: string; title?: string; details?: string; status?: MaisTaskStatus }): MaisTask {
+  createTask(owner: string, input: { title: string; details?: string; confirmation?: MaisTaskConfirmation }): MaisTask {
+    const taskId = randomUUID()
+    const updatedAt = Date.now()
+    this.db.prepare('INSERT INTO mais_task (owner, task_id, title, details, status, updated_at, confirmation) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(owner, taskId, input.title, input.details ?? '', 'todo', updatedAt, input.confirmation ?? null)
+    return { taskId, title: input.title, details: input.details ?? '', status: 'todo', updatedAt,
+      ...(input.confirmation ? { confirmation: input.confirmation } : {}), runs: [] }
+  }
+
+  updateTask(owner: string, input: { taskId: string; title?: string; details?: string; status?: MaisTaskStatus; confirmation?: MaisTaskConfirmation | null }): MaisTask {
     const task = this.task(owner, input.taskId)
     if (!task) throw new Error('任务不存在或不属于当前任务板。')
     const title = input.title ?? task.title
     const details = input.details ?? task.details
     const status = input.status ?? task.status
     const updatedAt = Date.now()
-    this.db.prepare('UPDATE mais_task SET title = ?, details = ?, status = ?, updated_at = ? WHERE owner = ? AND task_id = ?')
-      .run(title, details, status, updatedAt, owner, input.taskId)
-    return this.withRuns(owner, { taskId: input.taskId, title, details, status, updatedAt })
+    const confirmation = input.confirmation === undefined ? task.confirmation ?? null : input.confirmation
+    this.db.prepare('UPDATE mais_task SET title = ?, details = ?, status = ?, updated_at = ?, confirmation = ? WHERE owner = ? AND task_id = ?')
+      .run(title, details, status, updatedAt, confirmation, owner, input.taskId)
+    return this.withRuns(owner, { taskId: input.taskId, title, details, status, updatedAt, confirmation })
   }
 
   close(): void { if (!this.closed) { this.closed = true; this.db.close() } }

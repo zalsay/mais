@@ -1,0 +1,10 @@
+{
+  "build": {
+    "preview": {
+      "distribution": "internal",
+      "developmentClient": false,
+      "env": { "MAIS_APNS_ENVIRONMENT": "production" },
+      "ios": { "simulator": false }
+    }
+  }
+}

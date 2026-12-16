@@ -36,6 +36,63 @@ const close = (server: Server) => new Promise<void>((resolve, reject) => server.
 
 afterEach(() => vi.unstubAllEnvs())
 
+it('serves Mais todos only to the account whose native Bot created them', async () => {
+  vi.stubEnv('TEST_NATIVE_PROXY', sentinel)
+  vi.stubEnv('TEST_NATIVE_ALPHA', alphaToken)
+  const toolsToken = 'fixture-alpha-tools-'.padEnd(40, 'c')
+  vi.stubEnv('TEST_NATIVE_TOOLS', toolsToken)
+  const directory = await mkdtemp(join(tmpdir(), 'mais-todo-accounts-'))
+  const usersFile = join(directory, 'users.yaml')
+  const users = new UserStore(usersFile)
+  const alice = users.createUser({ username: 'alice', password: 'test-password', role: 'admin' })
+  users.createUser({ username: 'bob', password: 'test-password', role: 'user' })
+  const config = resolveHubConfig({
+    port: 0, usersFile, coordinator: { stateFile: join(directory, 'coordinator.sqlite'), workers: [] },
+    nativeWeb: {
+      proxySecretEnv: 'TEST_NATIVE_PROXY', publicOrigin,
+      accounts: [{
+        username: 'alice', userCreatedAt: alice.createdAt, routeId: alphaId, mainSessionId: alphaSession,
+        origin: 'http://127.0.0.1:3099', tokenEnv: 'TEST_NATIVE_ALPHA', toolsTokenEnv: 'TEST_NATIVE_TOOLS',
+      }],
+    },
+  })
+  let hub: Awaited<ReturnType<typeof startHubServer>> | undefined
+  try {
+    hub = await startHubServer(config)
+    const base = hub.url
+    const login = async (username: string) => {
+      const response = await fetch(base + '/api/auth/login', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username, password: 'test-password' }),
+      })
+      expect(response.ok).toBe(true)
+      return response.headers.get('set-cookie')!.split(';')[0]!
+    }
+    const toolsPath = base + '/api/native-tools/tasks'
+    const todoPath = base + '/api/mais-bot/todos'
+    const userCookie = await login('alice')
+    const body = JSON.stringify({ title: '请选择部署窗口', confirmation: 'ask_user' })
+    const headers = { 'content-type': 'application/json', authorization: `Bearer ${toolsToken}` }
+    expect((await fetch(toolsPath, { method: 'POST', body, headers: { 'content-type': 'application/json', cookie: userCookie } })).status).toBe(401)
+    expect((await fetch(todoPath, { headers })).status).toBe(401)
+    const create = await fetch(toolsPath, { method: 'POST', body, headers })
+    expect(create.status).toBe(201)
+    const { task } = await create.json() as { task: { taskId: string } }
+    const own = await fetch(todoPath, { headers: { cookie: userCookie } })
+    expect(await own.json()).toMatchObject({ tasks: [{ taskId: task.taskId, confirmation: 'ask_user' }] })
+    const other = await fetch(todoPath, { headers: { cookie: await login('bob') } })
+    expect(await other.json()).toEqual({ tasks: [] })
+    const update = await fetch(`${toolsPath}/${task.taskId}`, {
+      method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
+    })
+    expect(update.status).toBe(200)
+    expect(await (await fetch(todoPath, { headers: { cookie: userCookie } })).json()).toEqual({ tasks: [] })
+  } finally {
+    await hub?.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 it('admits only the matching Mais user and route, hides upstream credentials from browsers, and rejects stale logins', async () => {
   vi.stubEnv('TEST_NATIVE_PROXY', sentinel)
   vi.stubEnv('TEST_NATIVE_ALPHA', alphaToken)

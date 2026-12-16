@@ -80,6 +80,7 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
   const listTool = joined ? 'mais_list_bots' : 'mais_list_shared_sessions'
   const shareParam = { type: 'string', description: `Share ID from ${listTool}, not a workerId or serverId.` }
   const api = base.href.replace(/\/+$/, '') + (joined ? '/api/native-tools/bots' : '/api/bot-sessions')
+  const taskApi = base.href.replace(/\/+$/, '') + '/api/native-tools/tasks'
 
   async function request(path: string, signal: AbortSignal,
     body?: { text: string; requestId: string } | { serverId: string; name: string; role: string; instructions: string }): Promise<object> {
@@ -118,6 +119,46 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
   }
 
   const tools = ctx.tools
+  if (joined) {
+    const title = { type: 'string', minLength: 1, maxLength: 160 }
+    const details = { type: 'string', maxLength: 4000 }
+    const confirmation = { type: 'string', enum: ['text', 'ask_user'] }
+    async function taskRequest(signal: AbortSignal, method = 'GET', taskId?: string, body?: object) {
+      const response = await fetch(taskApi + (taskId ? '/' + taskId : ''), {
+        method, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+        headers: { authorization: `Bearer ${token}`, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      })
+      const value = await readJson(response)
+      if (!response.ok) throw new Error(`Mais 待办操作未完成（HTTP ${response.status}）。`)
+      return value
+    }
+    tools.register({
+      name: 'mais_list_tasks', description: 'List the current user’s pending confirmation tasks. Reuse the existing task ID when updating the same decision.',
+      parameters: parameters({}), output,
+      execute: (args, exec) => { input(args, []); return taskRequest(exec.signal) },
+    })
+    tools.register({
+      name: 'mais_create_task', description: 'Save a specific decision requiring user confirmation. Summarize the decision in title and details. Use text for a free-form reply or ask_user for a DSH choice in the App. This does not ask the question or perform the action yet.',
+      parameters: parameters({ title, details, confirmation }, ['title', 'confirmation']), output,
+      execute: (args, exec) => taskRequest(exec.signal, 'POST', undefined, input(args, ['title', 'details', 'confirmation'])),
+    })
+    tools.register({
+      name: 'mais_update_task', description: 'Update a current user confirmation task after a factual change. Set confirmation to null when no further input is needed. Mark done only after completion is confirmed.',
+      parameters: parameters({
+        taskId: { type: 'string', description: 'Existing task ID' }, title, details,
+        confirmation: { anyOf: [confirmation, { type: 'null' }] },
+        status: { type: 'string', enum: ['todo', 'in_progress', 'blocked', 'done', 'cancelled'] },
+      }, ['taskId']), output,
+      execute: (args, exec) => {
+        const { taskId, ...update } = input(args, ['taskId', 'title', 'details', 'confirmation', 'status'])
+        if (typeof taskId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(taskId)) {
+          throw new Error('请使用当前待办的 taskId。')
+        }
+        return taskRequest(exec.signal, 'PATCH', taskId, update)
+      },
+    })
+  }
   tools.register({
     name: listTool, description: joined
       ? 'List the current account’s joined Bots and servers enabled for create_bot. Check for duplicate names before creation. Use shareId to read or send. Online status and send permission are separate.'

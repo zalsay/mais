@@ -1,0 +1,17 @@
+{
+  "expo": {
+    "name": "Mais",
+    "slug": "mais",
+    "version": "0.1.0",
+    "platforms": ["ios"],
+    "userInterfaceStyle": "dark",
+    "icon": "./assets/icon.png",
+    "ios": {
+      "bundleIdentifier": "com.meetlife.mais",
+      "buildNumber": "1",
+      "infoPlist": {
+        "CFBundleDisplayName": "Mais"
+      }
+    }
+  }
+}

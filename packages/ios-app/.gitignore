@@ -1,0 +1,4 @@
+.expo/
+/ios/
+*.ipa
+credentials.json

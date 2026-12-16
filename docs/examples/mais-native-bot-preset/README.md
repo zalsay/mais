@@ -11,4 +11,6 @@ Hub 使用已有的 `nativeWeb.accounts` 配置绑定工具账号。每项的 `u
 
 管理员在「我的 → 服务器管理」按服务器开启「子 Bot」，默认关闭。关闭后暂停该节点上这些助理的新派单，已加入的普通 Bot 仍使用原有授权。团队助理是目标服务器上的普通 DSH 会话，角色和任务会进入该会话历史，应选择获准处理团队内容的服务器。
 
-以上工具使用 `/api/native-tools/bots`。外部 Bot 的 `shared` 模式沿用原授权。
+会话工具使用 `/api/native-tools/bots`。外部 Bot 的 `shared` 模式沿用原授权。
+
+待办工具 `mais_list_tasks`、`mais_create_task`、`mais_update_task` 使用 `/api/native-tools/tasks`，复用 `coordinator.stateFile` 的任务表，要求任务板已启用。App 用个人 Cookie 读取 `/api/mais-bot/todos`，并在当前主会话中处理回复及 Ask User。更新 Hub、原生 Bot 工具插件和专用 preset 的用户说明后，待办才能投入使用。

@@ -9,6 +9,7 @@ import {
   extractApiKey,
   extractBearerToken,
   HUB_NODE_ENDPOINTS,
+  MAIS_TASK_CONFIRMATIONS,
   MAIS_TASK_STATUSES,
   NODE_HEADERS,
   REASONING_EFFORT_LEVELS,
@@ -27,6 +28,7 @@ import { CoordinatorContextError, CoordinatorError } from './coordinator.js'
 import { MAIS_MEMORY_KEY } from './coordinator-journal.js'
 import { createCoordinator } from './coordinator-runtime.js'
 import { MaisScheduler } from './mais-scheduler.js'
+import { createMaisIosPush } from './mais-ios-push.js'
 import { configureMaisWebhooks } from './mais-webhook.js'
 import {
   decodeTypertBytes,
@@ -298,14 +300,30 @@ export async function buildHubApp(
     const [username, createdAt] = JSON.parse(ownerKey) as [string, string]
     return userStore.getUser(username)?.createdAt === createdAt
   }
+  const iosPush = config.apns && nativeWeb ? await createMaisIosPush(
+    config.apns,
+    owner => nativeWeb.runtime(owner),
+    (owner, digest) => {
+      const session = sessionManager.verifyDigest(digest)
+      return session !== undefined && nativeWebOwner(session.username, session.userCreatedAt) === owner && isCurrentOwner(owner)
+    },
+    error => {
+      const status = error instanceof Error && /^APNs rejected a Mais notification/.test(error.message) ? error.message : 'Mais iOS notification check failed'
+      process.stderr.write(`${status}\n`)
+    },
+  ) : undefined
   const scheduler = coordinator?.allows('schedules') && coordination?.journal
     ? new MaisScheduler(coordination.journal, coordinator, isCurrentOwner, error => app.log.error(error, 'Mais scheduler tick failed'))
     : undefined
   const webhooks = await configureMaisWebhooks(app, config, userStore, coordinator, coordination?.journal)
-  app.addHook('onListen', async () => { scheduler?.start() })
+  app.addHook('onListen', async () => {
+    scheduler?.start()
+    iosPush?.start()
+  })
   app.addHook('preClose', async () => {
     webhooks?.stop()
     scheduler?.stop()
+    await iosPush?.close()
     await coordinator?.close()
     await scheduler?.wait()
     await webhooks?.wait()
@@ -351,6 +369,22 @@ export async function buildHubApp(
       ? nativeWebOwner(current.username, current.createdAt) : undefined
   }
 
+  app.post('/api/mais-bot/ios-push', { bodyLimit: 2048 }, async (request, reply) => {
+    void reply.header('cache-control', 'no-store')
+    if (request.headers['sec-fetch-site'] === 'cross-site') return reply.code(403).send({ error: 'cross_site_request' })
+    const owner = nativeWebIdentity(request)
+    const token = parseSessionCookie(request.headers.cookie)
+    if (!owner || !token) return reply.code(401).send({ error: 'unauthorized' })
+    if (!iosPush || !nativeWeb?.sessionIdForOwner(owner)) return reply.code(503).send({ error: 'ios_push_unavailable' })
+    const device = z.strictObject({
+      installationId: z.uuid(),
+      deviceToken: z.string().regex(/^(?:[a-f0-9]{2}){16,256}$/).nullable(),
+    }).safeParse(request.body)
+    if (!device.success) return reply.code(400).send({ error: 'invalid_ios_device' })
+    iosPush.setDevice(owner, sha256Hex(token), device.data.installationId, device.data.deviceToken)
+    return { ok: true }
+  })
+
   app.get('/api/mais-bot/native-web', async (request, reply) => {
     void reply.header('cache-control', 'no-store')
     const owner = nativeWebIdentity(request)
@@ -369,7 +403,8 @@ export async function buildHubApp(
     return { sessionId }
   })
 
-  registerNativeChatRoutes(app, nativeWebIdentity, owner => nativeWeb?.runtime(owner))
+  registerNativeChatRoutes(app, nativeWebIdentity, owner => nativeWeb?.runtime(owner), (owner, taskId) =>
+    coordinator?.allows('taskBoard') ? coordination?.journal?.task(owner, taskId) : undefined)
 
   app.get('/_mais_internal/native-web', async (request, reply) => {
     void reply.header('cache-control', 'no-store')
@@ -620,6 +655,7 @@ export async function buildHubApp(
   app.post('/api/auth/logout', async (request, reply) => {
     const token = extractCallerToken(request, false)
     sessionManager.revoke(token)
+    if (token) iosPush?.revoke(sha256Hex(token))
     clearSessionCookie(reply)
     return { ok: true }
   })
@@ -834,10 +870,68 @@ export async function buildHubApp(
 
   // ---- Unified Web UI endpoints ----
 
-  await registerBotSessionRoutes(app, config, registry, personalOwner, (request, reply) => {
+  const authorizeNativeTools = (request: FastifyRequest, reply: FastifyReply) => {
     const owner = verifyTokenAgainstDigests(extractBearerToken(request.headers.authorization), nativeToolDigests)?.id
     if (owner && isCurrentOwner(owner)) return owner
     void reply.code(401).send({ error: 'unauthorized', message: 'Mais Bot 工具令牌无效。' })
+  }
+  await registerBotSessionRoutes(app, config, registry, personalOwner, authorizeNativeTools)
+
+  function taskJournal(reply: FastifyReply) {
+    const journal = coordination?.journal
+    if (!journal || !coordinator?.allows('taskBoard')) {
+      void reply.code(503).send({ error: 'task_board_unavailable', message: 'Mais 待办服务未启用。' })
+      return
+    }
+    return journal
+  }
+
+  app.get('/api/mais-bot/todos', async (request, reply) => {
+    void reply.header('cache-control', 'no-store')
+    const owner = nativeWebIdentity(request)
+    if (!owner) return reply.code(401).send({ error: 'unauthorized' })
+    const journal = taskJournal(reply)
+    if (journal) return { tasks: journal.listTasks(owner, undefined, true) }
+  })
+
+  const nativeTaskFields = z.strictObject({
+    title: z.string().trim().min(1).max(160),
+    details: z.string().max(4000).optional(),
+    confirmation: z.enum(MAIS_TASK_CONFIRMATIONS),
+  })
+  app.get('/api/native-tools/tasks', async (request, reply) => {
+    const owner = authorizeNativeTools(request, reply)
+    if (!owner) return
+    const journal = taskJournal(reply)
+    if (journal) return { tasks: journal.listTasks(owner, undefined, true) }
+  })
+  app.post('/api/native-tools/tasks', { bodyLimit: 24_000 }, async (request, reply) => {
+    const owner = authorizeNativeTools(request, reply)
+    if (!owner) return
+    const journal = taskJournal(reply)
+    if (!journal) return
+    const body = nativeTaskFields.safeParse(request.body)
+    if (!body.success) return reply.code(400).send({ error: 'invalid_task' })
+    const task = journal.createTask(owner, body.data)
+    try { iosPush?.newTodo(owner, task.taskId) }
+    catch { process.stderr.write('Mais iOS Todo notification could not be queued\n') }
+    return reply.code(201).send({ task })
+  })
+  app.patch<{ Params: { taskId: string } }>('/api/native-tools/tasks/:taskId', { bodyLimit: 24_000 }, async (request, reply) => {
+    const owner = authorizeNativeTools(request, reply)
+    if (!owner) return
+    const journal = taskJournal(reply)
+    if (!journal) return
+    const taskId = z.uuid().safeParse(request.params.taskId)
+    const body = nativeTaskFields.partial().extend({
+      confirmation: z.enum(MAIS_TASK_CONFIRMATIONS).nullable().optional(),
+      status: z.enum(MAIS_TASK_STATUSES).optional(),
+    }).safeParse(request.body)
+    if (!taskId.success || !body.success || Object.keys(body.data).length === 0) {
+      return reply.code(400).send({ error: 'invalid_task_update' })
+    }
+    if (!journal.task(owner, taskId.data)) return reply.code(404).send({ error: 'task_not_found' })
+    return { task: journal.updateTask(owner, { taskId: taskId.data, ...body.data }) }
   })
 
   app.get('/api/nodes', async (request, reply) => {

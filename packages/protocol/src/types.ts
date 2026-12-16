@@ -184,6 +184,8 @@ export type CoordinatorEvent =
 
 export const MAIS_TASK_STATUSES = ['todo', 'in_progress', 'blocked', 'done', 'cancelled'] as const
 export type MaisTaskStatus = typeof MAIS_TASK_STATUSES[number]
+export const MAIS_TASK_CONFIRMATIONS = ['text', 'ask_user'] as const
+export type MaisTaskConfirmation = typeof MAIS_TASK_CONFIRMATIONS[number]
 export type CoordinatorRunKind = 'delegate' | 'handoff'
 export interface MaisTaskRun {
   readonly runId: string
@@ -198,6 +200,7 @@ export interface MaisTask {
   readonly details: string
   readonly status: MaisTaskStatus
   readonly updatedAt: number
+  readonly confirmation?: MaisTaskConfirmation | null
   readonly runs: readonly MaisTaskRun[]
 }
 

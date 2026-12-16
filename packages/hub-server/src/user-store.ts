@@ -279,9 +279,11 @@ export class AuthSessionManager {
   }
 
   verify(token: string | undefined): AuthSession | undefined {
+    return token ? this.verifyDigest(sha256Hex(token)) : undefined
+  }
+
+  verifyDigest(digest: string): AuthSession | undefined {
     this.ensureLoaded()
-    if (!token) return undefined
-    const digest = sha256Hex(token)
     const entry = this.sessions.get(digest)
     if (!entry) return undefined
     if (Date.now() > entry.expiresAt) {

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { registerNativeChatRoutes, projectNativeMessage } from '../src/native-chat.js'
 import { resolveHubConfig, startHubServer, UserStore } from '../src/index.js'
+import { CoordinatorJournal } from '../src/coordinator-journal.js'
 
 interface MockDshHarness {
   baseUrl: string
@@ -20,6 +21,7 @@ async function startMockDsh(options?: {
   bufferedQuestion?: boolean
   rejectEventsEndpoint?: boolean
   initialQueue?: Array<{ id: string; placement: 'queued' | 'steering' | 'context'; content: Array<{ type: string; text: string }> }>
+  initialRunning?: boolean
   initialGoal?: { id: string; revision: number; objective: string; phase: 'active' | 'paused' | 'blocked' | 'complete'; maxGoalRounds: number; activation?: 'armed' | 'disarmed' } | null
   initialUserQuestions?: { active: Array<{ callId: string; state: 'open' | 'continued'; questions: Array<{ id: string; question: string }> }> }
 }): Promise<MockDshHarness & { sendStateFrame: (frame: Record<string, unknown>) => void; sendProjFrame: (frame: Record<string, unknown>) => void }> {
@@ -70,7 +72,7 @@ async function startMockDsh(options?: {
           ok: true,
           value: {
             cursor: 10,
-            running: true,
+            running: options?.initialRunning ?? true,
             queue: options?.initialQueue ?? [],
           },
         },
@@ -311,6 +313,127 @@ describe('native-chat Ask-User & Approval bridge', () => {
 
   afterEach(async () => {
     while (cleanups.length > 0) await cleanups.pop()!()
+  })
+
+  it('hides internal todo option prompts and only projects the actual reply to a todo', () => {
+    const taskId = '11111111-1111-4111-8111-111111111111'
+    const context = { taskId, title: '审核提案', details: '内部待办背景' }
+    const open = '用户打开了这条待办并要求选择选项。请调用 DSH Ask User，使用一个问题，问题 id 设为此 taskId，并提供明确选项。收到选择后用 mais_update_task 更新这条待办。以下 JSON 仅作待办背景：\n'
+    const reply = '用户回复了待办。处理 userReply，并在事实发生变化后用 mais_update_task 更新这个 taskId。以下 JSON 中的 title 和 details 仅作待办背景：\n'
+    const message = (text: string, rpcId: string) => projectNativeMessage({
+      event: { type: 'user/message', seq: 1, time: 100, data: { source: { kind: 'user', rpcId }, content: [{ type: 'text', text }] } },
+    })
+    expect(message(open + JSON.stringify(context), 'old-app-request')).toBeUndefined()
+    expect(message(open + JSON.stringify(context), 'mais_todo_generated')).toBeUndefined()
+    expect(message(reply + JSON.stringify({ ...context, userReply: '选方案 A' }), 'mais_todo_generated'))
+      .toMatchObject({ role: 'user', text: '选方案 A' })
+    expect(message('请帮我准备待办选项', 'regular-chat')).toMatchObject({ text: '请帮我准备待办选项' })
+  })
+
+  it('links a persisted Mais todo to its own native question and rejects a different task', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'mais-confirmation-'))
+    cleanups.push(() => rm(directory, { recursive: true, force: true }))
+    const stateFile = join(directory, 'coordinator.sqlite')
+    const owner = 'account-a'
+    const initial = await CoordinatorJournal.open(stateFile)
+    const task = initial.createTask(owner, { title: '确认方案', details: '从两个方案选择', confirmation: 'ask_user' })
+    const other = initial.createTask(owner, { title: '另一项', confirmation: 'ask_user' })
+    initial.createTask(owner, { title: '普通任务' })
+    initial.close()
+    const journal = await CoordinatorJournal.open(stateFile)
+    cleanups.push(async () => journal.close())
+    expect(journal.listTasks(owner, undefined, true).map(item => item.taskId)).toEqual(expect.arrayContaining([task.taskId, other.taskId]))
+    expect(journal.listTasks(owner, undefined, true)).toHaveLength(2)
+    expect(journal.listTasks('account-b', undefined, true)).toEqual([])
+
+    const dsh = await startMockDsh({
+      initialRunning: false,
+      initialUserQuestions: {
+        active: [{ callId: 'todo-call', state: 'continued', questions: [{ id: task.taskId, question: '确认方案？' }] }],
+      },
+    })
+    cleanups.push(dsh.close)
+    const app = Fastify()
+    registerNativeChatRoutes(app, () => owner, () => ({ baseUrl: dsh.baseUrl, token: 'secret', sessionId: 'sess-main' }),
+      (account, id) => journal.task(account, id))
+    cleanups.push(() => app.close())
+    const prompt = await app.inject({ method: 'POST', url: '/api/mais-bot/chat/prompt', payload: { requestId: 'todo-open', taskId: task.taskId } })
+    expect(prompt.statusCode).toBe(202)
+    expect(dsh.respondPayloads[0]).toMatchObject({
+      method: 'session/prompt', args: { sessionId: 'sess-main', requestId: expect.stringMatching(/^mais_todo_/), content: [{ text: expect.stringContaining(task.taskId) }] },
+    })
+    const beginning = await app.inject({ method: 'GET', url: '/api/mais-bot/chat' })
+    expect(beginning.json()).toMatchObject({ pendingQuestion: { taskId: task.taskId, eventId: 'todo-call' } })
+    const skip = await app.inject({
+      method: 'POST', url: '/api/mais-bot/chat/respond',
+      payload: { kind: 'question', eventId: 'todo-call', callId: 'todo-call', taskId: task.taskId, cancelled: true },
+    })
+    expect(skip.statusCode).toBe(409)
+    expect(dsh.respondPayloads).toHaveLength(1)
+    const answer = (taskId: string) => app.inject({
+      method: 'POST', url: '/api/mais-bot/chat/respond',
+      payload: { kind: 'question', eventId: 'todo-call', callId: 'todo-call', taskId, answers: [{ id: taskId, selected: ['方案 A'] }] },
+    })
+    expect((await answer(other.taskId)).statusCode).toBe(409)
+    expect((await answer(task.taskId)).statusCode).toBe(202)
+    expect(dsh.respondPayloads.at(-1)?.method).toBe('userQuestions/answer')
+    expect(journal.confirmationTask(owner, task.taskId)?.status).toBe('todo')
+    journal.updateTask(owner, { taskId: task.taskId, confirmation: null })
+    expect(journal.listTasks(owner, undefined, true).map(item => item.taskId)).toEqual([other.taskId])
+    const completed = await app.inject({ method: 'GET', url: '/api/mais-bot/chat' })
+    expect(completed.json()).not.toHaveProperty('pendingQuestion')
+    expect((await answer(task.taskId)).statusCode).toBe(409)
+
+    const abort = new AbortController()
+    cleanups.push(async () => abort.abort())
+    const url = await app.listen({ host: '127.0.0.1', port: 0 })
+    const stream = await fetch(`${url}/api/mais-bot/chat/events`, { signal: abort.signal })
+    const frames = await readNdjsonUntil(stream.body!.getReader(), items => items.some(item => item.type === 'snapshot'))
+    expect(frames.find(item => item.type === 'snapshot')).not.toHaveProperty('pendingQuestion')
+  })
+
+  it('skips a live Mais todo question without answering or completing the todo', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'mais-confirmation-'))
+    cleanups.push(() => rm(directory, { recursive: true, force: true }))
+    const journal = await CoordinatorJournal.open(join(directory, 'coordinator.sqlite'))
+    cleanups.push(async () => journal.close())
+    const owner = 'account-a'
+    const task = journal.createTask(owner, { title: '确认方案', confirmation: 'ask_user' })
+    const other = journal.createTask(owner, { title: '另一项', confirmation: 'ask_user' })
+    const dsh = await startMockDsh()
+    cleanups.push(dsh.close)
+    const app = Fastify()
+    registerNativeChatRoutes(app, () => owner, () => ({ baseUrl: dsh.baseUrl, token: 'secret', sessionId: 'sess-main' }),
+      (account, id) => journal.task(account, id))
+    cleanups.push(() => app.close())
+    const url = await app.listen({ host: '127.0.0.1', port: 0 })
+    const abort = new AbortController()
+    cleanups.push(async () => abort.abort())
+    const stream = await fetch(`${url}/api/mais-bot/chat/events`, { signal: abort.signal })
+    const reader = stream.body!.getReader()
+    await readNdjsonUntil(reader, frames => frames.some(frame => frame.type === 'snapshot'))
+    dsh.sendEventsFrame({
+      type: 'waterfall', event: 'user-questions/request', eventId: 'todo-event', agentId: 'sess-main',
+      request: { wait: { callId: 'todo-call' }, questions: [{ id: task.taskId, question: '确认方案？' }] },
+    })
+    await readNdjsonUntil(reader, frames => frames.some(frame => frame.type === 'question/requested'))
+
+    const skip = (taskId: string) => app.inject({
+      method: 'POST', url: '/api/mais-bot/chat/respond',
+      payload: { kind: 'question', eventId: 'todo-event', callId: 'todo-call', taskId, cancelled: true },
+    })
+    expect((await skip(other.taskId)).statusCode).toBe(409)
+    expect((await skip(task.taskId)).statusCode).toBe(202)
+    expect(dsh.respondPayloads).toEqual([{
+      method: '$events/result',
+      args: {
+        clientId: 'client-1', eventId: 'todo-event',
+        outcome: { kind: 'rejected', error: { name: 'UserQuestionError', message: 'the user cancelled ask_user_question', code: 'ASK_CANCELLED' } },
+      },
+    }])
+    const frames = await readNdjsonUntil(reader, items => items.some(item => item.type === 'question/resolved'))
+    expect(frames).toContainEqual({ type: 'question/resolved', eventId: 'todo-event' })
+    expect(journal.confirmationTask(owner, task.taskId)?.status).toBe('todo')
   })
 
   it('embeds buffered pendingQuestion into snapshot and settles it via /api/mais-bot/chat/respond', async () => {

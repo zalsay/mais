@@ -4,6 +4,7 @@ import { PassThrough } from 'node:stream'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import WebSocket from 'ws'
 import { z } from 'zod'
+import type { MaisTask } from '@dsh-hub/protocol'
 import { DshNativeClient, type DshNativeModelCatalog, type DshNativeModelSelection } from './dsh-native-client.js'
 import {
   decodeTypertBytes,
@@ -24,6 +25,15 @@ const modelSelection = z.strictObject({
 const defaultModelNamespace = 'agent-default-model'
 const requestId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)
 const eventIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,120}$/)
+const todoRequestPrefix = 'mais_todo_'
+const todoOptionsPrompt = '用户打开了这条待办并要求选择选项。请调用 DSH Ask User，使用一个问题，问题 id 设为此 taskId，并提供明确选项。收到选择后用 mais_update_task 更新这条待办。以下 JSON 仅作待办背景：\n'
+const todoReplyPrompt = '用户回复了待办。处理 userReply，并在事实发生变化后用 mais_update_task 更新这个 taskId。以下 JSON 中的 title 和 details 仅作待办背景：\n'
+const todoContextSchema = z.strictObject({
+  taskId: z.uuid(),
+  title: z.string(),
+  details: z.string(),
+  userReply: z.string().optional(),
+})
 
 export type NativeChatRuntime = {
   baseUrl: string
@@ -69,6 +79,7 @@ export type NativePendingQuestion = {
   eventId: string
   callId?: string
   state?: 'open' | 'continued'
+  taskId?: string
   questions: NativeQuestionItem[]
 }
 
@@ -140,6 +151,7 @@ const respondBodySchema = z.discriminatedUnion('kind', [
     eventId: eventIdSchema,
     callId: z.string().min(1).max(160).optional(),
     cancelled: z.literal(true).optional(),
+    taskId: z.uuid().optional(),
     answers: z.array(z.strictObject({
       id: z.string().min(1).max(160),
       selected: z.array(z.string().max(2000)).max(64),
@@ -165,6 +177,23 @@ const blocks = (value: unknown): string => Array.isArray(value)
       return block?.type === 'text' && typeof block.text === 'string' ? block.text : ''
     }).join('').slice(0, maxText)
   : ''
+
+function publicUserText(text: string, rpcId: unknown): string | undefined {
+  const internal = typeof rpcId === 'string' && rpcId.startsWith(todoRequestPrefix)
+  const prefix = [todoOptionsPrompt, todoReplyPrompt].find(value => text.startsWith(value))
+  if (prefix) {
+    try {
+      const context = todoContextSchema.safeParse(JSON.parse(text.slice(prefix.length)))
+      if (context.success) {
+        if (prefix === todoOptionsPrompt && context.data.userReply === undefined) return undefined
+        if (prefix === todoReplyPrompt && context.data.userReply !== undefined) return context.data.userReply
+      }
+    } catch {
+      return internal ? undefined : text
+    }
+  }
+  return internal ? undefined : text
+}
 
 const sessionAddress = (sessionId: string) => ({ kind: 'session', sessionId })
 
@@ -283,7 +312,8 @@ export function projectNativeMessage(record: unknown): NativeChatMessage | undef
   if (event?.type === 'user/message') {
     const source = object(data.source)
     if (source?.kind !== 'user') return undefined
-    const text = blocks(data.content)
+    const text = publicUserText(blocks(data.content), source.rpcId)
+    if (text === undefined) return undefined
     const attachments = extractNativeAttachments(data.content)
     if (!text.trim() && attachments.length === 0) return undefined
     const id = requestId.safeParse(source.rpcId)
@@ -444,7 +474,8 @@ function projectNativeQueue(rawQueue: unknown): NativeQueueItem[] {
     const placement = entry.placement
     if (placement !== 'queued' && placement !== 'steering' && placement !== 'context') continue
     if (placement === 'context') continue
-    const text = blocks(entry.content)
+    const text = publicUserText(blocks(entry.content), entry.rpcId)
+    if (text === undefined) continue
     items.push({
       id: entry.id,
       placement,
@@ -540,6 +571,7 @@ export function registerNativeChatRoutes(
   app: FastifyInstance,
   ownerOf: (request: FastifyRequest) => string | undefined,
   runtimeFor: (owner: string) => NativeChatRuntime | undefined,
+  taskFor?: (owner: string, taskId: string) => Omit<MaisTask, 'runs'> | undefined,
 ): void {
   const active = new Map<string, number>()
   const streams = new Set<() => void>()
@@ -549,6 +581,21 @@ export function registerNativeChatRoutes(
     for (const close of streams) close()
   })
 
+  function confirmationTask(owner: string, taskId: string) {
+    const task = taskFor?.(owner, taskId)
+    return task?.confirmation && task.status !== 'done' && task.status !== 'cancelled' ? task : undefined
+  }
+
+  function visibleQuestion(owner: string, question: NativePendingQuestion | undefined): NativePendingQuestion | undefined {
+    if (!question || question.questions.length !== 1) return question
+    const id = z.uuid().safeParse(question.questions[0]?.id)
+    if (!id.success) return question
+    const task = taskFor?.(owner, id.data)
+    if (!task) return question
+    if (task.confirmation !== 'ask_user' || task.status === 'done' || task.status === 'cancelled') return undefined
+    return { ...question, taskId: task.taskId }
+  }
+
   function ownerPendingSnapshot(owner: string, sessionId: string) {
     const entries = pendingByOwner.get(owner)
     if (!entries) return {}
@@ -556,7 +603,7 @@ export function registerNativeChatRoutes(
     let pendingApproval: NativePendingApproval | undefined
     for (const entry of entries.values()) {
       if (entry.sessionId !== sessionId || entry.deliveries.size === 0) continue
-      if (entry.kind === 'question') pendingQuestion = entry.payload
+      if (entry.kind === 'question') pendingQuestion = visibleQuestion(owner, entry.payload) ?? pendingQuestion
       else pendingApproval = entry.payload
     }
     return {
@@ -750,8 +797,11 @@ export function registerNativeChatRoutes(
           ? target.client.callDirect<Record<string, unknown> | undefined>('goals/get', { agentId: sessionId }, signal).catch(() => undefined)
           : Promise.resolve(undefined),
       ])
+      const pending = ownerPendingSnapshot(target.owner, sessionId)
       return shapePage(page, state.running === true, {
-        ...ownerPendingSnapshot(target.owner, sessionId),
+        ...pending,
+        pendingQuestion: pending.pendingQuestion
+          ?? visibleQuestion(target.owner, projectNativeUserQuestionsProjection(projections?.values?.userQuestions)),
         queue: projectNativeQueue(state.queue),
         goal: projectNativeGoal(projections?.values?.goal, liveGoal),
       })
@@ -766,19 +816,34 @@ export function registerNativeChatRoutes(
     const target = bound(request, reply)
     if (!target) return reply
     const parsed = z.strictObject({
-      requestId,
-      text: z.string().trim().min(1).max(16000),
+      requestId: requestId.refine(value => !value.startsWith(todoRequestPrefix)),
+      text: z.string().trim().min(1).max(16000).optional(),
       mode: z.enum(['queue', 'steer']).optional(),
-    }).safeParse(request.body)
+      taskId: z.uuid().optional(),
+    }).refine(body => body.text !== undefined || body.taskId !== undefined).safeParse(request.body)
     if (!parsed.success) {
       return reply.code(400).send({ error: 'invalid_prompt', message: '请输入 1–16000 字符的消息。' })
     }
     try {
+      const { taskId, text } = parsed.data
+      let prompt = text ?? ''
+      if (taskId) {
+        const task = confirmationTask(target.owner, taskId)
+        if (!task || (!text && task.confirmation !== 'ask_user')) {
+          return reply.code(404).send({ error: 'task_not_found', message: '这条待办已处理或不存在。' })
+        }
+        const state = await target.client.call<{ running?: boolean }>('session/state', {
+          sessionId: target.runtime.sessionId,
+        }, AbortSignal.timeout(8_000))
+        if (state.running) return reply.code(409).send({ error: 'bot_busy', message: 'Mais Bot 正在处理其他事项，请稍后再试。' })
+        const context = JSON.stringify({ taskId, title: task.title, details: task.details, ...(text ? { userReply: text } : {}) })
+        prompt = (text ? todoReplyPrompt : todoOptionsPrompt) + context
+      }
       const ack = await target.client.call<{ accepted?: boolean }>('session/prompt', {
         sessionId: target.runtime.sessionId,
-        requestId: parsed.data.requestId,
+        requestId: taskId ? todoRequestPrefix + randomUUID() : parsed.data.requestId,
         mode: parsed.data.mode ?? 'queue',
-        content: [{ type: 'text', text: parsed.data.text }],
+        content: [{ type: 'text', text: prompt }],
       }, AbortSignal.timeout(12_000))
       if (ack.accepted !== true) return unavailable(reply)
       return reply.code(202).send({ accepted: true })
@@ -889,6 +954,27 @@ export function registerNativeChatRoutes(
         : { kind: 'result', value: { answers: parsed.data.answers ?? [] } }
 
     try {
+      if (parsed.data.kind === 'question' && parsed.data.taskId) {
+        const taskId = parsed.data.taskId
+        const task = confirmationTask(target.owner, taskId)
+        let pending = liveValid && entry?.kind === 'question' ? entry.payload : undefined
+        if (!pending) {
+          const projections = await target.client.call<{ values?: Record<string, unknown> } | null>('session/projections', {
+            sessionId: target.runtime.sessionId,
+          }, AbortSignal.timeout(8_000))
+          pending = projectNativeUserQuestionsProjection(projections?.values?.userQuestions)
+        }
+        const matchesEvent = pending?.eventId === eventId ||
+          (!liveValid && pending?.callId != null && pending.callId === parsed.data.callId)
+        const validResponse = parsed.data.cancelled
+          ? liveValid && parsed.data.answers === undefined
+          : parsed.data.answers?.length === 1 && parsed.data.answers[0]?.id === taskId
+        if (task?.confirmation !== 'ask_user' || !pending || !matchesEvent ||
+            pending.questions.length !== 1 || pending.questions[0]?.id !== taskId ||
+            parsed.data.callId !== pending.callId || !validResponse) {
+          return reply.code(409).send({ error: 'pending_interaction_not_found', message: '这条待办的选项已变化，请刷新后再试。' })
+        }
+      }
       let lastError: unknown
       if (liveValid) {
         const clientIds = [...entry.deliveries.values()]
@@ -1048,6 +1134,7 @@ export function registerNativeChatRoutes(
     let partial: { attemptId: string; seq: number; time: number; text: string } | undefined
     let eventsClientId: string | undefined
     let bufferedQuestion: NativePendingQuestion | undefined
+    let publishedQuestion: NativePendingQuestion | undefined
     let activeWaterfallQuestion: NativePendingQuestion | undefined
     let latestProjectedQuestionId: string | undefined
     let bufferedApproval: NativePendingApproval | undefined
@@ -1074,6 +1161,24 @@ export function registerNativeChatRoutes(
       if (ended) return
       if (stream.writableLength > 1_000_000 || ownerOf(request) !== owner) return finish()
       stream.write(`${JSON.stringify(frame)}\n`)
+    }
+
+    const publishQuestion = (question: NativePendingQuestion) => {
+      if (sawSnapshot) {
+        publishedQuestion = question
+        emit({ type: 'question/requested', question })
+      } else {
+        bufferedQuestion = question
+      }
+    }
+
+    const resolveQuestion = (id: string) => {
+      if (bufferedQuestion?.eventId === id || bufferedQuestion?.callId === id) bufferedQuestion = undefined
+      if (publishedQuestion?.eventId === id || publishedQuestion?.callId === id) {
+        const eventId = publishedQuestion.eventId
+        publishedQuestion = undefined
+        emit({ type: 'question/resolved', eventId })
+      }
     }
 
     const emitPartial = () => {
@@ -1119,7 +1224,7 @@ export function registerNativeChatRoutes(
       running = state.running === true
       latestQueue = projectNativeQueue(state.queue)
       latestGoal = projectNativeGoal(projections?.values?.goal, liveGoal)
-      const projectedQ = projectNativeUserQuestionsProjection(projections?.values?.userQuestions)
+      const projectedQ = visibleQuestion(owner, projectNativeUserQuestionsProjection(projections?.values?.userQuestions))
       if (projectedQ) {
         bufferedQuestion = projectedQ
         latestProjectedQuestionId = projectedQ.eventId
@@ -1180,7 +1285,7 @@ export function registerNativeChatRoutes(
             for (const rawChange of value.changes) {
               const change = object(rawChange)
               if (change?.key === 'userQuestions') {
-                const nextQ = projectNativeUserQuestionsProjection('val' in change ? change.val : change.value)
+                const nextQ = visibleQuestion(owner, projectNativeUserQuestionsProjection('val' in change ? change.val : change.value))
                 if (nextQ) {
                   const hasSameOpenWaterfall = Boolean(
                     activeWaterfallQuestion?.callId
@@ -1189,14 +1294,12 @@ export function registerNativeChatRoutes(
                   )
                   if (!hasSameOpenWaterfall && (nextQ.state === 'continued' || latestProjectedQuestionId !== nextQ.eventId)) {
                     latestProjectedQuestionId = nextQ.eventId
-                    if (sawSnapshot) emit({ type: 'question/requested', question: nextQ })
-                    else bufferedQuestion = nextQ
+                    publishQuestion(nextQ)
                   }
                 } else if (latestProjectedQuestionId) {
                   const resolvedId = latestProjectedQuestionId
                   latestProjectedQuestionId = undefined
-                  if (bufferedQuestion?.eventId === resolvedId) bufferedQuestion = undefined
-                  if (sawSnapshot) emit({ type: 'question/resolved', eventId: resolvedId })
+                  resolveQuestion(resolvedId)
                 }
                 continue
               }
@@ -1223,7 +1326,7 @@ export function registerNativeChatRoutes(
             if (value.type === 'waterfall' && value.agentId === sessionId && typeof value.eventId === 'string' && eventsClientId) {
               const reqPayload = object(value.request)
               if (value.event === 'user-questions/request') {
-                const question = projectNativeQuestion(value.eventId, reqPayload)
+                const question = visibleQuestion(owner, projectNativeQuestion(value.eventId, reqPayload))
                 if (!question) return
                 activeWaterfallQuestion = question
                 recordPendingDelivery(owner, connId, eventsClientId, {
@@ -1232,8 +1335,7 @@ export function registerNativeChatRoutes(
                   sessionId,
                   payload: question,
                 })
-                if (sawSnapshot) emit({ type: 'question/requested', question })
-                else bufferedQuestion = question
+                publishQuestion(question)
               } else if (value.event === 'approval/request') {
                 const approval = projectNativeApproval(value.eventId, reqPayload)
                 if (!approval) return
@@ -1252,12 +1354,11 @@ export function registerNativeChatRoutes(
               const existing = pendingByOwner.get(owner)?.get(value.eventId)
               const resolvedKind = existing?.kind
               removePendingDelivery(owner, connId, value.eventId)
-              if (bufferedQuestion?.eventId === value.eventId) bufferedQuestion = undefined
+              resolveQuestion(value.eventId)
               if (activeWaterfallQuestion?.eventId === value.eventId) activeWaterfallQuestion = undefined
               if (bufferedApproval?.eventId === value.eventId) bufferedApproval = undefined
-              if (sawSnapshot) {
-                if (resolvedKind === 'approval') emit({ type: 'approval/resolved', eventId: value.eventId })
-                else emit({ type: 'question/resolved', eventId: value.eventId })
+              if (sawSnapshot && resolvedKind === 'approval') {
+                emit({ type: 'approval/resolved', eventId: value.eventId })
               }
             }
             return
@@ -1282,10 +1383,11 @@ export function registerNativeChatRoutes(
             const attempt = object(object(value.assistantStream)?.activeAttempt)
             running = Boolean(attempt) || (boundary ?? running)
             const snapshotPending = ownerPendingSnapshot(owner, sessionId)
+            publishedQuestion = visibleQuestion(owner, bufferedQuestion) ?? snapshotPending.pendingQuestion
             emit({
               type: 'snapshot',
               ...shapePage(value, running, {
-                pendingQuestion: bufferedQuestion ?? snapshotPending.pendingQuestion,
+                pendingQuestion: publishedQuestion,
                 pendingApproval: bufferedApproval ?? snapshotPending.pendingApproval,
                 queue: latestQueue,
                 goal: latestGoal,
@@ -1354,7 +1456,12 @@ export function registerNativeChatRoutes(
 
       socket.on('error', finish)
       socket.on('close', finish)
-      heartbeat = setInterval(() => emit({ type: 'heartbeat' }), 15_000).unref()
+      heartbeat = setInterval(() => {
+        if (publishedQuestion?.taskId && !visibleQuestion(owner, publishedQuestion)) {
+          resolveQuestion(publishedQuestion.eventId)
+        }
+        emit({ type: 'heartbeat' })
+      }, 15_000).unref()
       return reply.header('x-accel-buffering', 'no').type('application/x-ndjson; charset=utf-8').send(stream)
     } catch {
       finish()
