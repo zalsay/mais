@@ -58,21 +58,26 @@ it('rejects crafted params and does not retry an unconfirmed send', async () => 
 })
 
 
-it('registers only the three joined Bot tools, with account-scoped HTTP and clear offline errors', async () => {
+it('registers joined Bot creation with account-scoped HTTP and clear offline errors', async () => {
   const credential = 'account-tools-fixture-'.repeat(3)
   const { tools, execute } = mount({ mode: 'joined' }, credential)
-  expect([...tools.keys()]).toEqual(['mais_list_bots', 'mais_read_session', 'mais_send_message'])
+  expect([...tools.keys()]).toEqual(['mais_list_bots', 'create_bot', 'mais_read_session', 'mais_send_message'])
   expect(tools.get('mais_send_message')?.parameters).toMatchObject({ required: ['shareId', 'text'], additionalProperties: false })
   const offline = { error: 'node_offline', message: '远程节点离线。' }
-  const fetchMock = vi.fn(async (_url: string, options: RequestInit) => options.method === 'POST'
-    ? Response.json(offline, { status: 503 })
-    : Response.json({}))
+  const assistant = { serverId: 'worker', name: 'Editor', role: 'Editing', instructions: 'Review releases for clarity.' }
+  const fetchMock = vi.fn(async (url: string, options: RequestInit) => {
+    if (options.method !== 'POST') return Response.json({})
+    if (url.endsWith('/bots')) return Response.json({ shareId: 'created' }, { status: 201 })
+    return Response.json(offline, { status: 503 })
+  })
   vi.stubGlobal('fetch', fetchMock)
   await execute('mais_list_bots', {})
+  await expect(execute('create_bot', assistant)).resolves.toMatchObject({ shareId: 'created' })
   await execute('mais_read_session', { shareId: 'original' })
   await expect(execute('mais_send_message', { shareId: 'original', text: 'status?', requestId: 'one' })).resolves.toEqual(offline)
   await execute('mais_read_session', { shareId: 'original', requestId: 'one' })
   expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+    'https://mais.example/dsh-hub/api/native-tools/bots',
     'https://mais.example/dsh-hub/api/native-tools/bots',
     'https://mais.example/dsh-hub/api/native-tools/bots/original?limit=15',
     'https://mais.example/dsh-hub/api/native-tools/bots/original/messages',
@@ -81,4 +86,5 @@ it('registers only the three joined Bot tools, with account-scoped HTTP and clea
   for (const [, options] of fetchMock.mock.calls) {
     expect(new Headers(options.headers).get('authorization')).toBe(`Bearer ${credential}`)
   }
+  expect(JSON.parse(String(fetchMock.mock.calls[1]![1].body))).toEqual(assistant)
 })

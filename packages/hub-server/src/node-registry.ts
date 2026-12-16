@@ -51,6 +51,7 @@ export class NodeRegistry {
   private readonly trustedNodes = new Map<string, PersistedTrustedNodeRecord>()
   private readonly displayNameOverrides = new Map<string, string>()
   private readonly appearanceOverrides = new Map<string, NodeAppearanceRecord>()
+  private readonly subBotServerIds = new Set<string>()
   private closed = false
 
   constructor(config: HubServerConfig, store: NodeStore = new NodeStore(config.nodesFile)) {
@@ -61,6 +62,7 @@ export class NodeRegistry {
 
   start(): void {
     const persisted = this.store.load()
+    for (const serverId of persisted.subBotServerIds ?? []) this.subBotServerIds.add(serverId)
     for (const id of persisted.removedStaticIds ?? []) {
       this.removedStaticIds.add(id)
     }
@@ -125,6 +127,7 @@ export class NodeRegistry {
       version: 1,
       nodes: [...this.dynamicNodes.values()],
       removedStaticIds: [...this.removedStaticIds],
+      ...(this.subBotServerIds.size ? { subBotServerIds: [...this.subBotServerIds] } : {}),
       ...(this.trustedNodes.size > 0 ? { trustedNodes: [...this.trustedNodes.values()] } : {}),
       ...(this.displayNameOverrides.size > 0
         ? { displayNameOverrides: Object.fromEntries(this.displayNameOverrides.entries()) }
@@ -165,6 +168,7 @@ export class NodeRegistry {
     const appearance = this.appearanceOverrides.get(entry.serverId)
     return {
       serverId: entry.serverId,
+      ...(this.subBotServerIds.has(entry.serverId) ? { allowSubBots: true } : {}),
       displayName: this.resolveNodeDisplayName(entry),
       transport: entry.transport,
       status: entry.status,
@@ -211,6 +215,7 @@ export class NodeRegistry {
 
   /** Register, persist, and begin dialing a forward-mode ACP node. */
   registerForwardNode(spec: StaticForwardNodeConfig): HubNodeInfo {
+    this.subBotServerIds.delete(spec.serverId)
     this.removedStaticIds.delete(spec.serverId)
     this.dynamicNodes.set(spec.serverId, spec)
     this.persistStore()
@@ -524,7 +529,8 @@ export class NodeRegistry {
     const hadTrust = this.trustedNodes.delete(serverId)
     const entry = this.nodes.get(serverId)
     if (!hadTrust && !entry?.trust) return false
-    if (hadTrust) {
+    const hadSubBots = this.subBotServerIds.delete(serverId)
+    if (hadTrust || hadSubBots) {
       this.persistStore()
     }
     if (entry) {
@@ -580,6 +586,7 @@ export class NodeRegistry {
       readonly displayName?: string
       readonly botShape?: string | null
       readonly botColor?: string | null
+      readonly allowSubBots?: boolean
     },
   ): HubNodeInfo | undefined {
     const entry = this.nodes.get(serverId)
@@ -620,6 +627,10 @@ export class NodeRegistry {
       }
     }
 
+    if (patch.allowSubBots !== undefined) {
+      if (patch.allowSubBots) this.subBotServerIds.add(serverId)
+      else this.subBotServerIds.delete(serverId)
+    }
     this.persistStore()
     this.emitNodeStatus(entry)
     return this.toNodeInfo(entry)
@@ -640,7 +651,8 @@ export class NodeRegistry {
     const hadTrusted = this.trustedNodes.delete(serverId)
     const hadOverride = this.displayNameOverrides.delete(serverId)
     const hadAppearance = this.appearanceOverrides.delete(serverId)
-    if (hadDynamic || hadTrusted || hadOverride || hadAppearance || this.staticIds.has(serverId)) {
+    const hadSubBots = this.subBotServerIds.delete(serverId)
+    if (hadDynamic || hadTrusted || hadOverride || hadAppearance || hadSubBots || this.staticIds.has(serverId)) {
       if (this.staticIds.has(serverId)) {
         this.removedStaticIds.add(serverId)
       }

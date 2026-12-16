@@ -11,6 +11,7 @@ export interface BotSessionGrant {
   readonly canRead?: boolean
   readonly canSend?: boolean
   readonly expiresAt?: string
+  readonly subBot?: { readonly role: string; readonly instructions: string }
 }
 
 export interface BotSessionAccess {

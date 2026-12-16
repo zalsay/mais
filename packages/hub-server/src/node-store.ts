@@ -26,6 +26,7 @@ export interface PersistedNodesDocument {
   readonly trustedNodes?: readonly PersistedTrustedNodeRecord[]
   readonly displayNameOverrides?: Readonly<Record<string, string>>
   readonly nodeAppearances?: Readonly<Record<string, NodeAppearanceRecord>>
+  readonly subBotServerIds?: readonly string[]
 }
 
 /**
@@ -54,6 +55,7 @@ export class NodeStore {
       nodes: parsed.nodes,
       removedStaticIds: Array.isArray(parsed.removedStaticIds) ? parsed.removedStaticIds : [],
       ...(Array.isArray(parsed.trustedNodes) ? { trustedNodes: parsed.trustedNodes } : {}),
+      ...(Array.isArray(parsed.subBotServerIds) ? { subBotServerIds: parsed.subBotServerIds } : {}),
       ...(parsed.displayNameOverrides && typeof parsed.displayNameOverrides === 'object'
         ? { displayNameOverrides: parsed.displayNameOverrides }
         : {}),

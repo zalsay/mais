@@ -2696,6 +2696,12 @@ export const useHubStore = defineStore('hub', () => {
     }
   }
 
+  async function setServerSubBots(serverId: string, allowSubBots: boolean): Promise<void> {
+    const updated = withNodeAppearance(await client.updateNode(serverId, { allowSubBots }))
+    const idx = nodes.value.findIndex(node => node.serverId === serverId)
+    if (idx >= 0) nodes.value[idx] = updated
+  }
+
   async function renameServer(serverId: string, displayName: string): Promise<void> {
     const trimmed = displayName.trim()
     if (!trimmed) return
@@ -3248,6 +3254,7 @@ export const useHubStore = defineStore('hub', () => {
     nodeAppearance,
     updateServerAppearance,
     renameServer,
+    setServerSubBots,
     removeServer,
     fetchApiKeys,
     createApiKey,

@@ -115,6 +115,7 @@ export interface ApiKeyInfo {
 
 export interface HubNodeInfo {
   readonly serverId: string
+  readonly allowSubBots?: boolean
   readonly displayName: string
   readonly transport: NodeTransportMode
   readonly status: NodeStatus

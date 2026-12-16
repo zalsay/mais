@@ -89,8 +89,9 @@ const updateNodeBodySchema = z.object({
   displayName: z.string().trim().min(1).max(100).optional(),
   botShape: z.string().trim().max(32).nullable().optional(),
   botColor: z.string().trim().max(32).nullable().optional(),
+  allowSubBots: z.boolean().optional(),
 }).refine(
-  data => data.displayName !== undefined || data.botShape !== undefined || data.botColor !== undefined,
+  data => data.displayName !== undefined || data.botShape !== undefined || data.botColor !== undefined || data.allowSubBots !== undefined,
   { message: 'At least one node property must be provided' },
 )
 
@@ -862,10 +863,17 @@ export async function buildHubApp(
   })
 
   app.patch<{ Params: { serverId: string } }>('/api/nodes/:serverId', async (request, reply) => {
-    if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return
     const parsed = updateNodeBodySchema.safeParse(request.body)
     if (!parsed.success) {
       return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+    if (parsed.data.allowSubBots !== undefined) {
+      const admin = auth.session && userStore.getUser(auth.session.username)
+      if (admin?.role !== 'admin' || admin.createdAt !== auth.session?.userCreatedAt) {
+        return reply.code(403).send({ error: 'admin_required', message: '仅管理员可以设置子 Bot 权限。' })
+      }
     }
     const node = registry.updateNode(request.params.serverId, parsed.data)
     if (!node) return reply.code(404).send({ error: 'node_not_found' })

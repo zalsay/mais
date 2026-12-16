@@ -20,6 +20,12 @@ const renameTargetSchema = z.strictObject({ serverId: id, sessionId: id, name: z
 const readQuery = z.strictObject({ limit: z.coerce.number().int().min(1).max(30).default(15), beforeSeq: z.coerce.number().int().positive().optional() })
 const requestIdShape = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/)
 const sendBody = z.strictObject({ text: z.string().trim().min(1).max(4000).refine(text => !text.startsWith('/')), requestId: requestIdShape.optional() })
+const createBotBody = z.strictObject({
+  serverId: id,
+  name: z.string().trim().min(1).max(40),
+  role: z.string().trim().min(1).max(60),
+  instructions: z.string().trim().min(1).max(2000),
+})
 const historyShape = z.object({ events: z.array(z.unknown()), hasMore: z.boolean().optional() })
 const eventShape = z.object({ event: z.object({ seq: z.number().int().nonnegative(), type: z.string(), data: z.record(z.string(), z.unknown()) }) })
 const recordShape = z.object({ source: z.object({ kind: z.string() }), content: z.array(z.unknown()) })
@@ -176,6 +182,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       })
       : undefined
   if (ledger) app.addHook('onClose', async () => ledger.close())
+  const creating = new Set<string>()
 
   function grants(bot: SessionRoster): BotSessionGrant[] {
     const fromConfig = bot.sessions
@@ -186,7 +193,11 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
 
   function isAllowed(bot: SessionRoster, grant: BotSessionGrant, action: 'read' | 'send'): boolean {
     const current = grants(bot).find(item => item.shareId === grant.shareId && item.serverId === grant.serverId && item.sessionId === grant.sessionId)
-    return Boolean(current && active(current) && (action === 'read' ? current.canRead !== false : current.canSend === true))
+    return Boolean(current && active(current) && (action === 'read' ? current.canRead !== false : canSend(current)))
+  }
+
+  function canSend(grant: BotSessionGrant): boolean {
+    return grant.canSend === true && (!grant.subBot || registry.getNodeInfo(grant.serverId)?.allowSubBots === true)
   }
 
   function serializeGrant(grant: BotSessionGrant) {
@@ -197,13 +208,15 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       label: grant.alias ?? grant.label ?? grant.sessionId,
       ...(grant.alias ? { alias: grant.alias } : {}),
       online: Boolean(registry.getConnection(grant.serverId)),
-      canSend: grant.canSend === true,
+      canSend: canSend(grant),
+      ...(grant.subBot ? { role: grant.subBot.role } : {}),
       source: 'web' as const,
     }
   }
 
   async function sendToGrant(bot: SessionRoster, grant: BotSessionGrant, rawBody: unknown, reply: FastifyReply, reauthorize: () => boolean) {
     if (grant.canSend !== true) return reply.code(403).send({ error: 'bot_session_read_only', message: '此共享会话未授权发送消息。' })
+    if (!canSend(grant)) return reply.code(403).send({ error: 'sub_bots_disabled', message: '这台服务器已关闭子 Bot 派单。' })
     const body = sendBody.safeParse(rawBody)
     if (!body.success) return reply.code(400).send({ error: 'invalid_message', message: '仅支持普通文本和合法请求 ID，不能发送斜杠命令或指定派送模式。' })
     if (!ledger) return reply.code(503).send({ error: 'dispatch_ledger_unavailable' })
@@ -227,7 +240,9 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       if (claim.kind !== 'new') return lookupReply(reply, grant.shareId, attempt.requestId, claim)
       claimed = true
       const rpc = await untilAbort(conn.callRpc('session.prompt', {
-        sessionId: grant.sessionId, mode: 'queue', content: [{ type: 'text', text: attempt.text }],
+        sessionId: grant.sessionId, mode: 'queue', content: [{ type: 'text', text: grant.subBot
+          ? `角色：${grant.subBot.role}\n角色指令：\n${grant.subBot.instructions}\n\n本次任务：\n${attempt.text}`
+          : attempt.text }],
       }, claim.dispatchId), signal)
       accepted = rpc.result.ok && (rpc.result.value as { accepted?: unknown } | null)?.accepted === true
     } catch {
@@ -271,7 +286,14 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       const sessions = grants(bot)
         .filter(grant => active(grant) && (grant.canRead !== false || grant.canSend === true))
         .map(serializeGrant)
-      if (native) return { bots: sessions.map(({ shareId, label, online, canSend }) => ({ shareId, label, online, canSend })) }
+      if (native) {
+        const servers = registry.listNodes().filter(node => node.allowSubBots)
+          .map(node => ({ serverId: node.serverId, name: node.displayName, online: node.status === 'online' }))
+        return {
+          bots: sessions.map(({ shareId, label, online, canSend, role }) => ({ shareId, label, online, canSend, ...(role ? { role } : {}) })),
+          ...(servers.length ? { servers } : {}),
+        }
+      }
       return { botId: 'mais-bot', sessions }
     })
     app.post<{ Params: { shareId: string } }>(`${path}/:shareId/messages`, { bodyLimit: 32_000 }, async (request, reply) => {
@@ -313,6 +335,50 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
   registerJoinedRoutes(`${prefix}/sessions`, authorizeOwner, false)
   registerJoinedRoutes('/api/native-tools/bots', authorizeToolsOwner, true)
 
+  app.post('/api/native-tools/bots', { bodyLimit: 12_000 }, async (request, reply) => {
+    const bot = authorizeBuiltInRoster(request, reply, authorizeToolsOwner)
+    if (!bot || !ledger) return
+    const body = createBotBody.safeParse(request.body)
+    if (!body.success) return reply.code(400).send({ error: 'invalid_sub_bot', message: '请指定服务器、助理名称、角色标签和具体指令。' })
+    const { serverId, name, role, instructions } = body.data
+    if (!registry.getNodeInfo(serverId)?.allowSubBots) {
+      return reply.code(403).send({ error: 'sub_bots_disabled', message: '这台服务器未开启子 Bot。' })
+    }
+    if (creating.has(bot.id)) return reply.code(409).send({ error: 'sub_bot_creation_in_progress' })
+    const current = grants(bot)
+    const normalizeName = (value: string) => value.normalize('NFKC').toLowerCase()
+    if (current.some(grant => [grant.alias, grant.label].some(label => label && normalizeName(label) === normalizeName(name)))) {
+      return reply.code(409).send({ error: 'sub_bot_name_taken', message: '已有同名 Bot，请先查看列表。' })
+    }
+    if (current.length >= 100) return reply.code(409).send({ error: 'bot_grant_limit', message: '每个账号最多可加入 100 个会话。' })
+    const conn = connectionFor({ serverId }, reply)
+    if (!conn) return
+    creating.add(bot.id)
+    try {
+      const signal = AbortSignal.timeout(8000)
+      const result = await untilAbort(conn.callRpc('session.create', conn.isDshNode ? {} : { cwd: '/' }, randomUUID()), signal)
+      if (!result.result.ok) return reply.code(502).send({ error: 'sub_bot_creation_failed', message: '远程节点未创建会话。' })
+      const sessionId = z.object({ sessionId: id }).parse(result.result.value).sessionId
+      if (authorizeBuiltInRoster(request, reply, authorizeToolsOwner)?.id !== bot.id) return
+      if (registry.getConnection(serverId) !== conn || !registry.getNodeInfo(serverId)?.allowSubBots) {
+        throw new Error('Node authorization changed')
+      }
+      const renamed = await untilAbort(conn.callRpc('session.rename', { sessionId, title: name }, randomUUID()), signal)
+      if (!renamed.result.ok) throw new Error('Remote session rename failed')
+      if (authorizeBuiltInRoster(request, reply, authorizeToolsOwner)?.id !== bot.id) return
+      if (registry.getConnection(serverId) !== conn || !registry.getNodeInfo(serverId)?.allowSubBots) {
+        throw new Error('Node authorization changed')
+      }
+      const grant = ledger.saveGrant(bot.id, { serverId, sessionId }, name, true, { role, instructions })
+      if (!grant) throw new Error('Bot roster limit reached')
+      return reply.code(201).send({ shareId: grant.shareId, name, role, serverId })
+    } catch {
+      return reply.code(502).send({ error: 'sub_bot_creation_unconfirmed', message: '未确认助理是否就绪，请核对服务器会话，不要自动重试。' })
+    } finally {
+      creating.delete(bot.id)
+    }
+  })
+
   app.get(managePath, async (request, reply) => {
     const bot = authorizeBuiltInRoster(request, reply)
     if (!bot) return
@@ -320,7 +386,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     if (!parsed.success) return reply.code(400).send({ error: 'invalid_session_target' })
     const target = parsed.data
     const grant = grants(bot).find(item => item.serverId === target.serverId && item.sessionId === target.sessionId)
-    return { botId: 'mais-bot', shareId: grant?.shareId ?? null, canSend: Boolean(grant && active(grant) && grant.canSend),
+    return { botId: 'mais-bot', shareId: grant?.shareId ?? null, canSend: Boolean(grant && active(grant) && canSend(grant)),
       source: grant ? 'web' : null }
   })
   app.post(managePath, { bodyLimit: 4096 }, async (request, reply) => {
@@ -345,7 +411,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     if (authorizeBuiltInRoster(request, reply)?.id !== bot.id) return
     const grant = ledger!.saveGrant(bot.id, target, label, true)
     if (!grant) return reply.code(409).send({ error: 'bot_grant_limit', message: '每个账号最多可加入 100 个会话。' })
-    return { botId: 'mais-bot', shareId: grant.shareId, canSend: grant.canSend === true, source: 'web', session: serializeGrant(grant) }
+    return { botId: 'mais-bot', shareId: grant.shareId, canSend: canSend(grant), source: 'web', session: serializeGrant(grant) }
   })
   app.post(`${managePath}/revoke`, { bodyLimit: 4096 }, async (request, reply) => {
     const bot = authorizeBuiltInRoster(request, reply)
@@ -364,7 +430,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     const nextAlias = parsed.data.name || null
     const updated = ledger!.renameGrant(bot.id, { serverId: parsed.data.serverId, sessionId: parsed.data.sessionId }, nextAlias)
     if (!updated) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话尚未加入 Mais Bot。' })
-    return { botId: 'mais-bot', shareId: updated.shareId, canSend: updated.canSend === true, source: 'web', session: serializeGrant(updated) }
+    return { botId: 'mais-bot', shareId: updated.shareId, canSend: canSend(updated), source: 'web', session: serializeGrant(updated) }
   })
   app.get(`${prefix}/mention-history`, async (request, reply) => {
     const bot = authorizeBuiltInRoster(request, reply)

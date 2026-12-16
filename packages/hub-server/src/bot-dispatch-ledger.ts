@@ -69,6 +69,7 @@ export class BotDispatchLedger {
       CREATE TABLE IF NOT EXISTS bot_session_web_grants (
         bot_id TEXT NOT NULL, server_id TEXT NOT NULL, session_id TEXT NOT NULL, share_id TEXT NOT NULL,
         label TEXT NOT NULL, alias TEXT, can_send INTEGER NOT NULL CHECK (can_send IN (0, 1)),
+        sub_bot_role TEXT, sub_bot_instructions TEXT,
         PRIMARY KEY (bot_id, server_id, session_id), UNIQUE (bot_id, share_id)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS bot_mention_records (
@@ -85,6 +86,12 @@ export class BotDispatchLedger {
     const grantCols = db.prepare('PRAGMA table_info(bot_session_web_grants)').all() as Array<{ name: string }>
     if (!grantCols.some(col => col.name === 'alias')) {
       db.exec('ALTER TABLE bot_session_web_grants ADD COLUMN alias TEXT;')
+    }
+    if (!grantCols.some(col => col.name === 'sub_bot_role')) {
+      db.exec('ALTER TABLE bot_session_web_grants ADD COLUMN sub_bot_role TEXT;')
+    }
+    if (!grantCols.some(col => col.name === 'sub_bot_instructions')) {
+      db.exec('ALTER TABLE bot_session_web_grants ADD COLUMN sub_bot_instructions TEXT;')
     }
     const receiptCols = db.prepare('PRAGMA table_info(bot_dispatch_receipts)').all() as Array<{ name: string }>
     if (!receiptCols.some(col => col.name === 'dispatch_id')) {
@@ -188,26 +195,34 @@ export class BotDispatchLedger {
 
   listGrants(botId: string): BotSessionGrant[] {
     const rows = this.db.prepare(`SELECT server_id AS serverId, session_id AS sessionId, share_id AS shareId,
-      label, alias, can_send AS canSend FROM bot_session_web_grants WHERE bot_id = ? ORDER BY rowid`).all(botId)
-    return (rows as unknown as Array<Omit<BotSessionGrant, 'canSend' | 'alias'> & { alias: string | null; canSend: number }>)
+      label, alias, can_send AS canSend, sub_bot_role AS role, sub_bot_instructions AS instructions
+      FROM bot_session_web_grants WHERE bot_id = ? ORDER BY rowid`).all(botId)
+    return (rows as unknown as Array<Omit<BotSessionGrant, 'canSend' | 'alias'> & {
+      alias: string | null; canSend: number; role: string | null; instructions: string | null
+    }>)
       .map(row => ({
         serverId: row.serverId,
         sessionId: row.sessionId,
         shareId: row.shareId,
         label: row.label,
         ...(row.alias ? { alias: row.alias } : {}),
+        ...(row.role && row.instructions ? { subBot: { role: row.role, instructions: row.instructions } } : {}),
         canSend: row.canSend === 1,
       }))
   }
 
-  saveGrant(botId: string, target: Pick<BotSessionGrant, 'serverId' | 'sessionId'>, label: string, canSend: boolean): BotSessionGrant | undefined {
-    const row = this.db.prepare(`INSERT INTO bot_session_web_grants (bot_id, server_id, session_id, share_id, label, can_send)
-      SELECT ?, ?, ?, ?, ?, ? WHERE
+  saveGrant(botId: string, target: Pick<BotSessionGrant, 'serverId' | 'sessionId'>, label: string, canSend: boolean,
+    subBot?: BotSessionGrant['subBot']): BotSessionGrant | undefined {
+    const row = this.db.prepare(`INSERT INTO bot_session_web_grants (bot_id, server_id, session_id, share_id, label, can_send, sub_bot_role, sub_bot_instructions)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE
         (SELECT count(*) FROM bot_session_web_grants WHERE bot_id = ?) < 100 OR
         EXISTS (SELECT 1 FROM bot_session_web_grants WHERE bot_id = ? AND server_id = ? AND session_id = ?)
       ON CONFLICT(bot_id, server_id, session_id) DO UPDATE SET label = excluded.label, can_send = excluded.can_send
-      RETURNING share_id AS shareId, alias`).get(botId, target.serverId, target.sessionId, `web_${randomUUID()}`, label, Number(canSend),
-      botId, botId, target.serverId, target.sessionId) as { shareId?: string; alias?: string | null } | undefined
+      RETURNING share_id AS shareId, alias, sub_bot_role AS role, sub_bot_instructions AS instructions`)
+      .get(botId, target.serverId, target.sessionId, `web_${randomUUID()}`, label, Number(canSend),
+        subBot?.role ?? null, subBot?.instructions ?? null, botId, botId, target.serverId, target.sessionId) as
+      | { shareId?: string; alias?: string | null; role?: string | null; instructions?: string | null }
+      | undefined
     if (typeof row?.shareId === 'string') {
       return {
         serverId: target.serverId,
@@ -215,6 +230,7 @@ export class BotDispatchLedger {
         shareId: row.shareId,
         label,
         ...(row.alias ? { alias: row.alias } : {}),
+        ...(row.role && row.instructions ? { subBot: { role: row.role, instructions: row.instructions } } : {}),
         canSend,
       }
     }
@@ -223,9 +239,10 @@ export class BotDispatchLedger {
   renameGrant(botId: string, target: Pick<BotSessionGrant, 'serverId' | 'sessionId'>, alias: string | null): BotSessionGrant | undefined {
     const row = this.db.prepare(`UPDATE bot_session_web_grants SET alias = ?
       WHERE bot_id = ? AND server_id = ? AND session_id = ?
-      RETURNING share_id AS shareId, label, alias, can_send AS canSend`)
+      RETURNING share_id AS shareId, label, alias, can_send AS canSend,
+        sub_bot_role AS role, sub_bot_instructions AS instructions`)
       .get(alias, botId, target.serverId, target.sessionId) as
-      | { shareId?: string; label?: string; alias?: string | null; canSend?: number }
+      | { shareId?: string; label?: string; alias?: string | null; canSend?: number; role?: string | null; instructions?: string | null }
       | undefined
     if (typeof row?.shareId === 'string') {
       return {
@@ -234,6 +251,7 @@ export class BotDispatchLedger {
         shareId: row.shareId,
         label: row.label ?? target.sessionId,
         ...(row.alias ? { alias: row.alias } : {}),
+        ...(row.role && row.instructions ? { subBot: { role: row.role, instructions: row.instructions } } : {}),
         canSend: row.canSend === 1,
       }
     }

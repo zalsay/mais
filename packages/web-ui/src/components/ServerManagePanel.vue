@@ -79,6 +79,18 @@ function cancelRename(): void {
   draftName.value = ''
 }
 
+async function setSubBots(serverId: string, enabled: boolean): Promise<void> {
+  busyId.value = serverId
+  errorMsg.value = ''
+  try {
+    await store.setServerSubBots(serverId, enabled)
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busyId.value = null
+  }
+}
+
 async function submitRename(serverId: string): Promise<void> {
   const next = draftName.value.trim()
   if (!next) return
@@ -230,6 +242,18 @@ async function confirmRemove(serverId: string): Promise<void> {
           </div>
 
           <div v-if="editingId !== node.serverId" class="flex items-center gap-2 flex-wrap shrink-0">
+            <button
+              v-if="store.currentUser?.role === 'admin'"
+              type="button"
+              role="switch"
+              :aria-checked="node.allowSubBots === true"
+              :disabled="busyId !== null"
+              title="允许主 Bot 在这台服务器创建团队子 Bot 并派发任务"
+              class="px-2.5 py-1 rounded-lg border border-studio-border text-[11px] text-studio-ink disabled:opacity-50"
+              @click="setSubBots(node.serverId, node.allowSubBots !== true)"
+            >
+              子 Bot {{ node.allowSubBots ? '已开启' : '已关闭' }}
+            </button>
             <button
               type="button"
               class="px-2.5 py-1 rounded-lg border text-[11px] transition-colors"

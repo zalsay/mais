@@ -271,7 +271,7 @@ export class HubClient {
 
   async updateNode(
     serverId: string,
-    patch: { displayName?: string; botShape?: string | null; botColor?: string | null },
+    patch: { displayName?: string; botShape?: string | null; botColor?: string | null; allowSubBots?: boolean },
   ): Promise<HubNodeInfo> {
     const data = await this.requestJson<{ node: HubNodeInfo }>(`/api/nodes/${encodeURIComponent(serverId)}`, {
       method: 'PATCH',

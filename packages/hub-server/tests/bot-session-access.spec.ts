@@ -28,6 +28,7 @@ async function setup(mode: boolean | 'builtin' = false, extraConfig?: (usersFile
   const seen: Array<{ method: string; payload: unknown }> = []
   let joinedReplyId: string | undefined
   let joinedReplyFinished = false
+  let createdTitle: string | undefined
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   cleanups.push(() => new Promise<void>(resolve => { for (const socket of wss.clients) socket.terminate(); wss.close(() => resolve()) }))
   wss.on('connection', socket => {
@@ -45,7 +46,13 @@ async function setup(mode: boolean | 'builtin' = false, extraConfig?: (usersFile
         if (method === 'session.list') return ok({ items: [
           { sessionId: 'existing', running: true, cwd: '/private/path', projections: { values: { title: 'test' } } },
           { sessionId: 'outside', running: false },
+          ...(createdTitle ? [{ sessionId: 'created-session', running: false, projections: { values: { title: createdTitle } } }] : []),
         ] })
+        if (method === 'session.create') return ok({ sessionId: 'created-session' })
+        if (method === 'session.rename') {
+          createdTitle = (params.payload as { title: string }).title
+          return ok({ title: createdTitle })
+        }
         if (method === 'session.history') {
           const { beforeSeq, maxMessages } = params.payload as { beforeSeq?: number; maxMessages: number }
           const events = [
@@ -328,7 +335,54 @@ it('joins the built-in Mais Bot with only a personal account, isolates members, 
   expect(await (await request(mentionUrl, freshAdminToken)).json()).toEqual({ items: [] })
 })
 
-it('serves only joined Bot list, read and send to native tools without MCP or a coordinator', async () => {
+it('creates and dispatches team assistants only on an enabled server', async () => {
+  const admin = { username: 'admin', password: 'test-password' }
+  const member = { username: 'member', password: 'test-password' }
+  const adminTools = 'a'.repeat(48)
+  const memberTools = 'm'.repeat(48)
+  vi.stubEnv('SUB_BOT_ADMIN', adminTools)
+  vi.stubEnv('SUB_BOT_MEMBER', memberTools)
+  cleanups.push(async () => { vi.unstubAllEnvs() })
+  const { request, seen, restart } = await setup('builtin', usersFile => {
+    const users = new UserStore(usersFile)
+    return {
+      nodesFile: join(usersFile, '..', 'nodes.json'),
+      nativeWeb: { accounts: [
+        { username: admin.username, userCreatedAt: users.createUser({ ...admin, role: 'admin' }).createdAt, toolsTokenEnv: 'SUB_BOT_ADMIN' },
+        { username: member.username, userCreatedAt: users.createUser({ ...member, role: 'user' }).createdAt, toolsTokenEnv: 'SUB_BOT_MEMBER' },
+      ] },
+    }
+  })
+  const login = async (account: typeof admin) => (await (await request('/api/auth/login', undefined, account)).json() as { token: string }).token
+  const adminLogin = await login(admin)
+  const memberLogin = await login(member)
+  const path = '/api/native-tools/bots'
+  const nodePath = '/api/nodes/node-a'
+  const assistant = { serverId: 'node-a', name: '编辑', role: '发布文案', instructions: '检查术语是否统一' }
+
+  expect((await request(path, memberTools, assistant)).status).toBe(403)
+  expect((await request(nodePath, memberLogin, { allowSubBots: true }, 'PATCH')).status).toBe(403)
+  expect(seen).toEqual([])
+  expect((await request(nodePath, adminLogin, { allowSubBots: true }, 'PATCH')).status).toBe(200)
+  expect(await (await request(path, memberTools)).json()).toMatchObject({ servers: [{ serverId: 'node-a', online: true }] })
+  const response = await request(path, memberTools, assistant)
+  expect(response.status).toBe(201)
+  const { shareId } = await response.json() as { shareId: string }
+  expect((await request(path, memberTools, assistant)).status).toBe(409)
+  expect(seen.filter(call => call.method === 'session.create')).toHaveLength(1)
+  const messages = `${path}/${shareId}/messages`
+  expect((await request(messages, adminTools, { text: '无权限的任务' })).status).toBe(404)
+  await restart()
+  expect((await request(messages, memberTools, { text: '检查草稿' })).status).toBe(202)
+  expect(seen.at(-1)).toEqual({ method: 'session.prompt', payload: {
+    sessionId: 'created-session', mode: 'queue', content: [{ type: 'text', text: '角色：发布文案\n角色指令：\n检查术语是否统一\n\n本次任务：\n检查草稿' }],
+  } })
+  expect((await request(nodePath, await login(admin), { allowSubBots: false }, 'PATCH')).status).toBe(200)
+  expect((await request(messages, memberTools, { text: '暂停后的任务' })).status).toBe(403)
+  expect(await (await request(path, memberTools)).json()).toMatchObject({ bots: [{ shareId, role: assistant.role, canSend: false }] })
+})
+
+it('serves joined Bot tools without MCP or a coordinator', async () => {
   const alice = { username: 'native-alice', password: 'test-password' }
   const bob = { username: 'native-bob', password: 'test-password' }
   const tokens = { ALICE: 'x'.repeat(48), BOB: 'y'.repeat(48), STALE: 'z'.repeat(48) }
