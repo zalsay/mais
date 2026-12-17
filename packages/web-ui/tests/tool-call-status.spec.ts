@@ -61,3 +61,25 @@ it('updates an already streamed call in place without affecting another running 
   emit(event(5, 'turn/end'))
   expect(store.activeSession?.messages[0]?.toolCalls?.[1]?.status).toBe('unconfirmed')
 })
+
+it('starts a separate assistant message in round 2 and keeps round 1 finalized', async () => {
+  const store = await setup()
+  emit(event(1, 'turn/start'))
+  emit(call(2, 'r1-call'))
+  emit(event(3, 'turn/end'))
+  expect(store.activeSession?.messages[0]).toMatchObject({
+    isStreaming: false,
+    turnEnded: true,
+    toolCalls: [{ callId: 'r1-call', status: 'unconfirmed' }],
+  })
+
+  emit(event(4, 'turn/start'))
+  emit(event(5, 'assistant/chunk', { chunk: { type: 'reasoning-delta', text: 'round 2 thought' } }))
+  expect(store.activeSession?.messages).toHaveLength(2)
+  expect(store.activeSession?.messages[0]?.toolCalls?.[0]?.status).toBe('unconfirmed')
+  expect(store.activeSession?.messages[1]).toMatchObject({
+    role: 'assistant',
+    reasoning: 'round 2 thought',
+    isStreaming: true,
+  })
+})

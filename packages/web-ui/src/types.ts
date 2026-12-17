@@ -41,6 +41,7 @@ export interface ChatTimelineNode {
   readonly reasoning?: string
   readonly toolCalls?: ToolCallEntry[]
   readonly isStreaming?: boolean
+  readonly turnEnded?: boolean
   readonly isSteer?: boolean
   readonly noticeKind?: 'error' | 'max-tokens' | 'compaction'
   readonly questionReply?: {

@@ -118,6 +118,7 @@ export interface BotDisplayAssistantNode {
   readonly attachments: readonly ChatAttachmentItem[]
   readonly reasoning: string
   readonly toolCalls: readonly ToolCallEntry[]
+  readonly turnEnded: boolean
   readonly isStreaming: boolean
   readonly isThoughtStreaming: boolean
 }
@@ -193,6 +194,8 @@ export function buildBotDisplayMessages(messages: ReadonlyArray<ChatTimelineNode
       .filter(r => r.trim().length > 0)
     const toolCalls = mergeToolCallLists(visible)
     const attachments = mergeAttachments(visible)
+    const turnEnded = Boolean(last.turnEnded)
+    const isStreaming = Boolean(last.isStreaming && !turnEnded)
     result.push({
       id: first.id,
       seq: first.seq,
@@ -203,14 +206,16 @@ export function buildBotDisplayMessages(messages: ReadonlyArray<ChatTimelineNode
       attachments,
       reasoning: reasoningParts.join('\n\n'),
       toolCalls,
-      isStreaming: Boolean(last.isStreaming),
-      isThoughtStreaming: Boolean(last.isStreaming && !last.text.trim() && attachments.length === 0),
+      turnEnded,
+      isStreaming,
+      isThoughtStreaming: Boolean(isStreaming && !last.text.trim() && attachments.length === 0),
     })
   }
 
   for (const m of messages) {
     if (m.role === 'assistant') {
       assistantRun.push(m)
+      if (m.turnEnded) flushRun()
       continue
     }
     flushRun()

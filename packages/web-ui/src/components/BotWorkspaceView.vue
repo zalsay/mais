@@ -276,6 +276,21 @@ const joinedDisplayMessages = computed(() =>
   buildBotDisplayMessages(activeJoinedSession.value?.messages ?? []),
 )
 
+const activeJoinedTailId = computed<string | undefined>(() => {
+  if (!activeJoinedSession.value?.running) return undefined
+  const last = joinedDisplayMessages.value.at(-1)
+  return last?.role === 'assistant' && !last.turnEnded ? last.id : undefined
+})
+
+const showJoinedPendingThought = computed(() =>
+  Boolean(
+    activeJoinedSession.value?.running
+    && !activeJoinedSession.value?.pendingApproval
+    && !activeJoinedSession.value?.pendingQuestion
+    && !activeJoinedTailId.value,
+  ),
+)
+
 const mainThemeStyle = computed(() =>
   activeJoinedBot.value ? serverThemeStyle(activeJoinedBot.value.botColor) : undefined,
 )
@@ -529,17 +544,25 @@ const toolStatusLabels: Record<ToolCallEntry['status'], string> = {
   running: '执行中', completed: '已完成', failed: '失败', unconfirmed: '结果未确认',
 }
 
-function toolStatus(call: ToolCallEntry): ToolCallEntry['status'] {
-  return call.status === 'running' && !activeJoinedSession.value?.running ? 'unconfirmed' : call.status
+function toolStatus(call: ToolCallEntry, messageId?: string): ToolCallEntry['status'] {
+  const canBeRunning = Boolean(
+    activeJoinedSession.value?.running
+    && (!messageId || activeJoinedTailId.value === messageId),
+  )
+  return call.status === 'running' && !canBeRunning ? 'unconfirmed' : call.status
 }
 
 function isThoughtActive(message: {
+  readonly id?: string
   readonly isStreaming?: boolean
   readonly isThoughtStreaming?: boolean
+  readonly turnEnded?: boolean
   readonly text?: string
   readonly toolCalls?: ReadonlyArray<ToolCallEntry>
 }): boolean {
-  if (message.toolCalls?.some(tc => toolStatus(tc) === 'running')) return true
+  if (!activeJoinedSession.value?.running || message.turnEnded) return false
+  if (message.id && activeJoinedTailId.value !== message.id) return false
+  if (message.toolCalls?.some(tc => toolStatus(tc, message.id) === 'running')) return true
   if (message.isThoughtStreaming !== undefined) return message.isThoughtStreaming
   return Boolean(message.isStreaming && !message.text?.trim())
 }
@@ -592,6 +615,7 @@ watch(
     mainThinkingActive.value,
     mainThinkingLabel.value,
     currentQueue.value.length,
+    showJoinedPendingThought.value,
     activeJoinedSession.value?.messages.length,
     activeJoinedSession.value?.messages.at(-1)?.text,
   ],
@@ -1940,8 +1964,8 @@ onBeforeUnmount(() => {
                               v-for="tc in m.toolCalls"
                               :key="tc.callId"
                               class="dsb-tool"
-                              :data-phase="toolStatus(tc) === 'running' ? 'start' : undefined"
-                              :data-error="toolStatus(tc) === 'failed' ? 'true' : undefined"
+                              :data-phase="toolStatus(tc, m.id) === 'running' ? 'start' : undefined"
+                              :data-error="toolStatus(tc, m.id) === 'failed' ? 'true' : undefined"
                               :data-open="expandedTools[tc.callId] ? 'true' : undefined"
                             >
                               <button
@@ -1951,7 +1975,7 @@ onBeforeUnmount(() => {
                               >
                                 <span class="dsb-tool-dot" />
                                 <span class="dsb-tool-name">{{ tc.name }}</span>
-                                <span class="dsb-tool-state">{{ toolStatusLabels[toolStatus(tc)] }}</span>
+                                <span class="dsb-tool-state">{{ toolStatusLabels[toolStatus(tc, m.id)] }}</span>
                                 <span class="dsb-tool-chev" aria-hidden="true">›</span>
                               </button>
                               <div v-if="expandedTools[tc.callId]" class="dsb-tool-body">
@@ -2009,6 +2033,15 @@ onBeforeUnmount(() => {
                     </div>
                   </template>
 
+                  <div v-if="showJoinedPendingThought" class="bt-astack" data-joined-pending-thought>
+                    <div class="dsb-thought-block">
+                      <div class="dsb-thought-toggle dsb-thought-toggle--static" role="status" aria-live="polite">
+                        <span class="dsb-thought-label is-shimmer">
+                          <span>思考过程</span>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
                 </template>
               </template>
             </div>
@@ -3979,6 +4012,15 @@ onBeforeUnmount(() => {
 .dsb-thought-toggle:hover {
   color: var(--bt-ink-2);
   background: var(--bt-hover);
+}
+
+.dsb-thought-toggle--static {
+  cursor: default;
+}
+
+.dsb-thought-toggle--static:hover {
+  color: var(--bt-ink-3);
+  background: transparent;
 }
 
 .dsb-thought-label {

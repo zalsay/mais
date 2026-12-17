@@ -304,8 +304,23 @@ const toolStatusLabels: Record<ToolCallEntry['status'], string> = {
   running: '执行中', completed: '已完成', failed: '失败', unconfirmed: '结果未确认',
 }
 
-function toolStatus(call: ToolCallEntry): ToolCallEntry['status'] {
-  return call.status === 'running' && !session.value.running ? 'unconfirmed' : call.status
+const activeTailAssistantId = computed<string | undefined>(() => {
+  if (!session.value?.running) return undefined
+  const msgs = session.value.messages
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const msg = msgs[i]!
+    if (msg.role === 'system-notice') continue
+    return msg.role === 'assistant' && !msg.turnEnded ? msg.id : undefined
+  }
+  return undefined
+})
+
+function toolStatus(call: ToolCallEntry, messageId?: string): ToolCallEntry['status'] {
+  const canBeRunning = Boolean(
+    session.value.running
+    && (!messageId || activeTailAssistantId.value === messageId),
+  )
+  return call.status === 'running' && !canBeRunning ? 'unconfirmed' : call.status
 }
 
 const quickPrompts = computed(() => {
@@ -844,7 +859,7 @@ async function saveEditQueue(id: string): Promise<void> {
                         class="inline-flex items-center gap-1 font-mono text-[10px] text-studio-muted/90 shrink-0"
                       >
                         <span
-                          v-if="m.toolCalls.some(tc => toolStatus(tc) === 'running')"
+                          v-if="m.toolCalls.some(tc => toolStatus(tc, m.id) === 'running')"
                           class="w-1.5 h-1.5 rounded-full bg-studio-accent animate-ping"
                         />
                         <span>· {{ m.toolCalls.length }} 个工具调用</span>
@@ -876,10 +891,10 @@ async function saveEditQueue(id: string): Promise<void> {
                           <span class="inline-flex items-center gap-2 font-mono text-[11px] min-w-0">
                             <span
                               class="w-1.5 h-1.5 rounded-full shrink-0"
-                              :class="toolStatus(tc) === 'running' ? 'bg-studio-accent animate-ping' : toolStatus(tc) === 'failed' ? 'bg-rose-400' : toolStatus(tc) === 'unconfirmed' ? 'bg-studio-muted' : 'bg-studio-accent'"
+                              :class="toolStatus(tc, m.id) === 'running' ? 'bg-studio-accent animate-ping' : toolStatus(tc, m.id) === 'failed' ? 'bg-rose-400' : toolStatus(tc, m.id) === 'unconfirmed' ? 'bg-studio-muted' : 'bg-studio-accent'"
                             />
                             <span class="text-studio-ink truncate">{{ tc.name }}</span>
-                            <span class="text-studio-muted shrink-0">{{ toolStatusLabels[toolStatus(tc)] }}</span>
+                            <span class="text-studio-muted shrink-0">{{ toolStatusLabels[toolStatus(tc, m.id)] }}</span>
                           </span>
                           <span class="material-symbols-outlined ui-icon-sm text-studio-muted shrink-0">
                             {{ expandedTools[tc.callId] ? 'expand_less' : 'expand_more' }}

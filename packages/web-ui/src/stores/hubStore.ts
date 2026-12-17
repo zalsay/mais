@@ -393,13 +393,31 @@ function applyToolResult(
   }
 }
 
-function finishAssistantTurn(message: ChatTimelineNode): ChatTimelineNode {
+function finishAssistantTurn(message: ChatTimelineNode, markTurnEnded = true): ChatTimelineNode {
   return {
-    ...message, isStreaming: false,
+    ...message,
+    isStreaming: false,
+    ...(markTurnEnded ? { turnEnded: true } : {}),
     ...(message.toolCalls?.some(call => call.status === 'running') ? {
       toolCalls: message.toolCalls.map(call => call.status === 'running' ? { ...call, status: 'unconfirmed' } : call),
     } : {}),
   }
+}
+
+function finalizeOpenAssistants(messages: ChatTimelineNode[]): boolean {
+  let changed = false
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!
+    if (msg.role !== 'assistant') continue
+    const isTurnTail = i === messages.length - 1 || messages[i + 1]!.role !== 'assistant'
+    const hasRunningTool = Boolean(msg.toolCalls?.some(call => call.status === 'running'))
+    const markEnded = isTurnTail || Boolean(msg.turnEnded)
+    if (msg.isStreaming || hasRunningTool || (markEnded && !msg.turnEnded)) {
+      messages[i] = finishAssistantTurn(msg, markEnded)
+      changed = true
+    }
+  }
+  return changed
 }
 
 export function foldRawEventsToTimeline(
@@ -436,16 +454,9 @@ export function foldRawEventsToTimeline(
     return activeAssistant
   }
 
-  const finishReplayedAcpReply = () => {
-    if (activeAssistant?.isStreaming && activeAssistant.id.startsWith('acp-msg-')) {
-      messages[messages.length - 1] = finishAssistantTurn(activeAssistant)
-    }
-  }
-
   for (const { event } of entries) {
     if (event.type === 'user/message') {
-      // Replayed ACP transcripts can start a new message without a stored turn/end.
-      finishReplayedAcpReply()
+      finalizeOpenAssistants(messages)
       activeAssistant = undefined
       const text = extractTextFromBlocks(event.data['content'])
       const attachments = extractAttachmentsFromBlocks(event.data['content'], mediaCtx)
@@ -600,12 +611,12 @@ export function foldRawEventsToTimeline(
       const header = event.data['header'] as { config?: unknown } | undefined
       const sel = projectModelSelection(header?.config)
       if (sel) modelSelection = sel
+    } else if (event.type === 'turn/start') {
+      finalizeOpenAssistants(messages)
+      activeAssistant = undefined
     } else if (event.type === 'turn/end') {
-      if (activeAssistant) {
-        activeAssistant = finishAssistantTurn(activeAssistant)
-        messages[messages.length - 1] = activeAssistant
-        activeAssistant = undefined
-      }
+      finalizeOpenAssistants(messages)
+      activeAssistant = undefined
       const reason = event.data['reason'] as { kind?: string; error?: { message?: string } } | undefined
       if (reason?.kind === 'error') {
         messages.push({
@@ -629,7 +640,7 @@ export function foldRawEventsToTimeline(
     }
   }
 
-  if (!running) finishReplayedAcpReply()
+  if (!running) finalizeOpenAssistants(messages)
   return {
     messages,
     todos,
@@ -1374,6 +1385,11 @@ export const useHubStore = defineStore('hub', () => {
           if (nextStatus !== 'running') {
             clearCoordinatorDispatched(k)
           }
+          let nextMessages = cur.messages
+          if (!running || !cur.running) {
+            const candidate = [...cur.messages]
+            if (finalizeOpenAssistants(candidate)) nextMessages = candidate
+          }
           sessionsMap.value.set(k, {
             ...cur,
             running,
@@ -1381,6 +1397,7 @@ export const useHubStore = defineStore('hub', () => {
             lastError: running ? undefined : cur.lastError,
             stepLabel: running ? '运行中…' : '空闲',
             statusCategory: nextStatus,
+            messages: nextMessages,
           })
           if (nextStatus !== 'running' && coordinatorRemoteMessages.value.some(
             m => m.mentionState === 'thinking' && m.sessionTarget?.serverId === event.serverId && m.sessionTarget.sessionId === String(f['sessionId']),
@@ -1394,12 +1411,15 @@ export const useHubStore = defineStore('hub', () => {
         const cur = sessionsMap.value.get(k)
         if (cur) {
           const err = String(f['message'] ?? 'Agent error')
+          const candidate = [...cur.messages]
+          const nextMessages = finalizeOpenAssistants(candidate) ? candidate : cur.messages
           sessionsMap.value.set(k, {
             ...cur,
             running: false,
             lastError: err,
             summaryText: err,
             statusCategory: 'error',
+            messages: nextMessages,
           })
         }
       } else if (f['type'] === 'host/session-removed') {
@@ -1579,10 +1599,8 @@ export const useHubStore = defineStore('hub', () => {
         }
         if (ev.type === 'tool/result') {
           applyToolResult(nextMessages, ev.data, mediaCtx)
-        } else if (ev.type === 'turn/end') {
-          const index = nextMessages.findLastIndex(message => message.role !== 'system-notice')
-          const tail = nextMessages[index]
-          if (tail?.role === 'assistant') nextMessages[index] = finishAssistantTurn(tail)
+        } else if (ev.type === 'turn/end' || ev.type === 'turn/start') {
+          finalizeOpenAssistants(nextMessages)
         }
         if (!alreadyHaveSeq && ev.type !== 'tool/result') {
           const folded = foldRawEventsToTimeline([{ event: ev }], true, mediaCtx)
@@ -1594,7 +1612,7 @@ export const useHubStore = defineStore('hub', () => {
           }
           for (const item of folded.messages) {
             const last = nextMessages[nextMessages.length - 1]
-            if (item.role === 'assistant' && last?.role === 'assistant' && (last.isStreaming || cur.running)) {
+            if (item.role === 'assistant' && last?.role === 'assistant' && !last.turnEnded && (last.isStreaming || cur.running)) {
               const mergedAtts = mergeChatAttachments(last.attachments, item.attachments)
               nextMessages[nextMessages.length - 1] = {
                 ...last,
@@ -1612,6 +1630,9 @@ export const useHubStore = defineStore('hub', () => {
                 isStreaming: item.isStreaming,
               }
             } else {
+              if (item.role === 'user') {
+                finalizeOpenAssistants(nextMessages)
+              }
               const optIdx = item.role === 'user'
                 ? nextMessages.findIndex(m => m.id.startsWith('optimistic-user-') && m.role === 'user' && m.text.trim() === item.text.trim())
                 : -1
@@ -2262,6 +2283,8 @@ export const useHubStore = defineStore('hub', () => {
     if (!cur.running) {
       optimisticId = `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
       const latestBefore = sessionsMap.value.get(cur.key) ?? cur
+      const baseMessages = [...latestBefore.messages]
+      finalizeOpenAssistants(baseMessages)
       const optimisticAttachments = attachments.length > 0
         ? attachments.map(att => ({
             kind: att.kind,
@@ -2278,7 +2301,7 @@ export const useHubStore = defineStore('hub', () => {
         blank: false,
         lastMessageText: trimmed || latestBefore.lastMessageText,
         messages: [
-          ...latestBefore.messages,
+          ...baseMessages,
           {
             id: optimisticId,
             seq: 0,

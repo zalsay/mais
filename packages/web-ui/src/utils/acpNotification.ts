@@ -223,7 +223,7 @@ export function applyAcpSessionUpdate(
 
   const ensureStreamingAssistant = (): ChatTimelineNode => {
     const tail = nextMessages[nextMessages.length - 1]
-    if (tail?.role === 'assistant' && (tail.isStreaming || session.running)) {
+    if (tail?.role === 'assistant' && !tail.turnEnded && (tail.isStreaming || session.running)) {
       return tail
     }
     const created: ChatTimelineNode = {
@@ -248,6 +248,19 @@ export function applyAcpSessionUpdate(
         if (tail?.role === 'user' && tail.seq === 0) {
           nextMessages[nextMessages.length - 1] = { ...tail, text: tail.text + text }
         } else {
+          for (let i = nextMessages.length - 1; i >= 0; i--) {
+            const msg = nextMessages[i]!
+            if (msg.role !== 'assistant') break
+            const isTail = i === nextMessages.length - 1
+            nextMessages[i] = {
+              ...msg,
+              isStreaming: false,
+              ...(isTail ? { turnEnded: true } : {}),
+              ...(msg.toolCalls?.some(c => c.status === 'running') ? {
+                toolCalls: msg.toolCalls.map(c => c.status === 'running' ? { ...c, status: 'unconfirmed' } : c),
+              } : {}),
+            }
+          }
           nextMessages.push({
             id: `acp-usr-${now}-${nextMessages.length}`,
             seq: 0,

@@ -1564,4 +1564,173 @@ describe('DSH per-session model projection & catalog effort resolution', () => {
     expect(sessionViewSrc).toContain('ChatImageGallery')
     expect(sessionViewSrc).toContain('sessionMarkdownImageCtx')
   })
+
+  it('splits ended turns in buildBotDisplayMessages and finalizes prior turns across replay and live transitions', async () => {
+    const splitDisplay = buildBotDisplayMessages([
+      {
+        id: 'u1',
+        seq: 1,
+        role: 'user',
+        time: 1000,
+        text: 'round 1',
+      },
+      {
+        id: 'a1',
+        seq: 2,
+        role: 'assistant',
+        time: 1001,
+        text: '',
+        reasoning: 'step 1',
+        isStreaming: false,
+      },
+      {
+        id: 'a2',
+        seq: 3,
+        role: 'assistant',
+        time: 1002,
+        text: 'round 1 done',
+        reasoning: 'step 2',
+        isStreaming: false,
+        turnEnded: true,
+      },
+      {
+        id: 'a3',
+        seq: 4,
+        role: 'assistant',
+        time: 2000,
+        text: '',
+        reasoning: 'round 2 thinking',
+        isStreaming: true,
+      },
+    ])
+    expect(splitDisplay).toHaveLength(3)
+    expect(splitDisplay[1]).toMatchObject({
+      id: 'a1',
+      reasoning: 'step 1\n\nstep 2',
+      textParts: ['round 1 done'],
+      turnEnded: true,
+      isStreaming: false,
+      isThoughtStreaming: false,
+    })
+    expect(splitDisplay[2]).toMatchObject({
+      id: 'a3',
+      reasoning: 'round 2 thinking',
+      turnEnded: false,
+      isStreaming: true,
+      isThoughtStreaming: true,
+    })
+
+    const replayedIdle = foldRawEventsToTimeline([
+      { event: { seq: 1, time: 1000, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] } } },
+      { event: { seq: 2, time: 1010, type: 'assistant/chunk', data: { chunk: { type: 'reasoning-delta', text: 'r1' } } } },
+      { event: { seq: 3, time: 1020, type: 'tool/call', data: { callId: 'c1', name: 'bash', arguments: '{}' } } },
+      { event: { seq: 4, time: 1030, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'second' }] } } },
+      { event: { seq: 5, time: 1040, type: 'assistant/chunk', data: { chunk: { type: 'reasoning-delta', text: 'r2' } } } },
+    ], false)
+    expect(replayedIdle.messages).toHaveLength(4)
+    expect(replayedIdle.messages[1]).toMatchObject({
+      isStreaming: false,
+      turnEnded: true,
+      toolCalls: [{ callId: 'c1', status: 'unconfirmed' }],
+    })
+    expect(replayedIdle.messages[3]).toMatchObject({
+      isStreaming: false,
+      turnEnded: true,
+    })
+
+    const replayedTurnBoundary = foldRawEventsToTimeline([
+      { event: { seq: 1, time: 1000, type: 'assistant/chunk', data: { chunk: { type: 'reasoning-delta', text: 'old' } } } },
+      { event: { seq: 2, time: 2000, type: 'turn/start', data: {} } },
+      { event: { seq: 3, time: 2010, type: 'assistant/chunk', data: { chunk: { type: 'reasoning-delta', text: 'new' } } } },
+    ], true)
+    expect(replayedTurnBoundary.messages).toHaveLength(2)
+    expect(replayedTurnBoundary.messages[0]).toMatchObject({
+      reasoning: 'old',
+      isStreaming: false,
+      turnEnded: true,
+    })
+    expect(replayedTurnBoundary.messages[1]).toMatchObject({
+      reasoning: 'new',
+      isStreaming: true,
+    })
+
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5173', pathname: '/' })
+    let stream!: EventTarget
+    vi.stubGlobal('WebSocket', class extends EventTarget {
+      constructor() { super(); stream = this }
+      close() {}
+    })
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://ui.example.test').pathname
+      if (path === '/api/auth/status') return Response.json({ userAuthEnabled: false })
+      if (path === '/api/nodes') {
+        return Response.json({ nodes: [{ serverId: 'n1', displayName: 'MacBook', transport: 'reverse', status: 'online' }] })
+      }
+      if (path === '/api/sessions') {
+        return Response.json({
+          items: [{ serverId: 'n1', serverName: 'MacBook', sessionId: 's-turn', updatedAt: 1000, running: false, blank: false }],
+          errors: [],
+        })
+      }
+      if (path === '/api/nodes/n1/rpc') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (body.method === 'session.history') return Response.json({ result: { ok: true, value: { events: [], hasMore: false } } })
+        return Response.json({ result: { ok: true, value: {} } })
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      await store.connectHub()
+      await store.openSession('n1', 's-turn')
+      const emitMux = (frame: Record<string, unknown>) => {
+        stream.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify({ serverId: 'n1', channel: 'mux', frame }),
+        }))
+      }
+      const emitHost = (frame: Record<string, unknown>) => {
+        stream.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify({ serverId: 'n1', channel: 'host', frame }),
+        }))
+      }
+
+      emitMux({ type: 'session/event', sessionId: 's-turn', event: { seq: 1, time: 1000, type: 'turn/start', data: {} } })
+      emitMux({ type: 'session/event', sessionId: 's-turn', event: { seq: 2, time: 1010, type: 'assistant/chunk', data: { chunk: { type: 'reasoning-delta', text: 'round1' } } } })
+      emitMux({ type: 'session/event', sessionId: 's-turn', event: { seq: 3, time: 1020, type: 'tool/call', data: { callId: 'tc-1', name: 'bash', arguments: '{}' } } })
+      emitHost({ type: 'host/session-status', sessionId: 's-turn', running: false })
+      expect(store.activeSession?.messages[0]).toMatchObject({
+        isStreaming: false,
+        turnEnded: true,
+        toolCalls: [{ callId: 'tc-1', status: 'unconfirmed' }],
+      })
+
+      await store.sendPrompt('start round 2')
+      emitMux({ type: 'session/event', sessionId: 's-turn', event: { seq: 4, time: 2000, type: 'turn/start', data: {} } })
+      emitMux({ type: 'session/event', sessionId: 's-turn', event: { seq: 5, time: 2010, type: 'assistant/chunk', data: { chunk: { type: 'reasoning-delta', text: 'round2' } } } })
+
+      expect(store.activeSession?.messages).toHaveLength(3)
+      expect(store.activeSession?.messages[0]).toMatchObject({
+        reasoning: 'round1',
+        isStreaming: false,
+        turnEnded: true,
+        toolCalls: [{ callId: 'tc-1', status: 'unconfirmed' }],
+      })
+      expect(store.activeSession?.messages[1]?.role).toBe('user')
+      expect(store.activeSession?.messages[2]).toMatchObject({
+        role: 'assistant',
+        reasoning: 'round2',
+        isStreaming: true,
+      })
+
+      const botView = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8')
+      expect(botView).toContain('activeJoinedTailId')
+      expect(botView).toContain('data-joined-pending-thought')
+    } finally {
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
+  })
 })
