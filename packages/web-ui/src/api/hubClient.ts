@@ -27,6 +27,7 @@ export interface MaisBotJoinedSession {
   readonly alias?: string
   online: boolean
   canSend: boolean
+  acceptsOfflinePrompts?: boolean
   source: 'config' | 'web'
 }
 

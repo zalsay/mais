@@ -6,6 +6,7 @@ import { useHubStore } from '../src/stores/hubStore.js'
 const active = { serverId: 'node-a', displayName: 'Agent A', transport: 'reverse', status: 'online' } as const
 const other = { ...active, serverId: 'node-b' }
 let initialNodes: HubNodeInfo[]
+let joinedSessions: Array<Record<string, unknown>>
 let rpcFailure: { status: number; code: string } | undefined
 let nodesUnauthorized: boolean
 let userAuthEnabled: boolean
@@ -43,6 +44,7 @@ beforeEach(() => {
   pinia = createPinia()
   setActivePinia(pinia)
   initialNodes = [active, other]
+  joinedSessions = []
   rpcFailure = undefined
   nodesUnauthorized = false
   userAuthEnabled = false
@@ -71,6 +73,7 @@ beforeEach(() => {
     if (path === '/api/sessions') return Response.json({ items: [{
       serverId: active.serverId, serverName: active.displayName, sessionId: 'session-a', updatedAt: 1, running: false, blank: false,
     }], errors: [] })
+    if (path === '/api/mais-bot/sessions') return Response.json({ botId: 'mais-bot', sessions: joinedSessions })
     if (path === '/api/nodes/node-a/rpc') {
       const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
       if (rpcFailure) return Response.json({ error: rpcFailure.code, status: 'offline' }, { status: rpcFailure.status })
@@ -135,6 +138,38 @@ describe('current agent offline notice', () => {
     vi.advanceTimersByTime(2000)
     expect(store.showOfflineNotice).toBe(false)
     expect(replaceHome).not.toHaveBeenCalled()
+  })
+
+  it('opens and queues a message to an offline outbox-capable joined bot without fetching history', async () => {
+    initialNodes = [{ ...active, status: 'offline', acceptsOfflinePrompts: true }]
+    joinedSessions = [{
+      shareId: 'offline-bot',
+      serverId: active.serverId,
+      sessionId: 'session-a',
+      label: 'Muse',
+      online: false,
+      canSend: true,
+      acceptsOfflinePrompts: true,
+      source: 'web',
+    }]
+    const rpcMethods: string[] = []
+    const baseFetch = globalThis.fetch
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith(`/api/nodes/${active.serverId}/rpc`)) {
+        rpcMethods.push(JSON.parse(String(init?.body ?? '{}')).method)
+      }
+      return baseFetch(url, init)
+    })
+
+    const store = useHubStore()
+    await store.connectHub()
+    await store.refreshMaisBotSessions()
+    await store.openSession(active.serverId, 'session-a')
+    expect(store.activeSession?.historyError).toBeUndefined()
+
+    await store.sendPrompt('queued while offline')
+    expect(rpcMethods).toEqual(['session.prompt'])
+    expect(store.activeSession?.messages.some(message => message.role === 'user' && message.text === 'queued while offline')).toBe(true)
   })
 })
 

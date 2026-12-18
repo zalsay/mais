@@ -15,7 +15,7 @@ import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
 import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
 import type { MaisBotJoinedSession } from '../api/hubClient.js'
 import { useHubStore } from '../stores/hubStore.js'
-import type { HubSessionView, SessionStatusCategory } from '../types.js'
+import type { CoordinatorMessage, HubSessionView, SessionStatusCategory } from '../types.js'
 import { botTextColorStyle, nodeAvatarBoxStyle } from '../utils/botCatalog.js'
 import { useResizableSidebar } from '../utils/resizableSidebar.js'
 
@@ -61,6 +61,7 @@ interface MentionAgentOption {
   readonly statusCategory: SessionStatusCategory
   readonly online: boolean
   readonly canSend: boolean
+  readonly canSendOffline: boolean
   readonly joined: boolean
   readonly source: 'config' | 'web'
   readonly updatedAt: number
@@ -93,6 +94,8 @@ const joinedAgents = computed<MentionAgentOption[]>(() => {
       )
       const liveNode = store.nodes.find(n => n.serverId === item.serverId)
       const online = liveNode ? liveNode.status === 'online' : item.online
+      const canSendOffline = item.canSend
+        && (liveNode ? liveNode.acceptsOfflinePrompts === true : item.acceptsOfflinePrompts === true)
       return {
         key: `${item.serverId}::${item.sessionId}`,
         shareId: item.shareId,
@@ -105,6 +108,7 @@ const joinedAgents = computed<MentionAgentOption[]>(() => {
         statusCategory: liveSession?.statusCategory ?? 'idle',
         online,
         canSend: item.canSend,
+        canSendOffline,
         joined: true,
         source: item.source,
         updatedAt: liveSession?.updatedAt ?? 0,
@@ -114,6 +118,11 @@ const joinedAgents = computed<MentionAgentOption[]>(() => {
 })
 
 const selectableMentionAgents = computed<MentionAgentOption[]>(() => joinedAgents.value)
+
+function isOfflineQueuedMessage(msg: CoordinatorMessage): boolean {
+  return msg.mentionState === 'thinking'
+    && msg.text.includes('已离线排队，节点上线后处理')
+}
 
 const selectedAgent = computed<MentionAgentOption | undefined>(() => (
   selectedAgentKey.value
@@ -383,7 +392,8 @@ function useQuickStart(text: string): void {
 const submitDisabled = computed(() => {
   if (!inputText.value.trim()) return true
   if (selectedAgent.value) {
-    return store.maisBotSendBusy || !selectedAgent.value.online || !selectedAgent.value.canSend
+    return store.maisBotSendBusy || !selectedAgent.value.canSend
+      || (!selectedAgent.value.online && !selectedAgent.value.canSendOffline)
   }
   return nativeMainChat.value ? !store.nativeChat.canSubmit : !legacyMainChat.value || store.coordinatorBusy || store.maisBotModelSaving
 })
@@ -432,7 +442,7 @@ function submitDispatch(): void {
   if (!val) return
   if (selectedAgent.value) {
     const target = selectedAgent.value
-    if (store.maisBotSendBusy || !target.online || !target.canSend) return
+    if (store.maisBotSendBusy || !target.canSend || (!target.online && !target.canSendOffline)) return
     inputText.value = ''
     mentionMenuOpen.value = false
     mentionOpenedByButton.value = false
@@ -598,7 +608,7 @@ defineExpose({
             </div>
           </div>
           <template v-else>
-            <div class="w-full bg-studio-bg border border-studio-border rounded-xl px-3.5 py-2.5 text-sm text-studio-ink whitespace-pre-wrap">
+            <div class="coord-user-bubble w-full rounded-xl px-3.5 py-2.5 text-sm whitespace-pre-wrap">
               <span
                 v-for="mention in msg.mentions ?? []"
                 :key="mention"
@@ -670,7 +680,13 @@ defineExpose({
             </button>
           </div>
           <div v-if="msg.thinkingAgent && (msg.mentionState ?? 'thinking') === 'thinking'" class="py-0.5 pl-[25px]">
-            <MaisBotThinkingPill :label="`${msg.thinkingAgent} 正在思考…`" />
+            <span
+              v-if="isOfflineQueuedMessage(msg)"
+              class="inline-flex items-center rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200"
+            >
+              {{ msg.text }}
+            </span>
+            <MaisBotThinkingPill v-else :label="`${msg.thinkingAgent} 正在思考…`" />
           </div>
           <div v-else-if="msg.text.trim()" class="dsh-markdown pl-[25px]" v-html="renderSafeMarkdown(msg.text)" @click="handleMarkdownClick" />
           <div v-if="(msg.mentions?.length ?? 0) > 0" class="flex flex-wrap gap-1 pl-[25px]">
@@ -825,11 +841,15 @@ defineExpose({
             </div>
             <span
               class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
-              :class="!agent.online
+              :class="!agent.online && !agent.canSendOffline
                 ? 'bg-rose-500/15 text-rose-300'
+                : !agent.online
+                  ? 'bg-amber-500/15 text-amber-300'
                 : (agent.canSend ? 'bg-studio-accent-soft text-studio-accent' : 'bg-amber-500/15 text-amber-300')"
             >
-              {{ !agent.online ? '离线' : (agent.canSend ? '已加入 · 可发送' : '已加入 · 只读') }}
+              {{ !agent.online
+                ? (agent.canSendOffline ? '离线 · 可排队' : '离线')
+                : (agent.canSend ? '已加入 · 可发送' : '已加入 · 只读') }}
             </span>
           </button>
         </div>
@@ -860,8 +880,11 @@ defineExpose({
             移除
           </button>
         </div>
-        <p v-if="!selectedAgent.online" class="mt-1.5 text-[11px] text-rose-400">
+        <p v-if="!selectedAgent.online && !selectedAgent.canSendOffline" class="mt-1.5 text-[11px] text-rose-400">
           该 Agent 所在节点当前离线，暂无法发送消息。
+        </p>
+        <p v-else-if="!selectedAgent.online" class="mt-1.5 text-[11px] text-amber-300">
+          该 Agent 所在节点当前离线，发送的消息会排队，节点上线后自动处理。
         </p>
         <p v-else-if="!selectedAgent.canSend" class="mt-1.5 text-[11px] text-amber-300">当前会话无法发送消息。</p>
         <p v-if="mentionError" role="alert" class="mt-1 text-[11px] text-rose-400">{{ mentionError }}</p>
@@ -917,7 +940,11 @@ defineExpose({
             v-model="inputText"
             type="text"
             :placeholder="selectedAgent
-              ? (selectedAgent.canSend ? `向 @${selectedAgent.displayName} 发送消息…` : `@${selectedAgent.displayName} 当前仅只读…`)
+              ? (!selectedAgent.canSend
+                  ? `@${selectedAgent.displayName} 当前仅只读…`
+                  : (!selectedAgent.online
+                      ? `向 @${selectedAgent.displayName} 排队发送消息…`
+                      : `向 @${selectedAgent.displayName} 发送消息…`))
               : (store.coordinatorBusy ? 'Mais Bot 正在处理…' : '向 Mais Bot 发送消息…')"
             :aria-label="selectedAgent ? `向 @${selectedAgent.displayName} 发送消息` : '向 Mais Bot 发送消息'"
             class="min-w-0 flex-1 border-0 bg-transparent text-base md:text-sm text-studio-ink placeholder:text-studio-muted focus:ring-0 focus:outline-none p-0"
@@ -986,6 +1013,18 @@ defineExpose({
 </template>
 
 <style scoped>
+.coord-user-bubble {
+  background: rgb(44, 44, 46);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgb(249, 250, 251);
+}
+
+:global(:root[data-theme="light"]) .coord-user-bubble {
+  background: rgb(237, 243, 254);
+  border-color: rgba(65, 118, 230, 0.14);
+  color: rgb(15, 17, 21);
+}
+
 .coord-composer-stack {
   --qdock-border-width: 1px;
   --qdock-border-color: var(--color-studio-border);

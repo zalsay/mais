@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ReasoningEffort } from '@dsh-hub/protocol'
 import { formatModelSwitchError, formatReasoningEffortLabel, isReasoningEffort, normalizeReasoningEffort, resolveSessionModelEfforts } from '../utils/reasoningEffort.js'
 import { useHubStore } from '../stores/hubStore.js'
-import type { BotGoalState, HubSessionView, QueuedMessageItem, SessionStatusCategory, ToolCallEntry } from '../types.js'
+import type { BotGoalState, CoordinatorMessage, HubSessionView, QueuedMessageItem, SessionStatusCategory, ToolCallEntry } from '../types.js'
 import { botAccentStyle, botStatusDotStyle, botTextColorStyle, effectiveBotColor, nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
 import { buildBotDisplayMessages, buildJoinedBotsList, formatCoordinatorThinkingLabel, formatRecentMessageTime, isJoinedBotHistoryLoading, isJoinedBotsListLoading, resolveMentionAppearance, type JoinedBotItem } from '../utils/botWorkspace.js'
 import { createMobilePaneSwipeHandlers } from '../utils/mobileSwipe.js'
@@ -227,6 +227,11 @@ const activeJoinedBot = computed<JoinedBotItem | undefined>(() =>
         .find(bot => bot.key === selectedBotKey.value),
 )
 
+function isOfflineQueuedMessage(msg: CoordinatorMessage): boolean {
+  return msg.mentionState === 'thinking'
+    && msg.text.includes('已离线排队，节点上线后处理')
+}
+
 const activeJoinedSession = computed<HubSessionView | undefined>(() => {
   const bot = activeJoinedBot.value
   if (!bot) return undefined
@@ -339,7 +344,7 @@ const supportsQueueWhileRunning = computed(() =>
 const canSendToCurrent = computed(() => {
   if (selectedBotKey.value === 'main') return nativeMainChat.value ? store.nativeChat.canSubmit : legacyMainChat.value && !store.maisBotModelSaving
   const bot = activeJoinedBot.value
-  return Boolean(bot && bot.online && bot.canSend)
+  return Boolean(bot && bot.canSend && (bot.online || bot.canSendOffline))
 })
 
 const mainBotMood = computed(() =>
@@ -1783,7 +1788,13 @@ onBeforeUnmount(() => {
                       </button>
                     </div>
                     <div v-if="m.thinkingAgent && (m.mentionState ?? 'thinking') === 'thinking'" class="dsb-thinking-row">
-                      <MaisBotThinkingPill :label="`${m.thinkingAgent} 正在思考…`" />
+                      <span
+                        v-if="isOfflineQueuedMessage(m)"
+                        class="inline-flex items-center rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200"
+                      >
+                        {{ m.text }}
+                      </span>
+                      <MaisBotThinkingPill v-else :label="`${m.thinkingAgent} 正在思考…`" />
                     </div>
                     <div v-else-if="m.text.trim() || (m.attachments?.length ?? 0) > 0" class="bt-msg">
                       <div class="bt-msg-line">
@@ -2073,8 +2084,18 @@ onBeforeUnmount(() => {
               @respond-question="submitJoinedQuestionAnswers"
               @cancel-question="cancelJoinedQuestion"
             />
-            <div v-if="activeJoinedBot && !activeJoinedBot.online" class="dsb-slot-error" style="margin-bottom: 8px;">
-              <span class="dsb-card-error-text">{{ activeJoinedBot.displayName }} 所在节点（{{ activeJoinedBot.serverName }}）当前离线</span>
+            <div
+              v-if="activeJoinedBot && !activeJoinedBot.online"
+              :class="activeJoinedBot.canSendOffline
+                ? 'rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200'
+                : 'dsb-slot-error'"
+              style="margin-bottom: 8px;"
+            >
+              <span :class="activeJoinedBot.canSendOffline ? undefined : 'dsb-card-error-text'">
+                {{ activeJoinedBot.canSendOffline
+                  ? `${activeJoinedBot.displayName} 所在节点（${activeJoinedBot.serverName}）当前离线，消息会排队，节点上线后处理`
+                  : `${activeJoinedBot.displayName} 所在节点（${activeJoinedBot.serverName}）当前离线` }}
+              </span>
             </div>
 
             <div v-else-if="activeJoinedBot && !activeJoinedBot.canSend" class="dsb-slot-error" style="margin-bottom: 8px;">

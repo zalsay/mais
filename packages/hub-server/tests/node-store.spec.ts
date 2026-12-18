@@ -98,4 +98,44 @@ describe('@dsh-hub/hub-server NodeStore & persistence', () => {
     expect(reg3.getNodeInfo('srv-1')?.botColor).toBeUndefined()
     await reg3.closeAll()
   })
+
+  it('restores agent metadata and enables offline prompts only for advertised outbox support', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-hub-agent-state-'))
+    tempDirs.push(dir)
+    const nodesFile = join(dir, 'nodes.json')
+    writeFileSync(nodesFile, JSON.stringify({
+      version: 1,
+      nodes: [],
+      removedStaticIds: [],
+      nodeAgents: {
+        'muse-new': {
+          agentInfo: { name: 'muse-agent-acp', version: '1.0.0' },
+          promptOutbox: true,
+        },
+        'muse-old': {
+          agentInfo: { name: 'muse-agent-acp', version: '0.9.0' },
+          promptOutbox: false,
+        },
+      },
+    }), 'utf8')
+    const cfg = resolveHubConfig({
+      nodesFile,
+      reconnectMinMs: 10_000,
+      reconnectMaxMs: 10_000,
+      staticNodes: [
+        { serverId: 'muse-new', url: 'ws://127.0.0.1:1/acp', token: '' },
+        { serverId: 'muse-old', url: 'ws://127.0.0.1:2/acp', token: '' },
+      ],
+    })
+    const registry = new NodeRegistry(cfg)
+    registry.start()
+    expect(registry.getNodeInfo('muse-new')).toMatchObject({
+      agentInfo: { name: 'muse-agent-acp', version: '1.0.0' },
+      acceptsOfflinePrompts: true,
+    })
+    expect(registry.supportsOfflinePrompts('muse-new')).toBe(true)
+    expect(registry.getNodeInfo('muse-old')?.acceptsOfflinePrompts).toBeUndefined()
+    expect(registry.supportsOfflinePrompts('muse-old')).toBe(false)
+    await registry.closeAll()
+  })
 })

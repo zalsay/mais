@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AgentSideConnection } from '@agentclientprotocol/sdk'
-import { createWebSocketMessageStream, type HubDownlinkEvent } from '@dsh-hub/protocol'
+import { createWebSocketMessageStream, sha256Hex, type HubDownlinkEvent } from '@dsh-hub/protocol'
 import { createMuseAcpAgent, startWakeControlServer, WakeQueue } from '../../muse-agent-acp/src/index.js'
 import { WebSocketServer } from 'ws'
 import { resolveHubConfig, startHubServer } from '../src/index.js'
@@ -15,18 +15,37 @@ afterEach(async () => {
   for (const stop of cleanups.splice(0).reverse()) await stop()
 })
 
-async function setupMuseHub(options: { nodePromptOutboxFile?: string } = {}) {
+async function setupMuseHub(options: {
+  nodePromptOutboxFile?: string
+  nodesFile?: string
+  botShare?: { token: string; shareId: string; ledgerFile: string }
+} = {}) {
   const queue = new WakeQueue()
-  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
-  cleanups.push(() => new Promise<void>(resolve => {
-    for (const s of wss.clients) s.terminate()
-    wss.close(() => resolve())
-  }))
+  const sharedSessionId = options.botShare ? queue.ensureProactiveSession() : undefined
+  let wss: WebSocketServer | undefined
 
   const makeAgent = createMuseAcpAgent({ queue, nodeId: 'muse-1', displayName: 'Muse-1', logger: silentLogger, promptTimeoutMs: 5000 })
-  wss.on('connection', socket => new AgentSideConnection(makeAgent, createWebSocketMessageStream(socket)))
-  await new Promise(resolve => wss.once('listening', resolve))
-  const address = wss.address() as { port: number }
+  const startNodeServer = async (port: number): Promise<WebSocketServer> => {
+    const server = new WebSocketServer({ host: '127.0.0.1', port })
+    server.on('connection', socket => new AgentSideConnection(makeAgent, createWebSocketMessageStream(socket)))
+    await new Promise<void>((resolve, reject) => {
+      server.once('listening', resolve)
+      server.once('error', reject)
+    })
+    return server
+  }
+  const stopNodeServer = async (): Promise<void> => {
+    const server = wss
+    wss = undefined
+    if (!server) return
+    for (const socket of server.clients) socket.terminate()
+    await new Promise<void>((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve())
+    })
+  }
+  cleanups.push(stopNodeServer)
+  wss = await startNodeServer(0)
+  const nodePort = (wss.address() as { port: number }).port
 
   const config = resolveHubConfig({
     host: '127.0.0.1',
@@ -34,8 +53,22 @@ async function setupMuseHub(options: { nodePromptOutboxFile?: string } = {}) {
     reconnectMinMs: 200,
     reconnectMaxMs: 500,
     webTokens: [{ id: 'web', token: 'web-secret' }],
-    staticNodes: [{ serverId: 'muse-1', displayName: 'Muse-1', url: `ws://127.0.0.1:${address.port}`, token: '' }],
+    staticNodes: [{ serverId: 'muse-1', displayName: 'Muse-1', url: `ws://127.0.0.1:${nodePort}`, token: '' }],
+    ...(options.nodesFile ? { nodesFile: options.nodesFile } : {}),
     ...(options.nodePromptOutboxFile ? { nodePromptOutboxFile: options.nodePromptOutboxFile } : {}),
+    ...(options.botShare && sharedSessionId ? {
+      botDispatchLedgerFile: options.botShare.ledgerFile,
+      botSessionAccess: [{
+        id: 'muse-bot',
+        sha256: sha256Hex(options.botShare.token),
+        sessions: [{
+          shareId: options.botShare.shareId,
+          serverId: 'muse-1',
+          sessionId: sharedSessionId,
+          canSend: true,
+        }],
+      }],
+    } : {}),
   })
   let hub = await startHubServer(config)
   cleanups.push(() => hub.close())
@@ -58,12 +91,31 @@ async function setupMuseHub(options: { nodePromptOutboxFile?: string } = {}) {
     return { status: res.status, body: await res.json() as { rpcId: string; result: { ok: boolean; value?: T; error?: { code: string; message: string } } } }
   }
 
-  const restartHub = async () => {
+  const restartHub = async (waitForConnection = true) => {
     await hub.close()
     hub = await startHubServer(config)
+    if (waitForConnection) {
+      await vi.waitFor(() => expect(hub.registry.getConnection('muse-1')?.isDshNode).toBe(false))
+    }
+  }
+  const disconnectNode = async () => {
+    await stopNodeServer()
+    await vi.waitFor(() => expect(hub.registry.getConnection('muse-1')).toBeUndefined())
+  }
+  const reconnectNode = async () => {
+    wss = await startNodeServer(nodePort)
     await vi.waitFor(() => expect(hub.registry.getConnection('muse-1')?.isDshNode).toBe(false))
   }
-  return { queue, events, callRpc, restartHub, getHub: () => hub }
+  return {
+    queue,
+    events,
+    callRpc,
+    restartHub,
+    disconnectNode,
+    reconnectNode,
+    sharedSessionId,
+    getHub: () => hub,
+  }
 }
 
 it('handles session creation, directory fallback, prompt delivery, streaming replies, and history for a Muse pure ACP node', async () => {
@@ -284,5 +336,78 @@ it('reloads unacknowledged prompts from disk and delivers them after a Hub resta
 
   await vi.waitFor(() => expect(queue.listPending().map(item => item.id)).toEqual(['prompt-restart']))
   expect(queue.resolve(sessionId, { text: 'delivered after restart', state: 'completed' }, 'prompt-restart')).toBe(true)
+  await vi.waitFor(() => expect(getHub().registry.pendingPrompts('muse-1')).toEqual([]))
+})
+
+it('queues RPC and Mais Bot messages for an offline Muse node and delivers them after reconnect', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-muse-offline-'))
+  cleanups.push(async () => { rmSync(dir, { recursive: true, force: true }) })
+  const botToken = `mais_share_${'d'.repeat(64)}`
+  const { queue, callRpc, restartHub, disconnectNode, reconnectNode, sharedSessionId, getHub } = await setupMuseHub({
+    nodesFile: join(dir, 'nodes.json'),
+    nodePromptOutboxFile: join(dir, 'prompts.json'),
+    botShare: { token: botToken, shareId: 'muse-share', ledgerFile: join(dir, 'dispatch.sqlite') },
+  })
+  expect(sharedSessionId).toBeTruthy()
+
+  await disconnectNode()
+  await restartHub(false)
+  await vi.waitFor(() => expect(getHub().registry.getNodeInfo('muse-1')?.status).not.toBe('online'))
+  expect(getHub().registry.getNodeInfo('muse-1')).toMatchObject({
+    agentInfo: { name: 'muse-agent-acp' },
+    acceptsOfflinePrompts: true,
+  })
+
+  const steer = await callRpc('session.prompt', {
+    sessionId: sharedSessionId,
+    mode: 'steer',
+    content: [{ type: 'text', text: 'do not steer offline' }],
+  })
+  expect(steer.status).toBe(409)
+  expect(steer.body).toMatchObject({ error: 'offline_queue_only' })
+  const image = await callRpc('session.prompt', {
+    sessionId: sharedSessionId,
+    mode: 'queue',
+    content: [{ type: 'image', mediaType: 'image/png', data: 'AA==' }],
+  })
+  expect(image.status).toBe(400)
+  expect(image.body).toMatchObject({ error: 'offline_prompt_text_only' })
+
+  const rpc = await callRpc('session.prompt', {
+    sessionId: sharedSessionId,
+    mode: 'queue',
+    content: [{ type: 'text', text: 'offline from rpc' }],
+  }, 'offline-rpc-1')
+  expect(rpc.status).toBe(200)
+  expect(rpc.body.result).toEqual({ ok: true, value: { accepted: true, queued: true } })
+
+  const rosterRes = await fetch(`${getHub().url}/api/bot-sessions`, {
+    headers: { authorization: `Bearer ${botToken}` },
+  })
+  expect(await rosterRes.json()).toMatchObject({
+    sessions: [{ shareId: 'muse-share', online: false, canSend: true, acceptsOfflinePrompts: true }],
+  })
+  const sendBody = { requestId: 'offline-bot-1', text: 'offline from bot' }
+  const send = () => fetch(`${getHub().url}/api/bot-sessions/muse-share/messages`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify(sendBody),
+  })
+  expect((await send()).status).toBe(202)
+  expect((await send()).status).toBe(202)
+  expect(getHub().registry.pendingPrompts('muse-1').map(item => item.text)).toEqual([
+    'offline from rpc',
+    'offline from bot',
+  ])
+
+  await reconnectNode()
+  await vi.waitFor(() => expect(queue.size).toBe(2))
+  expect(queue.resolve(sharedSessionId!, { text: 'rpc handled', state: 'completed' }, 'offline-rpc-1')).toBe(true)
+  await vi.waitFor(async () => {
+    const pending = getHub().registry.pendingPrompts('muse-1')
+    expect(pending.map(item => item.text)).toEqual(['offline from bot'])
+  })
+  const botPromptId = getHub().registry.pendingPrompts('muse-1')[0]!.promptId
+  expect(queue.resolve(sharedSessionId!, { text: 'bot handled', state: 'completed' }, botPromptId)).toBe(true)
   await vi.waitFor(() => expect(getHub().registry.pendingPrompts('muse-1')).toEqual([]))
 })

@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { WebSocket } from 'ws'
+import type { Implementation } from '@agentclientprotocol/sdk'
 import {
   DSH_META_KEY,
   HUB_NODE_ENDPOINTS,
@@ -17,7 +18,12 @@ import {
 import type { HubServerConfig, StaticForwardNodeConfig } from './config.js'
 import { AcpNodeConnection } from './node-connection.js'
 import { NodePromptOutbox } from './node-prompt-outbox.js'
-import { NodeStore, type NodeAppearanceRecord, type PersistedTrustedNodeRecord } from './node-store.js'
+import {
+  NodeStore,
+  type NodeAppearanceRecord,
+  type PersistedNodeAgentRecord,
+  type PersistedTrustedNodeRecord,
+} from './node-store.js'
 
 interface ManagedNodeEntry {
   readonly serverId: string
@@ -30,6 +36,8 @@ interface ManagedNodeEntry {
   trust?: HubTrustInfo
   generation: number
   connection?: AcpNodeConnection
+  agentInfo?: Implementation
+  promptOutboxCapable?: boolean
   lastError?: string
   lastSeenAt?: number
   stopForwardLoop?: () => void
@@ -53,6 +61,7 @@ export class NodeRegistry {
   private readonly displayNameOverrides = new Map<string, string>()
   private readonly appearanceOverrides = new Map<string, NodeAppearanceRecord>()
   private readonly subBotServerIds = new Set<string>()
+  private readonly nodeAgents = new Map<string, PersistedNodeAgentRecord>()
   private readonly promptOutbox: NodePromptOutbox
   private closed = false
 
@@ -74,6 +83,20 @@ export class NodeRegistry {
     }
     for (const trusted of persisted.trustedNodes ?? []) {
       this.trustedNodes.set(trusted.serverId, { ...trusted })
+    }
+    for (const [serverId, record] of Object.entries(persisted.nodeAgents ?? {})) {
+      if (!record || typeof record !== 'object') continue
+      const info = record.agentInfo
+      const agentInfo = info && typeof info.name === 'string' && typeof info.version === 'string'
+        ? info
+        : undefined
+      const promptOutbox = typeof record.promptOutbox === 'boolean' ? record.promptOutbox : undefined
+      if (agentInfo || promptOutbox !== undefined) {
+        this.nodeAgents.set(serverId, {
+          ...(agentInfo ? { agentInfo } : {}),
+          ...(promptOutbox !== undefined ? { promptOutbox } : {}),
+        })
+      }
     }
     for (const [serverId, name] of Object.entries(persisted.displayNameOverrides ?? {})) {
       if (typeof name === 'string' && name.trim()) {
@@ -114,6 +137,7 @@ export class NodeRegistry {
         tags: trusted.tags,
         lastSeenAt: trusted.lastSeenAt,
         generation: 1,
+        ...this.persistedAgentState(trusted.serverId),
         trust: {
           trusted: true,
           trustId: trusted.trustId,
@@ -132,6 +156,9 @@ export class NodeRegistry {
       removedStaticIds: [...this.removedStaticIds],
       ...(this.subBotServerIds.size ? { subBotServerIds: [...this.subBotServerIds] } : {}),
       ...(this.trustedNodes.size > 0 ? { trustedNodes: [...this.trustedNodes.values()] } : {}),
+      ...(this.nodeAgents.size > 0
+        ? { nodeAgents: Object.fromEntries(this.nodeAgents.entries()) }
+        : {}),
       ...(this.displayNameOverrides.size > 0
         ? { displayNameOverrides: Object.fromEntries(this.displayNameOverrides.entries()) }
         : {}),
@@ -166,9 +193,26 @@ export class NodeRegistry {
     )
   }
 
+  private persistedAgentState(serverId: string): Pick<ManagedNodeEntry, 'agentInfo' | 'promptOutboxCapable'> {
+    const record = this.nodeAgents.get(serverId)
+    if (!record) return {}
+    return {
+      ...(record.agentInfo ? { agentInfo: record.agentInfo } : {}),
+      ...(record.promptOutbox !== undefined ? { promptOutboxCapable: record.promptOutbox } : {}),
+    }
+  }
+
+  private acceptsOfflinePrompts(entry: ManagedNodeEntry): boolean {
+    const promptOutbox = entry.connection
+      ? entry.connection.promptOutboxCapable
+      : entry.promptOutboxCapable
+    return promptOutbox === true
+  }
+
   private toNodeInfo(entry: ManagedNodeEntry): HubNodeInfo {
     const conn = entry.connection
     const appearance = this.appearanceOverrides.get(entry.serverId)
+    const agentInfo = conn?.agentInfo ?? entry.agentInfo
     return {
       serverId: entry.serverId,
       ...(this.subBotServerIds.has(entry.serverId) ? { allowSubBots: true } : {}),
@@ -183,9 +227,10 @@ export class NodeRegistry {
       lastSeenAt: conn?.lastSeenAt ?? entry.lastSeenAt,
       connectedAt: conn?.connectedAt,
       ...(entry.trust ? { trust: entry.trust } : {}),
-      agentInfo: conn?.agentInfo,
+      agentInfo,
       agentCapabilities: conn?.agentCapabilities,
       dshCapabilities: conn?.dshCapabilities,
+      ...(this.acceptsOfflinePrompts(entry) ? { acceptsOfflinePrompts: true } : {}),
       lastError: entry.lastError,
     }
   }
@@ -214,6 +259,11 @@ export class NodeRegistry {
     const entry = this.nodes.get(serverId)
     if (!entry || entry.status !== 'online') return undefined
     return entry.connection
+  }
+
+  supportsOfflinePrompts(serverId: string): boolean {
+    const entry = this.nodes.get(serverId)
+    return entry ? this.acceptsOfflinePrompts(entry) : false
   }
 
   enqueuePrompt(serverId: string, sessionId: string, text: string, promptId?: string): string {
@@ -249,6 +299,7 @@ export class NodeRegistry {
       token: spec.token,
       tags: spec.tags,
       generation: (existing?.generation ?? 0) + 1,
+      ...this.persistedAgentState(spec.serverId),
     }
     this.nodes.set(spec.serverId, entry)
     this.startForwardDialLoop(entry)
@@ -385,6 +436,7 @@ export class NodeRegistry {
         trust,
         lastSeenAt: trustedAt,
         generation: 1,
+        ...this.persistedAgentState(serverId),
       }
       this.nodes.set(serverId, entry)
       this.emitNodeStatus(entry)
@@ -521,6 +573,7 @@ export class NodeRegistry {
       tags: tags ?? existing?.tags,
       trust: trust ?? existing?.trust,
       generation: (existing?.generation ?? 0) + 1,
+      ...this.persistedAgentState(serverId),
     }
     this.nodes.set(serverId, entry)
     this.emitNodeStatus(entry)
@@ -541,7 +594,8 @@ export class NodeRegistry {
     const entry = this.nodes.get(serverId)
     if (!hadTrust && !entry?.trust) return false
     const hadSubBots = this.subBotServerIds.delete(serverId)
-    if (hadTrust || hadSubBots) {
+    const hadAgent = this.nodeAgents.delete(serverId)
+    if (hadTrust || hadSubBots || hadAgent) {
       this.persistStore()
     }
     if (entry) {
@@ -549,6 +603,8 @@ export class NodeRegistry {
       entry.connection?.close('Trust revoked by Hub administrator')
       entry.connection = undefined
       entry.trust = undefined
+      entry.agentInfo = undefined
+      entry.promptOutboxCapable = undefined
       entry.status = 'offline'
       entry.lastError = 'Trust revoked'
       this.emitNodeStatus(entry)
@@ -589,6 +645,17 @@ export class NodeRegistry {
     if (entry.generation !== gen) {
       conn.close('Stale generation')
       return
+    }
+    entry.agentInfo = conn.agentInfo ?? entry.agentInfo
+    entry.promptOutboxCapable = conn.promptOutboxCapable
+    const previous = this.nodeAgents.get(entry.serverId)
+    const next: PersistedNodeAgentRecord = {
+      ...(entry.agentInfo ? { agentInfo: entry.agentInfo } : {}),
+      promptOutbox: conn.promptOutboxCapable,
+    }
+    if (JSON.stringify(previous) !== JSON.stringify(next)) {
+      this.nodeAgents.set(entry.serverId, next)
+      this.persistStore()
     }
     entry.status = 'online'
     entry.lastError = undefined
@@ -668,7 +735,8 @@ export class NodeRegistry {
     const hadOverride = this.displayNameOverrides.delete(serverId)
     const hadAppearance = this.appearanceOverrides.delete(serverId)
     const hadSubBots = this.subBotServerIds.delete(serverId)
-    if (hadDynamic || hadTrusted || hadOverride || hadAppearance || hadSubBots || this.staticIds.has(serverId)) {
+    const hadAgent = this.nodeAgents.delete(serverId)
+    if (hadDynamic || hadTrusted || hadOverride || hadAppearance || hadSubBots || hadAgent || this.staticIds.has(serverId)) {
       if (this.staticIds.has(serverId)) {
         this.removedStaticIds.add(serverId)
       }

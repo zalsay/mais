@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import type { Implementation } from '@agentclientprotocol/sdk'
 import type { StaticForwardNodeConfig } from './config.js'
 
 export interface PersistedTrustedNodeRecord {
@@ -19,11 +20,17 @@ export interface NodeAppearanceRecord {
   readonly botColor?: string
 }
 
+export interface PersistedNodeAgentRecord {
+  readonly agentInfo?: Implementation
+  readonly promptOutbox?: boolean
+}
+
 export interface PersistedNodesDocument {
   readonly version: 1
   readonly nodes: readonly StaticForwardNodeConfig[]
   readonly removedStaticIds?: readonly string[]
   readonly trustedNodes?: readonly PersistedTrustedNodeRecord[]
+  readonly nodeAgents?: Readonly<Record<string, PersistedNodeAgentRecord>>
   readonly displayNameOverrides?: Readonly<Record<string, string>>
   readonly nodeAppearances?: Readonly<Record<string, NodeAppearanceRecord>>
   readonly subBotServerIds?: readonly string[]
@@ -55,6 +62,7 @@ export class NodeStore {
       nodes: parsed.nodes,
       removedStaticIds: Array.isArray(parsed.removedStaticIds) ? parsed.removedStaticIds : [],
       ...(Array.isArray(parsed.trustedNodes) ? { trustedNodes: parsed.trustedNodes } : {}),
+      ...(parsed.nodeAgents && typeof parsed.nodeAgents === 'object' ? { nodeAgents: parsed.nodeAgents } : {}),
       ...(Array.isArray(parsed.subBotServerIds) ? { subBotServerIds: parsed.subBotServerIds } : {}),
       ...(parsed.displayNameOverrides && typeof parsed.displayNameOverrides === 'object'
         ? { displayNameOverrides: parsed.displayNameOverrides }

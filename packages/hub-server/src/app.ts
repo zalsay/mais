@@ -42,6 +42,7 @@ import { createNativeWebAccess, nativeWebOwner } from './native-web-access.js'
 import type { AcpNodeConnection } from './node-connection.js'
 import { NodeRegistry } from './node-registry.js'
 import type { PersistedTrustedNodeRecord } from './node-store.js'
+import { buildAcpPromptBlocks, extractAcpContentText } from './pure-acp-session.js'
 import { AuthSessionManager, UserStore, type AuthSession, type PublicUserView } from './user-store.js'
 
 const SESSION_COOKIE_NAME = 'dsh_hub_session'
@@ -995,12 +996,50 @@ export async function buildHubApp(
 
   app.post<{ Params: { serverId: string } }>('/api/nodes/:serverId/rpc', async (request, reply) => {
     if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
-    const conn = requireOnlineConnection(registry, request.params.serverId, reply)
-    if (!conn) return
-
     const parsed = rpcBodySchema.safeParse(request.body)
     if (!parsed.success) {
       return reply.code(400).send({ error: 'invalid_request', issues: parsed.error.issues })
+    }
+
+    const serverId = request.params.serverId
+    const conn = registry.getConnection(serverId)
+    if (!conn) {
+      const info = registry.getNodeInfo(serverId)
+      if (!info) return reply.code(404).send({ error: 'node_not_found', serverId })
+      if (parsed.data.method === 'session.prompt' && registry.supportsOfflinePrompts(serverId)) {
+        const payload = parsed.data.payload as { sessionId?: unknown; mode?: unknown; content?: unknown } | null
+        const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : ''
+        if (!sessionId) return reply.code(400).send({ error: 'invalid_request', message: 'sessionId is required' })
+        const rawContent = Array.isArray(payload?.content) ? payload.content : []
+        if (rawContent.length === 0 || rawContent.some(part => (
+          !part || typeof part !== 'object' || (part as { type?: unknown }).type !== 'text'
+        ))) {
+          return reply.code(400).send({
+            error: 'offline_prompt_text_only',
+            message: '离线排队仅支持文本消息，请在节点上线后发送附件。',
+          })
+        }
+        if (payload?.mode === 'steer') {
+          return reply.code(409).send({
+            error: 'offline_queue_only',
+            message: '离线节点仅支持排队发送，不能中途插话。',
+          })
+        }
+        const promptBlocks = buildAcpPromptBlocks(payload?.content)
+        const text = promptBlocks.map(block => extractAcpContentText(block)).filter(Boolean).join('\n')
+        if (!text.trim()) return reply.code(400).send({ error: 'invalid_request', message: 'Prompt content is empty' })
+        const rpcId = parsed.data.rpcId ?? randomUUID()
+        try {
+          registry.enqueuePrompt(serverId, sessionId, text, rpcId)
+        } catch (error) {
+          return reply.code(409).send({
+            error: 'prompt_conflict',
+            message: error instanceof Error ? error.message : String(error),
+          })
+        }
+        return { rpcId, result: { ok: true, value: { accepted: true, queued: true } } }
+      }
+      return reply.code(503).send({ error: 'node_offline', serverId, status: info.status })
     }
 
     if (parsed.data.method === 'session.prompt') {

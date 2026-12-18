@@ -21,6 +21,7 @@ export interface JoinedBotItem {
   readonly statusCategory: SessionStatusCategory
   readonly online: boolean
   readonly canSend: boolean
+  readonly canSendOffline: boolean
   readonly source: 'config' | 'web'
   readonly updatedAt: number
   readonly botShape?: string
@@ -49,11 +50,13 @@ export function buildJoinedBotsList(
     const node = nodeById.get(item.serverId)
     const appearance = appearanceLookup(item.serverId)
     const online = node ? node.status === 'online' : item.online
+    const canSendOffline = item.canSend
+      && (node ? node.acceptsOfflinePrompts === true : item.acceptsOfflinePrompts === true)
     const originalTitle = live?.title?.trim() || item.label?.trim() || ''
     const displayName = item.alias?.trim() || originalTitle || `Bot ${item.sessionId.slice(0, 6)}`
     const serverName = live?.serverName || node?.displayName || item.serverId
     const previewText = !online
-      ? `${serverName} · 离线`
+      ? `${serverName} · ${canSendOffline ? '离线，可排队' : '离线'}`
       : live?.summaryText?.trim()
         ? live.summaryText.trim()
         : item.canSend
@@ -73,6 +76,7 @@ export function buildJoinedBotsList(
       statusCategory: live?.statusCategory ?? 'idle',
       online,
       canSend: item.canSend,
+      canSendOffline,
       source: item.source,
       updatedAt: live?.updatedAt ?? 0,
       botShape: appearance.botShape,

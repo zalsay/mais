@@ -130,6 +130,8 @@ export interface HubNodeInfo {
   readonly agentInfo?: Implementation | null
   readonly agentCapabilities?: AgentCapabilities
   readonly dshCapabilities?: DshCapabilitiesMeta
+  /** Whether session prompts sent while offline are queued for later delivery. */
+  readonly acceptsOfflinePrompts?: boolean
   readonly lastError?: string
 }
 

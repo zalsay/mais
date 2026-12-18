@@ -923,6 +923,9 @@ export const useHubStore = defineStore('hub', () => {
         mentionSyncInFlight.add(msg.id)
         try {
           const target = msg.sessionTarget
+          const node = nodes.value.find(item => item.serverId === target.serverId)
+          if (node && node.status !== 'online') return
+          const queuedOffline = msg.text.includes('已离线排队，节点上线后处理')
           const k = sessionKey(target.serverId, target.sessionId)
           const live = sessionsMap.value.get(k)
           if (live?.statusCategory === 'running') mentionObservedRunning.add(msg.id)
@@ -994,7 +997,7 @@ export const useHubStore = defineStore('hub', () => {
               badge: msg.thinkingAgent,
               text: replyText,
             })
-          } else if (!isRunning && (mentionObservedRunning.has(msg.id) || Date.now() - msg.time >= 3000)) {
+          } else if (!isRunning && (mentionObservedRunning.has(msg.id) || (!queuedOffline && Date.now() - msg.time >= 3000))) {
             updateMsg({
               mentionState: 'done',
               badge: msg.thinkingAgent,
@@ -2003,7 +2006,9 @@ export const useHubStore = defineStore('hub', () => {
     if (!cur || !isWorkspaceVisibleSession(cur)) return
     activeSessionKey.value = k
 
-    if (!cur.historyLoaded && !cur.historyLoading) {
+    const node = nodes.value.find(item => item.serverId === serverId)
+    const nodeOffline = Boolean(node && node.status !== 'online')
+    if (!nodeOffline && !cur.historyLoaded && !cur.historyLoading) {
       sessionsMap.value.set(k, {
         ...cur,
         historyLoading: true,
@@ -2081,7 +2086,7 @@ export const useHubStore = defineStore('hub', () => {
           historyError: err instanceof Error ? err.message : String(err),
         })
       }
-    } else if (!cur.models || cur.models.groups.length === 0) {
+    } else if (!nodeOffline && (!cur.models || cur.models.groups.length === 0)) {
       void refreshSessionModels(serverId, sessionId)
     }
   }
@@ -3070,6 +3075,8 @@ export const useHubStore = defineStore('hub', () => {
       readonly sessionId?: string
       readonly label: string
       readonly shareId?: string
+      readonly online?: boolean
+      readonly canSendOffline?: boolean
     },
     text: string,
     displayLabel?: string,
@@ -3092,6 +3099,10 @@ export const useHubStore = defineStore('hub', () => {
     }
     coordinatorRemoteMessages.value.push(userMsg)
     persistMentionHistory([userMsg])
+    const targetNode = nodes.value.find(node => node.serverId === target.serverId)
+    const queuedOffline = targetNode
+      ? targetNode.status !== 'online' && targetNode.acceptsOfflinePrompts === true
+      : target.online === false && target.canSendOffline === true
     try {
       let accepted = false
       let resolvedSessionId = target.sessionId
@@ -3140,7 +3151,7 @@ export const useHubStore = defineStore('hub', () => {
           id: `coord-a-${id}`,
           role: 'assistant',
           badge: mentionName,
-          text: `${mentionName} 正在思考…`,
+          text: queuedOffline ? `${mentionName} 已离线排队，节点上线后处理…` : `${mentionName} 正在思考…`,
           thinkingAgent: mentionName,
           mentionState: 'thinking',
           ...(target.shareId ? { shareId: target.shareId } : {}),

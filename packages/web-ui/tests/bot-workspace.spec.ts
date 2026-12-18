@@ -160,6 +160,43 @@ describe('buildJoinedBotsList', () => {
     expect(effectiveBotColor(undefined, false)).toBe('gray')
   })
 
+  it('marks offline outbox-capable bots as queueable only when sending is allowed', () => {
+    const nodes: HubNodeInfo[] = [
+      { serverId: 'muse', displayName: 'Muse', transport: 'reverse', status: 'offline', acceptsOfflinePrompts: true },
+    ]
+    const joined: MaisBotJoinedSession[] = [
+      {
+        shareId: 'writer',
+        serverId: 'muse',
+        sessionId: 'writable',
+        label: '可发送',
+        online: false,
+        canSend: true,
+        acceptsOfflinePrompts: true,
+        source: 'web',
+      },
+      {
+        shareId: 'reader',
+        serverId: 'muse',
+        sessionId: 'readonly',
+        label: '只读',
+        online: false,
+        canSend: false,
+        acceptsOfflinePrompts: true,
+        source: 'web',
+      },
+    ]
+    const list = buildJoinedBotsList(joined, [], nodes, () => ({}))
+    expect(list.find(bot => bot.sessionId === 'writable')).toMatchObject({
+      canSendOffline: true,
+      previewText: 'Muse · 离线，可排队',
+    })
+    expect(list.find(bot => bot.sessionId === 'readonly')).toMatchObject({
+      canSendOffline: false,
+      previewText: 'Muse · 离线',
+    })
+  })
+
   it('formats live coordinator thinking labels from dispatched running workers', () => {
     const running = makeSession({
       serverId: 'n1',

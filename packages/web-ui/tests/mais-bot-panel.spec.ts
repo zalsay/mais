@@ -57,3 +57,11 @@ it('uses a stop icon button, syncs attached queue dock border color, and lifts t
   expect(panel).toContain('ResizeObserver')
   expect(qdock).toContain('var(--qdock-border-color')
 })
+
+it('renders user chat bubbles with distinct surface colors instead of base bg-studio-bg', async () => {
+  const panel = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/LeftCoordinatorPanel.vue'), 'utf8')
+  expect(panel).toContain('coord-user-bubble w-full rounded-xl px-3.5 py-2.5 text-sm whitespace-pre-wrap')
+  expect(panel).not.toContain('bg-studio-bg border border-studio-border rounded-xl px-3.5 py-2.5')
+  expect(panel).toContain('background: rgb(44, 44, 46);')
+  expect(panel).toContain('background: rgb(237, 243, 254);')
+})

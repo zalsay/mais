@@ -201,6 +201,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
   }
 
   function serializeGrant(grant: BotSessionGrant) {
+    const acceptsOfflinePrompts = registry.supportsOfflinePrompts(grant.serverId)
     return {
       shareId: grant.shareId,
       serverId: grant.serverId,
@@ -209,6 +210,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       ...(grant.alias ? { alias: grant.alias } : {}),
       online: Boolean(registry.getConnection(grant.serverId)),
       canSend: canSend(grant),
+      ...(acceptsOfflinePrompts ? { acceptsOfflinePrompts: true } : {}),
       ...(grant.subBot ? { role: grant.subBot.role } : {}),
       source: 'web' as const,
     }
@@ -221,30 +223,43 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     if (!body.success) return reply.code(400).send({ error: 'invalid_message', message: '仅支持普通文本和合法请求 ID，不能发送斜杠命令或指定派送模式。' })
     if (!ledger) return reply.code(503).send({ error: 'dispatch_ledger_unavailable' })
     const attempt = { ...grant, botId: bot.id, requestId: body.data.requestId ?? randomUUID(), text: body.data.text }
+    const promptText = grant.subBot
+      ? `角色：${grant.subBot.role}\n角色指令：\n${grant.subBot.instructions}\n\n本次任务：\n${attempt.text}`
+      : attempt.text
     let claimed = false
     let accepted = false
     try {
       const existing = ledger.lookup(attempt)
       if (existing) return lookupReply(reply, grant.shareId, attempt.requestId, existing)
-      const conn = connectionFor(grant, reply)
-      if (!conn) return
-      const signal = AbortSignal.timeout(8000)
-      const known = await untilAbort(registry.listAllSessions(grant.serverId), signal)
-      if (known.errors.length || registry.getConnection(grant.serverId) !== conn) throw new Error('Remote list unavailable')
-      if (!known.items.some(item => item.sessionId === grant.sessionId)) return reply.code(404).send({ error: 'shared_session_missing', message: '原远程会话不存在。' })
-      if (!reauthorize()) return
-      if (!isAllowed(bot, grant, 'send')) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话授权已撤销或已过期。' })
-      if (conn.hasCoordinatorPrompt(grant.sessionId)) return reply.code(409).send({ error: 'session_busy', message: '该会话正在为主 Agent 执行任务。' })
-      signal.throwIfAborted()
-      const claim = ledger.claim(attempt)
-      if (claim.kind !== 'new') return lookupReply(reply, grant.shareId, attempt.requestId, claim)
-      claimed = true
-      const rpc = await untilAbort(conn.callRpc('session.prompt', {
-        sessionId: grant.sessionId, mode: 'queue', content: [{ type: 'text', text: grant.subBot
-          ? `角色：${grant.subBot.role}\n角色指令：\n${grant.subBot.instructions}\n\n本次任务：\n${attempt.text}`
-          : attempt.text }],
-      }, claim.dispatchId), signal)
-      accepted = rpc.result.ok && (rpc.result.value as { accepted?: unknown } | null)?.accepted === true
+      const conn = registry.getConnection(grant.serverId)
+      if (!conn) {
+        if (!registry.supportsOfflinePrompts(grant.serverId)) {
+          return reply.code(503).send({ error: 'node_offline', message: '远程节点离线。' })
+        }
+        if (!reauthorize()) return
+        if (!isAllowed(bot, grant, 'send')) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话授权已撤销或已过期。' })
+        const claim = ledger.claim(attempt)
+        if (claim.kind !== 'new') return lookupReply(reply, grant.shareId, attempt.requestId, claim)
+        claimed = true
+        registry.enqueuePrompt(grant.serverId, grant.sessionId, promptText, claim.dispatchId)
+        accepted = true
+      } else {
+        const signal = AbortSignal.timeout(8000)
+        const known = await untilAbort(registry.listAllSessions(grant.serverId), signal)
+        if (known.errors.length || registry.getConnection(grant.serverId) !== conn) throw new Error('Remote list unavailable')
+        if (!known.items.some(item => item.sessionId === grant.sessionId)) return reply.code(404).send({ error: 'shared_session_missing', message: '原远程会话不存在。' })
+        if (!reauthorize()) return
+        if (!isAllowed(bot, grant, 'send')) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话授权已撤销或已过期。' })
+        if (conn.hasCoordinatorPrompt(grant.sessionId)) return reply.code(409).send({ error: 'session_busy', message: '该会话正在为主 Agent 执行任务。' })
+        signal.throwIfAborted()
+        const claim = ledger.claim(attempt)
+        if (claim.kind !== 'new') return lookupReply(reply, grant.shareId, attempt.requestId, claim)
+        claimed = true
+        const rpc = await untilAbort(conn.callRpc('session.prompt', {
+          sessionId: grant.sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }],
+        }, claim.dispatchId), signal)
+        accepted = rpc.result.ok && (rpc.result.value as { accepted?: unknown } | null)?.accepted === true
+      }
     } catch {
       if (!claimed) return reply.code(503).send({ requestId: attempt.requestId, error: 'dispatch_unavailable', message: '本次没有发起入队，请使用原请求 ID 查询或重试。' })
     }
@@ -290,7 +305,11 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
         const servers = registry.listNodes().filter(node => node.allowSubBots)
           .map(node => ({ serverId: node.serverId, name: node.displayName, online: node.status === 'online' }))
         return {
-          bots: sessions.map(({ shareId, label, online, canSend, role }) => ({ shareId, label, online, canSend, ...(role ? { role } : {}) })),
+          bots: sessions.map(({ shareId, label, online, canSend, acceptsOfflinePrompts, role }) => ({
+            shareId, label, online, canSend,
+            ...(acceptsOfflinePrompts ? { acceptsOfflinePrompts: true } : {}),
+            ...(role ? { role } : {}),
+          })),
           ...(servers.length ? { servers } : {}),
         }
       }
@@ -480,6 +499,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     return { sessions: grants(bot).filter(grant => active(grant) && grant.canRead !== false).map(grant => ({
       shareId: grant.shareId, label: grant.label ?? grant.shareId,
       online: Boolean(registry.getConnection(grant.serverId)), canSend: grant.canSend === true,
+      ...(registry.supportsOfflinePrompts(grant.serverId) ? { acceptsOfflinePrompts: true } : {}),
     })) }
   })
 
