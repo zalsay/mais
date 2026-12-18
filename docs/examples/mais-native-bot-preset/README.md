@@ -2,6 +2,21 @@
 
 把 [插件配置](agent.cordis.yml) 添加到主 Bot 的专用 DSH preset，保持 `mode: joined`，移除该 preset 的旧 `serverName: mais` MCP 条目。保留该 preset 的其他插件、主会话和历史。
 
+## 主会话轮换
+
+将 [后台插件](../mais-main-session-rotation.mjs) 安装到运行主 Bot 的 DSH Web profile。每个主 Bot 加载一次，装在 profile 层。会话正常结束的轮数超过 20 且空闲满 1 分钟时，插件调用现用模型生成摘要。排队消息、待确认输入和活跃目标会推迟轮换。新会话沿用原工作区、Agent preset、模型选择和权限预设。使用自定义权限组合的会话继续保留当前绑定。摘要作为上下文随下一条消息交给新会话，旧会话保留在 DSH 的会话历史中。
+
+```yaml
+- insert:
+    - id: mais-main-session-rotation
+      name: /path/to/mais-main-session-rotation.mjs
+      config:
+        mainSessionId: session-11111111-1111-4111-8111-111111111111
+        currentSessionFile: /var/lib/mais-state/current-session
+```
+
+`mainSessionId` 填现有主会话 ID。把 `currentSessionFile` 同时填入对应账号的 Hub `nativeWeb.accounts` 条目和同实例的飞书网关配置。三处指向同一个持久化文件，分别使用各自进程可见的绝对路径。预先创建文件所在目录并让 DSH 服务用户可写、Hub 服务用户可读取插件生成的私有文件。容器部署挂载目录，插件在首次轮换时创建文件并以原子替换更新它。原生 Mais 聊天客户端会在重新连接后读取新会话。
+
 Hub 使用已有的 `nativeWeb.accounts` 配置绑定工具账号。每项的 `username` 和 `userCreatedAt` 必须对应 Hub 中的同一账号，`toolsTokenEnv` 必须指向专用工具令牌的环境变量。把同一个令牌值注入 Hub 与该账号的 DSH 进程；不要放进仓库、浏览器或日志。不同账号不能复用工具令牌。
 
 - `mais_list_bots`：列出该账号已授权的 Bot 和允许创建子 Bot 的服务器。`online` 表示节点在线，`canSend` 表示拥有发送权限；离线时即使有权限也不能发送。

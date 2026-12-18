@@ -46,6 +46,7 @@ final class ChatStore: ObservableObject {
   @Published private var waitingForTurn = false
   private var previewBySequence: [Int: [MessageAttachment]] = [:]
   private var presentationIDs: [Int: String] = [:]
+  private var botSessionId: String?
 
   init(client: HubClient, target: Target, expire: @escaping () -> Void) {
     self.client = client
@@ -182,6 +183,16 @@ final class ChatStore: ObservableObject {
   }
 
   private func applyBot(_ page: BotPage) {
+    if let sessionId = page.sessionId {
+      if let botSessionId, botSessionId != sessionId {
+        transcript = Transcript(confirmed: [], pending: transcript.pending)
+        earliest = nil
+        transient = nil
+        presentationIDs.removeAll()
+        previewBySequence.removeAll()
+      }
+      botSessionId = sessionId
+    }
     let previousOldest = messages.first?.seq
     mergeBot(page.messages)
     updateRunning(page.running)
@@ -389,6 +400,7 @@ final class ChatStore: ObservableObject {
       switch target {
       case .bot:
         let page = try await botPage(before: cursor)
+        guard page.sessionId == nil || page.sessionId == botSessionId else { return }
         mergeBot(page.messages)
         earliest = page.hasMore ? page.earliestSeq ?? page.messages.first?.seq : nil
       case .node(_, let session):

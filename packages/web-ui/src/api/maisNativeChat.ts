@@ -34,6 +34,7 @@ export interface NativeQuestionAnswerEntry {
 }
 
 export interface NativeChatPage {
+  readonly sessionId?: string
   readonly messages: readonly NativeMessage[]
   readonly running: boolean
   readonly hasMore: boolean
@@ -220,6 +221,7 @@ export function parseNativeChatPage(value: unknown): NativeChatPage {
   const queue = parseNativeQueue(value.queue)
   const goal = parseNativeGoal(value.goal)
   return {
+    ...(typeof value.sessionId === 'string' ? { sessionId: value.sessionId } : {}),
     messages: value.messages.flatMap(x => { const message = parseNativeMessage(x); return message ? [message] : [] }),
     running: value.running,
     hasMore: value.hasMore,

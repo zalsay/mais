@@ -333,7 +333,7 @@ export async function createCoordinator(config: CoordinatorConfig, registry: Nod
   if (journal && nativeWeb) {
     for (const owner of nativeWeb.owners()) {
       const existing = journal.bindings(owner).mainSessionId
-      if (existing && existing !== nativeWeb.sessionIdForOwner(owner)) {
+      if (existing && existing !== nativeWeb.initialSessionIdForOwner(owner) && existing !== nativeWeb.sessionIdForOwner(owner)) {
         journal.close()
         throw new Error('Mais native Web session must match the existing owner binding')
       }

@@ -44,6 +44,8 @@ it('pushes only new completed Bot replies and new Todos to the signed-in iPhone'
 
   let cursor = 4
   let stateReads = 0
+  const currentSessionFile = join(root, 'current-session')
+  const rotatedSession = 'session-22222222-2222-4222-8222-222222222222'
   const record = (seq: number, type: string, data: object = {}) => ({ type: 'event', event: { seq, time: seq * 1000, type, data } })
   const reply = (seq: number) => record(seq, 'assistant/message', {
     message: { source: { kind: 'model' }, content: [{ type: 'text', text: 'fixture reply' }] },
@@ -61,9 +63,11 @@ it('pushes only new completed Bot replies and new Todos to the signed-in iPhone'
     request.on('data', data => { body += data })
     request.on('end', () => {
       const rpc = JSON.parse(body)
+      const forNewSession = rpc.payload.args.request.sessionId === rotatedSession
+        || rpc.payload.args.request.address?.sessionId === rotatedSession
       if (request.url === '/api/session/state') stateReads++
       const value = request.url === '/api/session/state' ? { cursor }
-        : { cursor, records: records.filter(row => row.event.seq <= cursor) }
+        : { cursor, records: records.filter(row => row.event.seq <= cursor && (!forNewSession || row.event.seq <= 4)) }
       response.setHeader('content-type', 'application/json')
       response.end(JSON.stringify({ type: 'server-response', rpcId: rpc.rpcId, result: { ok: true, value } }))
     })
@@ -87,6 +91,7 @@ it('pushes only new completed Bot replies and new Todos to the signed-in iPhone'
         accounts: [{
           username: user.username, userCreatedAt: user.createdAt, routeId: 'fixture-apns-route',
           mainSessionId: 'session-11111111-1111-4111-8111-111111111111',
+          currentSessionFile,
           origin: `http://127.0.0.1:${(dsh.address() as { port: number }).port}`,
           tokenEnv: 'TEST_APNS_NATIVE', toolsTokenEnv: 'TEST_APNS_TOOLS',
         }],
@@ -117,12 +122,16 @@ it('pushes only new completed Bot replies and new Todos to the signed-in iPhone'
       expect(verify('sha256', Buffer.from(`${header}.${claims}`), { key: publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(signature, 'base64url'))).toBe(true)
     }
 
+    cursor = 4
+    await writeFile(currentSessionFile, `${rotatedSession}\n`)
+    await vi.waitFor(() => expect(deliveries.map(item => item.destination).sort()).toEqual(['chat', 'chat', 'todos']), { timeout: 8000 })
+
     await post('/api/auth/logout', {}, { cookie })
     expect((await post('/api/mais-bot/ios-push', device, { cookie })).status).toBe(401)
     expect((await post('/api/native-tools/tasks', todo, tools)).status).toBe(201)
     await hub.close()
     hub = undefined
-    expect(deliveries).toHaveLength(2)
+    expect(deliveries).toHaveLength(3)
   } finally {
     await hub?.close()
     receiver.close()

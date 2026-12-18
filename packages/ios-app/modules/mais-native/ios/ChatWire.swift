@@ -120,6 +120,7 @@ struct Question: Decodable {
 }
 
 struct BotPage: Decodable {
+  let sessionId: String?
   let messages: [ChatMessage]
   let running: Bool
   let hasMore: Bool

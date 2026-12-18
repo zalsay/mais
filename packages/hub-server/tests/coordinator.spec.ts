@@ -24,6 +24,25 @@ function setup() {
 }
 
 describe('coordinator conversation', () => {
+  it('routes the next coordinator turn to the newly bound main session', async () => {
+    let boundSession = 'main-original'
+    const close = vi.fn()
+    const prompt = vi.fn<CoordinatorMain['prompt']>().mockResolvedValue(undefined)
+    const coordinator = new Coordinator({
+      worker: () => undefined,
+      mainSessionForOwner: () => boundSession,
+      openMain: async () => ({ sessionId: boundSession, prompt, close, isAlive: () => true }),
+    })
+    try {
+      await coordinator.run('alice', 'first', () => {})
+      boundSession = 'main-rotated'
+      expect(coordinator.status('alice').main).toEqual({ sessionId: boundSession, connected: false })
+      await coordinator.run('alice', 'after rotation', () => {})
+      expect(prompt.mock.calls.map(call => call[0])).toEqual(['main-original', 'main-rotated'])
+      expect(close).toHaveBeenCalledTimes(1)
+    } finally { await coordinator.close() }
+  })
+
   it('keeps the same main and remote child IDs on a follow-up', async () => {
     const { coordinator, mainIds, workerIds, newWorker, openMain } = setup()
     const events: unknown[] = []

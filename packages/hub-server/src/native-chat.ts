@@ -798,13 +798,14 @@ export function registerNativeChatRoutes(
           : Promise.resolve(undefined),
       ])
       const pending = ownerPendingSnapshot(target.owner, sessionId)
-      return shapePage(page, state.running === true, {
+      const shaped = shapePage(page, state.running === true, {
         ...pending,
         pendingQuestion: pending.pendingQuestion
           ?? visibleQuestion(target.owner, projectNativeUserQuestionsProjection(projections?.values?.userQuestions)),
         queue: projectNativeQueue(state.queue),
         goal: projectNativeGoal(projections?.values?.goal, liveGoal),
       })
+      return { sessionId, ...shaped }
     } catch {
       return unavailable(reply)
     } finally {
@@ -1386,6 +1387,7 @@ export function registerNativeChatRoutes(
             publishedQuestion = visibleQuestion(owner, bufferedQuestion) ?? snapshotPending.pendingQuestion
             emit({
               type: 'snapshot',
+              sessionId,
               ...shapePage(value, running, {
                 pendingQuestion: publishedQuestion,
                 pendingApproval: bufferedApproval ?? snapshotPending.pendingApproval,
@@ -1457,6 +1459,9 @@ export function registerNativeChatRoutes(
       socket.on('error', finish)
       socket.on('close', finish)
       heartbeat = setInterval(() => {
+        try {
+          if (runtimeFor(owner)?.sessionId !== sessionId) return finish()
+        } catch { return finish() }
         if (publishedQuestion?.taskId && !visibleQuestion(owner, publishedQuestion)) {
           resolveQuestion(publishedQuestion.eventId)
         }

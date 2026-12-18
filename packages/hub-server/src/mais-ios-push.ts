@@ -231,13 +231,13 @@ class MaisIosPush {
     try {
       const state = await client.call<{ cursor: number }>('session/state', { sessionId: runtime.sessionId }, signal)
       if (!Number.isSafeInteger(state.cursor)) return
-      const sameSession = local?.sessionId === runtime.sessionId
-      if (sameSession && state.cursor === local.cursor) return
-      if (sameSession && state.cursor > local.cursor) {
+      const previousCursor = local?.sessionId === runtime.sessionId ? local.cursor : -1
+      if (local?.sessionId === runtime.sessionId && state.cursor === previousCursor) return
+      if (local && state.cursor > previousCursor) {
         const page = await client.call<Page>('session/events', {
           address: { kind: 'session', sessionId: runtime.sessionId }, throughSeq: state.cursor, maxMessages: 32,
         }, signal)
-        for (const seq of completedReplyCursors(page, local.cursor)) {
+        for (const seq of completedReplyCursors(page, previousCursor)) {
           const id = createHash('sha256').update(`${runtime.sessionId}:${seq}`).digest('hex')
           this.enqueue(owner, id, 'chat')
         }

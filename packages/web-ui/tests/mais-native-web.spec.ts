@@ -506,6 +506,32 @@ describe('Mais native Web access', () => {
     } finally { disposePinia(pinia) }
   })
 
+  it('replaces old main Bot history when a reconnect opens a different session', async () => {
+    let sessionId = 'old-session'
+    const page = () => ({
+      sessionId, running: false, hasMore: sessionId === 'old-session',
+      messages: [{ id: 'native-3', seq: 3, time: 1, role: 'assistant', text: sessionId }],
+    })
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (!url.endsWith('/events')) return Response.json(page())
+      const body = new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: 'snapshot', ...page() })}\n`))
+      } })
+      return new Response(body, { headers: { 'content-type': 'application/x-ndjson' } })
+    }))
+    const scope = effectScope()
+    try {
+      const chat = scope.run(() => useMaisNativeChat(computed(() => 'https://mais.test/api/mais-bot/chat')))!
+      await vi.waitFor(() => expect(chat.connected.value).toBe(true))
+      expect(chat.messages.value.map(message => message.text)).toEqual(['old-session'])
+      sessionId = 'new-session'
+      chat.retryConnection()
+      await vi.waitFor(() => expect(chat.connected.value).toBe(true))
+      expect(chat.messages.value.map(message => message.text)).toEqual(['new-session'])
+      expect(chat.hasMore.value).toBe(false)
+    } finally { scope.stop() }
+  })
+
   it('loads and updates native main Bot session-model details via useMaisNativeChat', async () => {
     const initialDetails = {
       default: { provider: 'sub', model: 'deepseek-v4.1-flash', reasoningEffort: 'medium' },

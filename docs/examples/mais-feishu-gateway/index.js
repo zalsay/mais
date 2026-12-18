@@ -1,7 +1,7 @@
 // 飞书私聊入口，复用 Mais 主会话和已加入的 Bot 会话。
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { inspect } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
@@ -92,7 +92,7 @@ class Store {
 }
 
 export function apply(ctx, config = {}) {
-  const { mainSessionId, credentialsFile, stateDir, hubUrl, tokenFile } = config;
+  const { mainSessionId, currentSessionFile, credentialsFile, stateDir, hubUrl, tokenFile } = config;
   const askTimeoutMs = config.askTimeoutMs ?? 30 * 60 * 1000;
   const turnTimeoutMs = config.heartbeatHardMs ?? 60 * 60 * 1000;
   const store = new Store(stateDir);
@@ -103,6 +103,15 @@ export function apply(ctx, config = {}) {
   let credentials;
   let switches = Promise.resolve();
   const lifecycle = new AbortController();
+
+  function activeMainSession() {
+    if (!currentSessionFile) return mainSessionId;
+    let sessionId;
+    try { sessionId = readFileSync(currentSessionFile, 'utf8').trim(); }
+    catch (error) { if (error.code === 'ENOENT') return mainSessionId; throw error; }
+    if (!/^session-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(sessionId)) throw fail('CONFIG', '主会话绑定无效');
+    return sessionId;
+  }
 
   /** 依次把问题发到飞书，收齐答案后返回结构化回答。 */
   function askInFeishu(chatId, request) {
@@ -344,7 +353,7 @@ export function apply(ctx, config = {}) {
   }
 
   function onSessionEvent(session, event) {
-    if (!waiter || session?.id !== mainSessionId) return;
+    if (!waiter || session?.id !== waiter.sessionId) return;
     if (!waiter.matchedRequest) {
       const source = event?.data?.source;
       if (event?.type !== 'user/message' || source?.kind !== 'user' || source.rpcId !== waiter.requestId) return;
@@ -361,18 +370,19 @@ export function apply(ctx, config = {}) {
   }
 
   async function runTurn(chatId, text) {
+    const sessionId = activeMainSession();
     const requestId = randomUUID();
     const startedAt = Date.now();
     let timer;
     const pending = new Promise((resolve, reject) => {
-      waiter = { requestId, resolve, reject, matchedRequest: false, text: '' };
+      waiter = { sessionId, requestId, resolve, reject, matchedRequest: false, text: '' };
       timer = setTimeout(() => reject(fail('TURN_TIMEOUT', `等待回复已超过 ${humanMinutes(turnTimeoutMs)}，可用 /status 查看主会话状态。`)), turnTimeoutMs);
       timer.unref?.();
     });
     pending.catch(() => {});
     let answer;
     try {
-      await ctx.sessionController.prompt({ requestId, sessionId: mainSessionId, mode: 'queue', content: [{ type: 'text', text }] }, new AbortController().signal);
+      await ctx.sessionController.prompt({ requestId, sessionId, mode: 'queue', content: [{ type: 'text', text }] }, new AbortController().signal);
       answer = await pending;
     } finally {
       clearTimeout(timer);
@@ -388,7 +398,7 @@ export function apply(ctx, config = {}) {
       const state = botState(bot);
       return reply(chatId, bot ? `当前对话：${bot.label}\n状态：${state || '在线'}` : `当前对话：${state}`);
     }
-    const state = await ctx.sessionController.state({ sessionId: mainSessionId }, AbortSignal.timeout(5000));
+    const state = await ctx.sessionController.state({ sessionId: activeMainSession() }, AbortSignal.timeout(5000));
     const queued = (queue?.items.length ?? 0) + (state.queue?.filter(item => item.placement === 'queued').length ?? 0);
     const lines = [`当前对话：${MAIN_LABEL}`, `状态：${state.running ? '运行中' : queued || queue?.running ? '排队' : '空闲'}`];
     if (queued) lines.push(`排队：${queued} 条`);
@@ -419,7 +429,6 @@ export function apply(ctx, config = {}) {
     if (!entry) return;
     const { key, conv } = entry;
     conv.chatId = chatId;
-    conv.sessionId = mainSessionId;
     const selectedShareId = conv.selectedShareId;
     await store.save();
 
@@ -521,7 +530,7 @@ export function apply(ctx, config = {}) {
   // 飞书会话里的提问由网关接管；其它会话交回 Web 端。
   ctx.effect(() => {
     const handler = async (request, next) => {
-      if (request?.agent?.id !== mainSessionId || !waiter?.matchedRequest) return next();
+      if (!waiter?.matchedRequest || request?.agent?.id !== waiter.sessionId) return next();
       const { chatId } = credentials;
       if (pendingAsks.has(chatId)) return next();
       try {

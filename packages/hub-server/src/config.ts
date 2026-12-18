@@ -73,6 +73,7 @@ interface NativeWebConfig {
     readonly toolsTokenEnv?: string
     readonly routeId?: string
     readonly mainSessionId?: string
+    readonly currentSessionFile?: string
     readonly origin?: string
     readonly tokenEnv?: string
     readonly tokenFile?: string

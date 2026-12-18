@@ -16,6 +16,8 @@ test('configured private chat pairs one account and replies only to its prompt i
   const module = path.join(folder,'gateway.mjs');
   await writeFile(module, isolated);
   const main = 'session-7dd5e9eb-bc2d-4b2b-8ea4-f5f9f823546a';
+  const rotated = 'session-7dd5e9eb-bc2d-4b2b-8ea4-f5f9f823546b';
+  const currentSessionFile = path.join(folder, 'current-session');
   let handlers, eventListener;
   const effects = [];
   let askHandler;
@@ -65,19 +67,19 @@ test('configured private chat pairs one account and replies only to its prompt i
       create() { throw Error('must reuse main session'); },
       async prompt(request) {
         prompts.push(request);
-        const emit = event => eventListener({id:main},event);
+        const emit = event => eventListener({id:request.sessionId},event);
         emit({type:'user/message', data:{source:{kind:'user',rpcId:'unrelated'}}});
         emit({type:'assistant/message', data:{message:{content:[{type:'text',text:'private web answer'}]}}});
         emit({type:'turn/end',data:{reason:{kind:'completed'}}});
         emit({type:'user/message', data:{source:{kind:'user',rpcId:request.requestId}}});
-        const answer = await askHandler({agent:{id:main},questions:[{question:'继续吗？',options:[{label:'继续'},{label:'暂停'}]}]},()=>assert.fail('should ask in Feishu'));
+        const answer = await askHandler({agent:{id:request.sessionId},questions:[{question:'继续吗？',options:[{label:'继续'},{label:'暂停'}]}]},()=>assert.fail('should ask in Feishu'));
         assert.equal(answer.answers.length,1);
         emit({type:'assistant/message', data:{message:{content:[{type:'text',text:'feishu reply'}]}}});
         emit({type:'turn/end',data:{reason:{kind:'completed'}}});
       },
     },
   };
-  apply(ctx,{credentialsFile:path.join(folder,'credentials.json'),stateDir:path.join(folder,'state'),mainSessionId:main,hubUrl:'https://mais.example',tokenFile,remotePollMs:20});
+  apply(ctx,{credentialsFile:path.join(folder,'credentials.json'),stateDir:path.join(folder,'state'),mainSessionId:main,currentSessionFile,hubUrl:'https://mais.example',tokenFile,remotePollMs:20});
   await until(() => handlers);
   assert.deepEqual(Object.keys(handlers), ['im.message.receive_v1','application.bot.menu_v6','card.action.trigger']);
   const menu = (eventId, key = 'switch_bot', user = 'ou_owner') => handlers['application.bot.menu_v6']({
@@ -108,6 +110,12 @@ test('configured private chat pairs one account and replies only to its prompt i
   assert.equal(prompts.length,1);
   assert.equal(prompts[0].sessionId,main);
   assert(!replies.includes('private web answer'));
+  await writeFile(currentSessionFile, `${rotated}\n`);
+  send('rotated-prompt', 'continue after rotation');
+  await until(() => replies.filter(text => text.includes('继续吗')).length === 2);
+  send('rotated-answer', '1');
+  await until(() => replies.filter(text => text === '【Mais 主 Bot】\nfeishu reply').length === 2);
+  assert.equal(prompts[1].sessionId, rotated);
   menu('m1', 'switch_bot', 'ou_other');
   menu('m2', 'workspace');
   await new Promise(resolve => setTimeout(resolve, 35));
@@ -146,7 +154,7 @@ test('configured private chat pairs one account and replies only to its prompt i
   send('11', 'revoked');
   await until(() => replies.some(text => text.includes('已移除')));
   assert.equal(deliveries.length, 1);
-  assert.equal(prompts.length, 1);
+  assert.equal(prompts.length, 2);
   const persisted = JSON.parse(await readFile(path.join(folder,'state','state.json'),'utf8'));
   assert.deepEqual(persisted.users,['ou_owner']);
   assert.equal(Object.values(persisted.conversations)[0].selectedShareId, 'bot-two');

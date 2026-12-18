@@ -7,6 +7,7 @@ import type { HubServerConfig } from './config.js'
 import { DshNativeClient } from './dsh-native-client.js'
 
 const envName = z.string().regex(/^[A-Za-z_][A-Za-z_0-9]*$/)
+const sessionIdSchema = z.string().regex(/^session-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
 const schema = z.strictObject({
   proxySecretEnv: envName,
   publicOrigin: z.string(),
@@ -14,7 +15,8 @@ const schema = z.strictObject({
     username: z.string().min(1),
     userCreatedAt: z.iso.datetime(),
     routeId: z.string().regex(/^[A-Za-z0-9_-]{8,80}$/),
-    mainSessionId: z.string().regex(/^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/),
+    mainSessionId: sessionIdSchema,
+    currentSessionFile: z.string().refine(path => isAbsolute(path)).optional(),
     origin: z.string(),
     tokenEnv: envName.optional(),
     tokenFile: z.string().refine(path => isAbsolute(path)).optional(),
@@ -62,11 +64,12 @@ export function createNativeWebAccess(config: HubServerConfig, env = process.env
   const ports = new Set<string>()
   const tokens = new Set<string>([secret])
   const accounts = new Map<string, {
-    routeId: string; mainSessionId: string; origin: string; token: string
+    routeId: string; mainSessionId: string; currentSessionFile?: string; origin: string; token: string
     readToken: () => string; client: DshNativeClient
   }>()
   const routes = new Map<string, string>()
   const sessions = new Set<string>()
+  const sessionFiles = new Set<string>()
   for (const account of options.accounts) {
     const owner = nativeWebOwner(account.username, account.userCreatedAt)
     const origin = privateOrigin(account.origin)
@@ -81,13 +84,15 @@ export function createNativeWebAccess(config: HubServerConfig, env = process.env
     const token = readToken()
     if (!token || token.length < 32) throw new Error('Mais native Web account token must be at least 32 characters')
     if (accounts.has(owner) || routes.has(account.routeId) || sessions.has(account.mainSessionId)
+      || (account.currentSessionFile !== undefined && sessionFiles.has(account.currentSessionFile))
       || origins.has(origin) || ports.has(port) || tokens.has(token)) {
       throw new Error('Mais native Web requires distinct owners, routes, sessions, ports and credentials')
     }
-    accounts.set(owner, { routeId: account.routeId, mainSessionId: account.mainSessionId, origin, token, readToken,
+    accounts.set(owner, { routeId: account.routeId, mainSessionId: account.mainSessionId, currentSessionFile: account.currentSessionFile, origin, token, readToken,
       client: new DshNativeClient({ baseUrl: origin, token, loginAuthority: publicOrigin.host }),
     })
     sessions.add(account.mainSessionId)
+    if (account.currentSessionFile) sessionFiles.add(account.currentSessionFile)
     routes.set(account.routeId, owner)
     origins.add(origin)
     ports.add(port)
@@ -106,15 +111,27 @@ export function createNativeWebAccess(config: HubServerConfig, env = process.env
     account.client = new DshNativeClient({ baseUrl: account.origin, token, loginAuthority: publicOrigin.host })
     return token
   }
+  function currentSession(account: NonNullable<ReturnType<typeof accounts.get>>): string {
+    if (account.currentSessionFile) {
+      try { return sessionIdSchema.parse(readFileSync(account.currentSessionFile, 'utf8').trim()) }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    }
+    return account.mainSessionId
+  }
+  function sessionIdForOwner(owner: string) {
+    const account = accounts.get(owner)
+    return account && currentSession(account)
+  }
   return {
     owners: () => accounts.keys(),
-    sessionIdForOwner: (owner: string) => accounts.get(owner)?.mainSessionId,
+    initialSessionIdForOwner: (owner: string) => accounts.get(owner)?.mainSessionId,
+    sessionIdForOwner,
     runtime(owner: string) {
       const account = accounts.get(owner)
-      return account ? { baseUrl: account.origin, token: refresh(account), sessionId: account.mainSessionId } : undefined
+      return account ? { baseUrl: account.origin, token: refresh(account), sessionId: currentSession(account) } : undefined
     },
     sessionId(owner: string, routeId: string) {
-      return routes.get(routeId) === owner ? accounts.get(owner)?.mainSessionId : undefined
+      return routes.get(routeId) === owner ? sessionIdForOwner(owner) : undefined
     },
     path(owner: string) {
       const account = accounts.get(owner)

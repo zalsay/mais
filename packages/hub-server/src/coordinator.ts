@@ -105,17 +105,23 @@ export class Coordinator {
   start(owner: string, text: string, emit: Turn['emit'], signal?: AbortSignal, requestId: string = randomUUID()): Promise<void> {
     if (this.lifetime.signal.aborted) throw new CoordinatorError(503, '主 Agent 服务正在关闭。')
     if (this.modelChanges.has(owner)) throw new CoordinatorError(409, 'Mais Bot 正在切换模型。')
+    const boundSession = this.deps.mainSessionForOwner?.(owner)
     let conversation = this.conversations.get(owner)
     if (!conversation) {
       if (this.conversations.size >= 8) throw new CoordinatorError(503, '主 Agent 会话已达容量上限。')
       const bindings = this.deps.journal?.bindings(owner)
       conversation = {
-        mainSessionId: this.deps.mainSessionForOwner?.(owner) ?? bindings?.mainSessionId,
+        mainSessionId: boundSession ?? bindings?.mainSessionId,
         children: new Map(bindings?.children.map(child => [JSON.stringify([child.serverId, child.thread]), child.sessionId])),
         attached: new Map(), busyChildren: new Set(),
       }
     }
     if (conversation.turn) throw new CoordinatorError(409, '主 Agent 正在处理上一条消息。')
+    if (boundSession && boundSession !== conversation.mainSessionId) {
+      conversation.main?.close()
+      conversation.main = undefined
+      conversation.mainSessionId = boundSession
+    }
     if (conversation.main && !conversation.main.isAlive()) {
       if (!this.deps.journal) throw new CoordinatorError(503, '主 Agent 会话已断开，无法恢复原上下文。')
       conversation.main.close()
@@ -144,9 +150,9 @@ export class Coordinator {
 
   status(owner: string, requestId?: string): CoordinatorStatus {
     const conversation = this.conversations.get(owner)
-    const sessionId = conversation?.mainSessionId ?? this.deps.mainSessionForOwner?.(owner) ?? this.deps.journal?.bindings(owner).mainSessionId
+    const sessionId = this.deps.mainSessionForOwner?.(owner) ?? conversation?.mainSessionId ?? this.deps.journal?.bindings(owner).mainSessionId
     return {
-      ...(sessionId ? { main: { sessionId, connected: conversation?.main?.isAlive() ?? false } } : {}),
+      ...(sessionId ? { main: { sessionId, connected: conversation?.mainSessionId === sessionId && (conversation.main?.isAlive() ?? false) } } : {}),
       turns: this.deps.journal?.turns(owner, requestId) ?? [],
       activeRequestId: conversation?.turn?.requestId ?? null,
     }

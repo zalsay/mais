@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -98,6 +98,7 @@ it('admits only the matching Mais user and route, hides upstream credentials fro
   vi.stubEnv('TEST_NATIVE_ALPHA', alphaToken)
   vi.stubEnv('TEST_NATIVE_BETA', betaToken)
   const directory = await mkdtemp(join(tmpdir(), 'mais-native-web-'))
+  const currentSessionFile = join(directory, 'current-session')
   const alpha = await startNative(alphaToken, 'dsh=alpha-session')
   const beta = await startNative(betaToken, 'dsh=beta-session')
   let hub: Awaited<ReturnType<typeof startHubServer>> | undefined
@@ -109,7 +110,7 @@ it('admits only the matching Mais user and route, hides upstream credentials fro
     users.createUser({ username: 'carol', password: 'test-password', role: 'user' })
     hub = await startHubServer(resolveHubConfig({ usersFile, port: 0, nativeWeb: {
       proxySecretEnv: 'TEST_NATIVE_PROXY', publicOrigin, accounts: [
-        { username: 'alice', userCreatedAt: users.getUser('alice')!.createdAt, routeId: alphaId, mainSessionId: alphaSession, origin: alpha.origin, tokenEnv: 'TEST_NATIVE_ALPHA' },
+        { username: 'alice', userCreatedAt: users.getUser('alice')!.createdAt, routeId: alphaId, mainSessionId: alphaSession, currentSessionFile, origin: alpha.origin, tokenEnv: 'TEST_NATIVE_ALPHA' },
         { username: 'bob', userCreatedAt: users.getUser('bob')!.createdAt, routeId: betaId, mainSessionId: betaSession, origin: beta.origin, tokenEnv: 'TEST_NATIVE_BETA' },
       ],
     } }))
@@ -142,6 +143,10 @@ it('admits only the matching Mais user and route, hides upstream credentials fro
     expect(await (await session(bob, betaId)).json()).toEqual({ sessionId: betaSession })
     expect((await session(alice, betaId)).status).toBe(403)
     expect((await session('', alphaId)).status).toBe(401)
+    const rotatedSession = 'session-33333333-3333-4333-8333-333333333333'
+    await writeFile(currentSessionFile, `${rotatedSession}\n`)
+    expect(await (await session(alice, alphaId)).json()).toEqual({ sessionId: rotatedSession })
+    expect(await (await session(bob, betaId)).json()).toEqual({ sessionId: betaSession })
 
     expect((await authorize(alice, betaId)).status).toBe(403)
     expect((await authorize(bob, alphaId)).status).toBe(403)

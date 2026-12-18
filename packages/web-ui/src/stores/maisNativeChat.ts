@@ -61,6 +61,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   let retry: ReturnType<typeof setTimeout> | undefined
   let retryCount = 0
   let extendedHistory = false
+  let sessionId: string | undefined
   let unauthorized = false
 
   function stopsStream() {
@@ -102,6 +103,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     earliestSeq.value = undefined
     retryCount = 0
     extendedHistory = false
+    sessionId = undefined
     unauthorized = false
     uncertainRequest = syncNotice.value = actionNotice.value = undefined
   }
@@ -173,6 +175,15 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   }
 
   function applyPage(page: NativeChatPage, authoritative = false) {
+    if (page.sessionId && sessionId && page.sessionId !== sessionId) {
+      older?.abort()
+      older = undefined
+      loadingOlder.value = false
+      extendedHistory = false
+      durable.value = []
+      transient.value = null
+    }
+    sessionId = page.sessionId ?? sessionId
     merge(page.messages)
     loaded.value = true
     trackRunning(page.running)
@@ -274,7 +285,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     loadingOlder.value = true
     try {
       const page = await fetchNativeChat(url, AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]), cursor)
-      if (older !== controller || !isValid(url)) return false
+      if (older !== controller || !isValid(url) || (page.sessionId && page.sessionId !== sessionId)) return false
       merge(page.messages)
       extendedHistory = true
       const nextCursor = page.earliestSeq ?? page.messages[0]?.seq
