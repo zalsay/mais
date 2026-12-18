@@ -72,6 +72,10 @@ interface PendingPermission {
   readonly resolve: (res: RequestPermissionResponse) => void
 }
 
+interface PureAcpPromptOptions {
+  readonly replayOutbox?: boolean
+}
+
 /**
  * Wraps one active ACP WebSocket transport (forward-dialed or reverse-accepted)
  * with a typed ClientSideConnection and DSH extension helpers.
@@ -94,6 +98,7 @@ export class AcpNodeConnection {
   private readonly pureAcp = new PureAcpSessionStore()
   private readonly outboxPendingBySession = new Map<string, NodePendingPrompt[]>()
   private readonly outboxActiveBySession = new Map<string, NodePendingPrompt>()
+  private readonly legacyMuseQueues = new Map<string, NodePendingPrompt[]>()
   private readonly directPromptBySession = new Map<string, string>()
   private readonly events: NodeConnectionEvents
   private closed = false
@@ -346,6 +351,39 @@ export class AcpNodeConnection {
     }
     const outboxMeta = res.agentCapabilities?._meta?.[PROMPT_OUTBOX_META_KEY] as { version?: unknown } | undefined
     this.promptOutboxCapable = Boolean(outboxMeta && typeof outboxMeta === 'object' && outboxMeta.version === 1)
+  }
+
+  /**
+   * Older Muse nodes do not implement node/pendingPrompts. Hub pushes their
+   * durable outbox prompts after reconnect and uses the ACP prompt response
+   * as the completion acknowledgement.
+   */
+  resumeLegacyMusePrompts(prompts: readonly NodePendingPrompt[]): void {
+    if (this.promptOutboxCapable || this.agentInfo?.name !== 'muse-agent-acp') return
+    for (const prompt of prompts) {
+      const queue = this.legacyMuseQueues.get(prompt.sessionId) ?? []
+      if (!queue.some(item => item.promptId === prompt.promptId)) queue.push(prompt)
+      this.legacyMuseQueues.set(prompt.sessionId, queue)
+    }
+    for (const sessionId of this.legacyMuseQueues.keys()) {
+      this.startNextLegacyMusePrompt(sessionId)
+    }
+  }
+
+  private startNextLegacyMusePrompt(sessionId: string): void {
+    if (this.isTransportClosed || this.isPureAcpSessionRunning(sessionId)) return
+    const queue = this.legacyMuseQueues.get(sessionId)
+    const next = queue?.shift()
+    if (!queue || !next) {
+      this.legacyMuseQueues.delete(sessionId)
+      return
+    }
+    if (queue.length === 0) this.legacyMuseQueues.delete(sessionId)
+    void this.runPureAcpPrompt(
+      { sessionId, content: [{ type: 'text', text: next.text }] },
+      next.promptId,
+      { replayOutbox: true },
+    )
   }
 
   isPureAcpSessionRunning(sessionId: string): boolean {
@@ -667,6 +705,7 @@ export class AcpNodeConnection {
   private async runPureAcpPrompt(
     payload: Record<string, unknown>,
     rpcId: string,
+    options: PureAcpPromptOptions = {},
   ): Promise<DshRpcExtResult['result']> {
     const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'].trim() : ''
     if (!sessionId) {
@@ -682,8 +721,10 @@ export class AcpNodeConnection {
     if (this.isPureAcpSessionRunning(sessionId)) {
       return { ok: false, error: { code: 'conflict', message: '该会话上一条消息仍在等待响应，请等待完成后再发送或先停止。' } }
     }
-    const enqueuePrompt = this.promptOutboxCapable ? this.events.onEnqueuePrompt : undefined
-    const outboxPromptId = enqueuePrompt ? rpcId : undefined
+    const enqueuePrompt = !options.replayOutbox && this.promptOutboxCapable
+      ? this.events.onEnqueuePrompt
+      : undefined
+    const outboxPromptId = options.replayOutbox ? rpcId : enqueuePrompt ? rpcId : undefined
     if (outboxPromptId && enqueuePrompt) {
       const text = promptBlocks.map(block => extractAcpContentText(block)).filter(Boolean).join('\n')
       if (!text.trim()) {
@@ -712,12 +753,15 @@ export class AcpNodeConnection {
     const promptPromise = this.prompt({
       sessionId,
       prompt: promptBlocks,
-      ...(outboxPromptId ? { _meta: { [PROMPT_OUTBOX_META_KEY]: { promptId: outboxPromptId } } } : {}),
+      ...(outboxPromptId && this.promptOutboxCapable
+        ? { _meta: { [PROMPT_OUTBOX_META_KEY]: { promptId: outboxPromptId } } }
+        : {}),
     })
     this.directPromptBySession.set(sessionId, rpcId)
 
     const settledPromise = promptPromise.then(
       ({ stopReason }) => {
+        const disconnected = this.isTransportClosed
         clearDirectPrompt()
         if (this.beforePureAcpChunk.get(sessionId) === ensureTurnStarted) {
           this.beforePureAcpChunk.delete(sessionId)
@@ -731,14 +775,21 @@ export class AcpNodeConnection {
         const turnEnd = this.pureAcp.endTurn(sessionId, { kind })
         this.emitPureAcpMuxEvent(rpcId, sessionId, turnEnd.event)
         this.emitPureAcpSessionStatus(rpcId, sessionId, false)
+        if (options.replayOutbox && !disconnected) {
+          this.events.onAckPrompt?.(this.serverId, rpcId)
+        }
+        if (!disconnected && this.legacyMuseQueues.has(sessionId)) {
+          this.startNextLegacyMusePrompt(sessionId)
+        }
         return { ok: true as const }
       },
       (error: unknown) => {
+        const disconnected = this.isTransportClosed
         clearDirectPrompt()
         if (this.beforePureAcpChunk.get(sessionId) === ensureTurnStarted) {
           this.beforePureAcpChunk.delete(sessionId)
         }
-        if (outboxPromptId && !this.isTransportClosed) {
+        if (outboxPromptId && !disconnected) {
           // The node explicitly rejected the prompt (unknown session, busy,
           // etc.); clear it so a later pull does not run a rejected message.
           this.events.onAckPrompt?.(this.serverId, outboxPromptId)
@@ -757,6 +808,9 @@ export class AcpNodeConnection {
             })
           }
           this.emitPureAcpSessionStatus(rpcId, sessionId, false)
+        }
+        if (!disconnected && this.legacyMuseQueues.has(sessionId)) {
+          this.startNextLegacyMusePrompt(sessionId)
         }
         return { ok: false as const, message }
       },

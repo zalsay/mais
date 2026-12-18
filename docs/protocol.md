@@ -30,9 +30,9 @@
 ### 1.4 Prompt outbox（节点确认后清账）
 Hub 在 `initialize` 响应中检测到 `agentCapabilities._meta.maisPromptOutbox = { version: 1 }` 时启用持久 outbox：每个节点分别保存 `promptId`、`sessionId`、文本和状态（`pending` / `delivered`），仅在节点 ack 后删除。默认保存到 `<nodesFile>.prompts.json`，可用 `nodePromptOutboxFile` 或 `DSH_HUB_PROMPT_OUTBOX_FILE` 指定，文件权限 `0600`。
 
-- Hub 在 `nodes.json` 中持久化最近一次 `agentInfo` 与 outbox 能力；节点离线后，`GET /api/nodes` 仍返回 `acceptsOfflinePrompts: true`，供 Web UI 判断是否允许排队发送。
-- 对支持 outbox 的离线节点，`POST /api/nodes/:serverId/rpc` 的纯文本 `session.prompt` 会直接写入 outbox，返回 `{ rpcId, result: { ok: true, value: { accepted: true, queued: true } } }`；支持发送的 Mais Bot 共享会话也可通过 `POST /api/bot-sessions/:shareId/messages` 持久入队并返回 `202`。未声明 outbox 能力的离线节点仍返回 `503 node_offline`，`mode: "steer"` 与附件不会离线排队。
-- 离线 RPC 仅接收文本内容，图片附件需等节点上线后发送。`muse-agent-acp` 节点需升级到声明 `maisPromptOutbox`、重连后调用 `node/pendingPrompts` 并回 `node/ackPrompt` 的版本，队列才会在重连后执行。
+- Hub 在 `nodes.json` 中持久化最近一次 `agentInfo` 与 outbox 能力；Muse 类型节点（`agentInfo.name = "muse-agent-acp"`）或声明了 outbox 能力的节点离线后，`GET /api/nodes` 仍返回 `acceptsOfflinePrompts: true`，供 Web UI 判断是否允许排队发送。
+- 对上述离线节点，`POST /api/nodes/:serverId/rpc` 的纯文本 `session.prompt` 会直接写入 outbox，返回 `{ rpcId, result: { ok: true, value: { accepted: true, queued: true } } }`；支持发送的 Mais Bot 共享会话也可通过 `POST /api/bot-sessions/:shareId/messages` 持久入队并返回 `202`。非 Muse 且未声明 outbox 能力的离线节点仍返回 `503 node_offline`，`mode: "steer"` 与附件不会离线排队。
+- 离线 RPC 仅接收文本内容，图片附件需等节点上线后发送。新版 Muse 节点重连后通过 `node/pendingPrompts` 拉取并在完成后回 `node/ackPrompt`；旧版 Muse 节点不实现这两个扩展，由 Hub 在重连后通过标准 ACP `session/prompt` 逐条补发，并以 prompt 返回作为完成确认。
 - 节点在每次隧道重连并完成 `initialize` 后主动调用 `node/pendingPrompts`，拉取该节点尚未确认的提示；按 `promptId` 去重入队，处理完成后调用 `node/ackPrompt`（`{ promptId, status }`）清账。
 - Hub 在直发提示前先写入 outbox，并通过 ACP prompt 的 `_meta.maisPromptOutbox.promptId` 传递同一个 ID。节点按 `promptId` 精确去重，不再按“同会话同文本”合并。
 - 连接断开时 Hub 保留未 ack 的提示；节点重连拉取后不会重复入队，已完成但 ack 丢失的提示会再次 ack。

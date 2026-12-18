@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AgentSideConnection } from '@agentclientprotocol/sdk'
+import { AgentSideConnection, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import { createWebSocketMessageStream, sha256Hex, type HubDownlinkEvent } from '@dsh-hub/protocol'
 import { createMuseAcpAgent, startWakeControlServer, WakeQueue } from '../../muse-agent-acp/src/index.js'
 import { WebSocketServer } from 'ws'
@@ -410,4 +410,114 @@ it('queues RPC and Mais Bot messages for an offline Muse node and delivers them 
   const botPromptId = getHub().registry.pendingPrompts('muse-1')[0]!.promptId
   expect(queue.resolve(sharedSessionId!, { text: 'bot handled', state: 'completed' }, botPromptId)).toBe(true)
   await vi.waitFor(() => expect(getHub().registry.pendingPrompts('muse-1')).toEqual([]))
+})
+
+it('pushes queued prompts to a legacy Muse node after reconnect without node/pendingPrompts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-legacy-muse-'))
+  cleanups.push(async () => { rmSync(dir, { recursive: true, force: true }) })
+  const sessionId = 'legacy-session'
+  const received: string[] = []
+  let wss: WebSocketServer | undefined
+
+  const startNode = async (port: number): Promise<WebSocketServer> => {
+    const server = new WebSocketServer({ host: '127.0.0.1', port })
+    server.on('connection', socket => new AgentSideConnection(() => ({
+      initialize: async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentInfo: { name: 'muse-agent-acp', version: '0.0.1' },
+        agentCapabilities: { loadSession: true },
+      }),
+      authenticate: async () => ({}),
+      newSession: async () => ({ sessionId }),
+      listSessions: async () => ({
+        sessions: [{ sessionId, cwd: '/', title: 'Legacy Muse' }],
+      }),
+      loadSession: async () => ({}),
+      prompt: async ({ prompt }) => {
+        const text = prompt.find(block => block.type === 'text')?.text ?? ''
+        received.push(text)
+        return { stopReason: 'end_turn' }
+      },
+      cancel: async () => {},
+    }), createWebSocketMessageStream(socket)))
+    await new Promise<void>((resolve, reject) => {
+      server.once('listening', resolve)
+      server.once('error', reject)
+    })
+    return server
+  }
+  const stopNode = async (): Promise<void> => {
+    const server = wss
+    wss = undefined
+    if (!server) return
+    for (const socket of server.clients) socket.terminate()
+    await new Promise<void>((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve())
+    })
+  }
+
+  wss = await startNode(0)
+  const nodePort = (wss.address() as { port: number }).port
+  const config = resolveHubConfig({
+    host: '127.0.0.1',
+    port: 0,
+    reconnectMinMs: 100,
+    reconnectMaxMs: 200,
+    webTokens: [{ id: 'web', token: 'web-secret' }],
+    nodesFile: join(dir, 'nodes.json'),
+    nodePromptOutboxFile: join(dir, 'prompts.json'),
+    staticNodes: [{
+      serverId: 'legacy-muse',
+      displayName: 'Muse-竹子',
+      url: `ws://127.0.0.1:${nodePort}`,
+      token: '',
+    }],
+  })
+  let hub = await startHubServer(config)
+  cleanups.push(() => hub.close())
+  cleanups.push(stopNode)
+  await vi.waitFor(() => expect(hub.registry.getNodeInfo('legacy-muse')?.agentInfo?.name).toBe('muse-agent-acp'))
+
+  await stopNode()
+  await vi.waitFor(() => expect(hub.registry.getConnection('legacy-muse')).toBeUndefined())
+  await hub.close()
+  hub = await startHubServer(config)
+  await vi.waitFor(() => expect(hub.registry.getNodeInfo('legacy-muse')?.status).not.toBe('online'))
+  expect(hub.registry.getNodeInfo('legacy-muse')).toMatchObject({
+    agentInfo: { name: 'muse-agent-acp' },
+    acceptsOfflinePrompts: true,
+  })
+
+  const callRpc = async (method: string, payload: unknown, rpcId?: string) => {
+    const res = await fetch(`${hub.url}/api/nodes/legacy-muse/rpc`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer web-secret',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ method, payload, ...(rpcId ? { rpcId } : {}) }),
+    })
+    return { status: res.status, body: await res.json() }
+  }
+
+  const first = await callRpc('session.prompt', {
+    sessionId,
+    mode: 'queue',
+    content: [{ type: 'text', text: 'legacy queued one' }],
+  }, 'legacy-prompt-1')
+  const second = await callRpc('session.prompt', {
+    sessionId,
+    mode: 'queue',
+    content: [{ type: 'text', text: 'legacy queued two' }],
+  }, 'legacy-prompt-2')
+  expect(first.status).toBe(200)
+  expect(second.status).toBe(200)
+  expect(hub.registry.pendingPrompts('legacy-muse').map(item => item.text)).toEqual([
+    'legacy queued one',
+    'legacy queued two',
+  ])
+
+  wss = await startNode(nodePort)
+  await vi.waitFor(() => expect(received).toEqual(['legacy queued one', 'legacy queued two']))
+  await vi.waitFor(() => expect(hub.registry.pendingPrompts('legacy-muse')).toEqual([]))
 })

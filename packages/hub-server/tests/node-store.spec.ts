@@ -99,7 +99,7 @@ describe('@dsh-hub/hub-server NodeStore & persistence', () => {
     await reg3.closeAll()
   })
 
-  it('restores agent metadata and enables offline prompts only for advertised outbox support', async () => {
+  it('restores agent metadata and enables offline prompts for Muse nodes and advertised outbox support', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-hub-agent-state-'))
     tempDirs.push(dir)
     const nodesFile = join(dir, 'nodes.json')
@@ -116,6 +116,10 @@ describe('@dsh-hub/hub-server NodeStore & persistence', () => {
           agentInfo: { name: 'muse-agent-acp', version: '0.9.0' },
           promptOutbox: false,
         },
+        'dsh-old': {
+          agentInfo: { name: 'dsh-plugin-acp', version: '0.0.3' },
+          promptOutbox: false,
+        },
       },
     }), 'utf8')
     const cfg = resolveHubConfig({
@@ -125,6 +129,7 @@ describe('@dsh-hub/hub-server NodeStore & persistence', () => {
       staticNodes: [
         { serverId: 'muse-new', url: 'ws://127.0.0.1:1/acp', token: '' },
         { serverId: 'muse-old', url: 'ws://127.0.0.1:2/acp', token: '' },
+        { serverId: 'dsh-old', url: 'ws://127.0.0.1:3/acp', token: '' },
       ],
     })
     const registry = new NodeRegistry(cfg)
@@ -134,8 +139,13 @@ describe('@dsh-hub/hub-server NodeStore & persistence', () => {
       acceptsOfflinePrompts: true,
     })
     expect(registry.supportsOfflinePrompts('muse-new')).toBe(true)
-    expect(registry.getNodeInfo('muse-old')?.acceptsOfflinePrompts).toBeUndefined()
-    expect(registry.supportsOfflinePrompts('muse-old')).toBe(false)
+    expect(registry.getNodeInfo('muse-old')).toMatchObject({
+      agentInfo: { name: 'muse-agent-acp', version: '0.9.0' },
+      acceptsOfflinePrompts: true,
+    })
+    expect(registry.supportsOfflinePrompts('muse-old')).toBe(true)
+    expect(registry.getNodeInfo('dsh-old')?.acceptsOfflinePrompts).toBeUndefined()
+    expect(registry.supportsOfflinePrompts('dsh-old')).toBe(false)
     await registry.closeAll()
   })
 })

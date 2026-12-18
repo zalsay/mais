@@ -206,7 +206,8 @@ export class NodeRegistry {
     const promptOutbox = entry.connection
       ? entry.connection.promptOutboxCapable
       : entry.promptOutboxCapable
-    return promptOutbox === true
+    const agentInfo = entry.connection?.agentInfo ?? entry.agentInfo
+    return promptOutbox === true || agentInfo?.name === 'muse-agent-acp'
   }
 
   private toNodeInfo(entry: ManagedNodeEntry): HubNodeInfo {
@@ -661,6 +662,9 @@ export class NodeRegistry {
     entry.lastError = undefined
     entry.lastSeenAt = Date.now()
     this.emitNodeStatus(entry)
+    if (conn.agentInfo?.name === 'muse-agent-acp' && !conn.promptOutboxCapable) {
+      conn.resumeLegacyMusePrompts(this.promptOutbox.pending(entry.serverId))
+    }
   }
 
   updateNode(
