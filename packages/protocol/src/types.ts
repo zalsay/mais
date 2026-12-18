@@ -286,3 +286,16 @@ export interface CoordinatorUsage {
   readonly turns: Partial<Record<CoordinatorExecutionStatus, number>>
   readonly remoteRuns: Partial<Record<CoordinatorExecutionStatus, number>>
 }
+
+export interface NodePendingPrompt {
+  readonly promptId: string
+  readonly sessionId: string
+  readonly text: string
+}
+
+export type NodePromptStatus = 'completed' | 'cancelled' | 'failed'
+
+export interface NodePromptAck {
+  readonly promptId: string
+  readonly status: NodePromptStatus
+}

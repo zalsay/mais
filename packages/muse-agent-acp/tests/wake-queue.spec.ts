@@ -44,6 +44,26 @@ describe('WakeQueue', () => {
     ])
     expect(queue.sessionIds()).toEqual(['s1'])
   })
+
+  it('deduplicates by promptId and runs same-session prompts in order', async () => {
+    const queue = new WakeQueue(1000)
+    const first = queue.enqueue('s1', 'same text', undefined, 'p1')
+    const duplicate = queue.enqueue('s1', 'same text', undefined, 'p1')
+    const second = queue.enqueue('s1', 'same text', undefined, 'p2')
+    expect(queue.size).toBe(2)
+    expect(queue.listPending(0).map(item => item.id)).toEqual(['p1'])
+
+    expect(queue.resolve('s1', { text: 'one', state: 'completed' }, 'p1')).toBe(true)
+    await expect(first).resolves.toEqual({ text: 'one', state: 'completed' })
+    await expect(duplicate).resolves.toEqual({ text: 'one', state: 'completed' })
+    expect(queue.listPending(1000).map(item => item.id)).toEqual(['p2'])
+
+    expect(queue.resolve('s1', { text: 'two', state: 'completed' }, 'p2')).toBe(true)
+    await expect(second).resolves.toEqual({ text: 'two', state: 'completed' })
+    expect(queue.completedStatus('p1')).toBe('completed')
+    expect(queue.completedStatus('p2')).toBe('completed')
+  })
+
   it('persists pending prompts and transcripts across restarts', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'wake-queue-'))
     const stateFile = join(dir, 'state.json')

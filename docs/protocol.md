@@ -27,6 +27,13 @@
 - `_dsh/export.read`（extMethod）：跨隧道读取 `session.export` ZIP 归档。
 - `_dsh/mux.frame` / `_dsh/host.frame`（extNotification）：实时无损推送 `MuxFrame` 与 `HostFrame`。
 
+### 1.4 Prompt outbox（节点确认后清账）
+Hub 在 `initialize` 响应中检测到 `agentCapabilities._meta.maisPromptOutbox = { version: 1 }` 时启用持久 outbox：每个节点分别保存 `promptId`、`sessionId`、文本和状态（`pending` / `delivered`），仅在节点 ack 后删除。默认保存到 `<nodesFile>.prompts.json`，可用 `nodePromptOutboxFile` 或 `DSH_HUB_PROMPT_OUTBOX_FILE` 指定，文件权限 `0600`。
+
+- 节点在每次隧道重连并完成 `initialize` 后主动调用 `node/pendingPrompts`，拉取该节点尚未确认的提示；按 `promptId` 去重入队，处理完成后调用 `node/ackPrompt`（`{ promptId, status }`）清账。
+- Hub 在直发提示前先写入 outbox，并通过 ACP prompt 的 `_meta.maisPromptOutbox.promptId` 传递同一个 ID。节点按 `promptId` 精确去重，不再按“同会话同文本”合并。
+- 连接断开时 Hub 保留未 ack 的提示；节点重连拉取后不会重复入队，已完成但 ack 丢失的提示会再次 ack。
+
 ---
 
 ## 2. Hub <-> 统一 Web UI 接口契约

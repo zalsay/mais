@@ -1,4 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { AgentSideConnection } from '@agentclientprotocol/sdk'
 import { createWebSocketMessageStream, type HubDownlinkEvent } from '@dsh-hub/protocol'
 import { createMuseAcpAgent, startWakeControlServer, WakeQueue } from '../../muse-agent-acp/src/index.js'
@@ -12,7 +15,7 @@ afterEach(async () => {
   for (const stop of cleanups.splice(0).reverse()) await stop()
 })
 
-async function setupMuseHub() {
+async function setupMuseHub(options: { nodePromptOutboxFile?: string } = {}) {
   const queue = new WakeQueue()
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   cleanups.push(() => new Promise<void>(resolve => {
@@ -28,8 +31,11 @@ async function setupMuseHub() {
   const config = resolveHubConfig({
     host: '127.0.0.1',
     port: 0,
+    reconnectMinMs: 200,
+    reconnectMaxMs: 500,
     webTokens: [{ id: 'web', token: 'web-secret' }],
     staticNodes: [{ serverId: 'muse-1', displayName: 'Muse-1', url: `ws://127.0.0.1:${address.port}`, token: '' }],
+    ...(options.nodePromptOutboxFile ? { nodePromptOutboxFile: options.nodePromptOutboxFile } : {}),
   })
   let hub = await startHubServer(config)
   cleanups.push(() => hub.close())
@@ -40,14 +46,14 @@ async function setupMuseHub() {
   const unsub = hub.registry.subscribe(event => events.push(event))
   cleanups.push(async () => unsub())
 
-  const callRpc = async <T = unknown>(method: string, payload: unknown = {}) => {
+  const callRpc = async <T = unknown>(method: string, payload: unknown = {}, rpcId?: string) => {
     const res = await fetch(`${hub.url}/api/nodes/muse-1/rpc`, {
       method: 'POST',
       headers: {
         authorization: 'Bearer web-secret',
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ method, payload }),
+      body: JSON.stringify({ method, payload, ...(rpcId ? { rpcId } : {}) }),
     })
     return { status: res.status, body: await res.json() as { rpcId: string; result: { ok: boolean; value?: T; error?: { code: string; message: string } } } }
   }
@@ -57,7 +63,7 @@ async function setupMuseHub() {
     hub = await startHubServer(config)
     await vi.waitFor(() => expect(hub.registry.getConnection('muse-1')?.isDshNode).toBe(false))
   }
-  return { queue, events, callRpc, restartHub }
+  return { queue, events, callRpc, restartHub, getHub: () => hub }
 }
 
 it('handles session creation, directory fallback, prompt delivery, streaming replies, and history for a Muse pure ACP node', async () => {
@@ -218,4 +224,65 @@ it('streams multiple Muse messages without ending the turn, preserves them after
   expect((await reply('旧客户端的单条回复')).status).toBe(200)
   await vi.waitFor(async () => expect((await history()).map(output => output.text)).toEqual(['收到了', progress, '结果已完成', '旧客户端的单条回复']))
   expect(second).not.toBe(first)
+})
+
+it('retains a dispatched prompt in the Hub outbox until the node acknowledges completion', async () => {
+  const { queue, callRpc, getHub } = await setupMuseHub()
+  const { body } = await callRpc<{ sessionId: string }>('session.create', { cwd: '/' })
+  const sessionId = body.result.value!.sessionId
+
+  const sent = await callRpc('session.prompt', {
+    sessionId,
+    mode: 'queue',
+    content: [{ type: 'text', text: 'hold until ack' }],
+  }, 'prompt-1')
+  expect(sent.body.result.ok).toBe(true)
+  await vi.waitFor(() => expect(queue.listPending().map(item => item.id)).toEqual(['prompt-1']))
+  expect(getHub().registry.pendingPrompts('muse-1').map(item => item.promptId)).toEqual(['prompt-1'])
+
+  expect(queue.resolve(sessionId, { text: 'done', state: 'completed' }, 'prompt-1')).toBe(true)
+  await vi.waitFor(() => expect(getHub().registry.pendingPrompts('muse-1')).toEqual([]))
+})
+
+it('recovers an in-flight prompt after a tunnel drop without enqueuing it twice', async () => {
+  const { queue, callRpc, getHub } = await setupMuseHub()
+  const { body } = await callRpc<{ sessionId: string }>('session.create', { cwd: '/' })
+  const sessionId = body.result.value!.sessionId
+
+  await callRpc('session.prompt', {
+    sessionId,
+    mode: 'queue',
+    content: [{ type: 'text', text: 'survive the drop' }],
+  }, 'prompt-drop')
+  await vi.waitFor(() => expect(queue.listPending().map(item => item.id)).toEqual(['prompt-drop']))
+  expect(getHub().registry.pendingPrompts('muse-1').map(item => item.promptId)).toEqual(['prompt-drop'])
+
+  const previous = getHub().registry.getConnection('muse-1')
+  previous?.close('simulated tunnel drop')
+  await vi.waitFor(() => {
+    const current = getHub().registry.getConnection('muse-1')
+    expect(current).toBeDefined()
+    expect(current).not.toBe(previous)
+  })
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(queue.size).toBe(1)
+
+  expect(queue.resolve(sessionId, { text: 'finished after drop', state: 'completed' }, 'prompt-drop')).toBe(true)
+  await vi.waitFor(() => expect(getHub().registry.pendingPrompts('muse-1')).toEqual([]))
+})
+
+it('reloads unacknowledged prompts from disk and delivers them after a Hub restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-prompt-outbox-'))
+  const outboxFile = join(dir, 'prompts.json')
+  cleanups.push(async () => { rmSync(dir, { recursive: true, force: true }) })
+  const { queue, callRpc, restartHub, getHub } = await setupMuseHub({ nodePromptOutboxFile: outboxFile })
+  const { body } = await callRpc<{ sessionId: string }>('session.create', { cwd: '/' })
+  const sessionId = body.result.value!.sessionId
+
+  getHub().registry.enqueuePrompt('muse-1', sessionId, 'queued before restart', 'prompt-restart')
+  await restartHub()
+
+  await vi.waitFor(() => expect(queue.listPending().map(item => item.id)).toEqual(['prompt-restart']))
+  expect(queue.resolve(sessionId, { text: 'delivered after restart', state: 'completed' }, 'prompt-restart')).toBe(true)
+  await vi.waitFor(() => expect(getHub().registry.pendingPrompts('muse-1')).toEqual([]))
 })

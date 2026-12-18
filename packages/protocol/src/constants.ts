@@ -1,5 +1,10 @@
 export const DSH_PROTOCOL_VERSION = 1 as const
 export const DSH_META_KEY = 'dsh' as const
+export const PROMPT_OUTBOX_META_KEY = 'maisPromptOutbox' as const
+export const PROMPT_OUTBOX_METHODS = {
+  pending: 'node/pendingPrompts',
+  ack: 'node/ackPrompt',
+} as const
 
 export const DSH_EXT_METHODS = {
   rpc: '_dsh/rpc',

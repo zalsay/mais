@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import type { NodePromptStatus } from '@dsh-hub/protocol'
 
 /**
  * Local wake queue: the execution backend of the Muse ACP node now that the
@@ -31,9 +32,11 @@ export interface WakeItem {
 interface PendingEntry extends WakeItem {
   deliveredAt?: number
   requiresTaskId?: boolean
-  readonly onReply?: (reply: WakeReply) => void
-  readonly resolve: (resolution: WakeResolution) => void
-  readonly reject: (error: Error) => void
+  onReply?: (reply: WakeReply) => void
+  readonly waiters: Array<{
+    resolve: (resolution: WakeResolution) => void
+    reject: (error: Error) => void
+  }>
 }
 
 export interface WakeReply {
@@ -62,12 +65,16 @@ interface PersistedState {
   readonly transcripts: Array<[string, TranscriptEntry[]]>
   readonly proactiveSessionId?: string
   readonly proactiveAcked?: number
+  readonly completed?: Array<[string, NodePromptStatus]>
 }
+
+const MAX_COMPLETED_IDS = 200
 
 export class WakeQueue {
   private readonly visibilityMs: number
   private readonly stateFile?: string
   private readonly entries = new Map<string, PendingEntry>()
+  private readonly completed = new Map<string, NodePromptStatus>()
   private readonly transcripts = new Map<string, TranscriptEntry[]>()
   /**
    * Replies for prompts restored from disk (their ACP connection died with
@@ -102,14 +109,18 @@ export class WakeQueue {
       for (const [sessionId, entries] of parsed.transcripts ?? []) {
         this.transcripts.set(sessionId, [...entries])
       }
+      for (const [id, status] of parsed.completed ?? []) {
+        if (typeof id === 'string' && (status === 'completed' || status === 'cancelled' || status === 'failed')) {
+          this.completed.set(id, status)
+        }
+      }
       for (const entry of parsed.entries ?? []) {
-        this.entries.set(entry.sessionId, {
+        this.entries.set(entry.id, {
           ...entry,
           // No ACP promise survives a restart: replies go to the detached
           // sink instead, and the item is immediately pending again.
           onReply: (reply) => this.detachedReplySink?.(entry.sessionId, reply),
-          resolve: () => {},
-          reject: () => {},
+          waiters: [],
         })
       }
     } catch {
@@ -131,6 +142,7 @@ export class WakeQueue {
         transcripts: [...this.transcripts.entries()],
         proactiveSessionId: this.proactiveSessionId,
         proactiveAcked: this.proactiveAcked,
+        completed: [...this.completed.entries()],
       }
       const tmp = `${this.stateFile}.tmp`
       writeFileSync(tmp, JSON.stringify(state))
@@ -194,18 +206,44 @@ export class WakeQueue {
     this.save()
   }
 
-  /** Enqueue a prompt; the returned promise settles when the agent resolves it. */
-  enqueue(sessionId: string, text: string, onReply?: (reply: WakeReply) => void): Promise<WakeResolution> {
+  /**
+   * Enqueue a prompt; the returned promise settles when the agent resolves it.
+   * When `promptId` is supplied, repeated delivery of the same id joins the
+   * existing entry instead of enqueuing a duplicate.
+   */
+  enqueue(
+    sessionId: string,
+    text: string,
+    onReply?: (reply: WakeReply) => void,
+    promptId?: string,
+  ): Promise<WakeResolution> {
+    const id = promptId ?? randomUUID()
+    const existing = this.entries.get(id)
+    if (existing) {
+      if (existing.sessionId !== sessionId) {
+        return Promise.reject(new Error(`Prompt ${id} belongs to another session`))
+      }
+      if (existing.text !== text) {
+        return Promise.reject(new Error(`Prompt ${id} already exists with different text`))
+      }
+      if (onReply && !existing.onReply) existing.onReply = onReply
+      return new Promise<WakeResolution>((resolve, reject) => {
+        existing.waiters.push({ resolve, reject })
+      })
+    }
+    const completed = this.completed.get(id)
+    if (completed) {
+      return Promise.resolve({ text: '', state: completed === 'failed' ? 'failed' : 'completed' })
+    }
     this.appendTranscript(sessionId, { role: 'user', text })
     return new Promise<WakeResolution>((resolve, reject) => {
-      this.entries.set(sessionId, {
-        id: randomUUID(),
+      this.entries.set(id, {
+        id,
         sessionId,
         text,
         enqueuedAt: Date.now(),
         onReply,
-        resolve,
-        reject,
+        waiters: [{ resolve, reject }],
       })
     })
   }
@@ -217,7 +255,10 @@ export class WakeQueue {
    */
   listPending(now = Date.now()): WakeItem[] {
     const ready: WakeItem[] = []
+    const seenSessions = new Set<string>()
     for (const entry of this.entries.values()) {
+      if (seenSessions.has(entry.sessionId)) continue
+      seenSessions.add(entry.sessionId)
       if (entry.deliveredAt === undefined || now - entry.deliveredAt >= this.visibilityMs) {
         entry.deliveredAt = now
         ready.push({
@@ -234,8 +275,8 @@ export class WakeQueue {
 
   /** Deliver one reply without settling the owning prompt. */
   publish(sessionId: string, taskId: string, text: string): boolean {
-    const entry = this.entries.get(sessionId)
-    if (!entry || entry.id !== taskId) return false
+    const entry = this.entries.get(taskId)
+    if (!entry || entry.sessionId !== sessionId) return false
     entry.requiresTaskId = true
     this.recordReply(entry, text, true)
     return true
@@ -243,12 +284,14 @@ export class WakeQueue {
 
   /** Settle the current prompt. ID-less callers are kept for legacy single replies. */
   resolve(sessionId: string, resolution: WakeResolution, taskId?: string): boolean {
-    const entry = this.entries.get(sessionId)
-    if (!entry || (taskId === undefined ? entry.requiresTaskId : entry.id !== taskId)) return false
-    this.entries.delete(sessionId)
+    const entry = taskId !== undefined ? this.entries.get(taskId) : this.oldestForSession(sessionId)
+    if (!entry || entry.sessionId !== sessionId) return false
+    if (taskId === undefined && entry.requiresTaskId) return false
+    this.entries.delete(entry.id)
+    this.markCompleted(entry.id, resolution.state === 'failed' ? 'failed' : 'completed')
     this.recordReply(entry, resolution.text, resolution.state !== 'failed')
     this.save()
-    entry.resolve(resolution)
+    for (const waiter of entry.waiters) waiter.resolve(resolution)
     return true
   }
 
@@ -260,13 +303,35 @@ export class WakeQueue {
   }
 
   /** Drop a pending prompt (ACP cancel / prompt timeout). Returns false if none was pending. */
-  cancel(sessionId: string): boolean {
-    const entry = this.entries.get(sessionId)
-    if (!entry) return false
-    this.entries.delete(sessionId)
+  cancel(sessionId: string, taskId?: string): boolean {
+    const entry = taskId !== undefined ? this.entries.get(taskId) : this.oldestForSession(sessionId)
+    if (!entry || entry.sessionId !== sessionId) return false
+    this.entries.delete(entry.id)
+    this.markCompleted(entry.id, 'cancelled')
     this.save()
-    entry.reject(new Error('cancelled'))
+    for (const waiter of entry.waiters) waiter.reject(new Error('cancelled'))
     return true
+  }
+
+  completedStatus(promptId: string): NodePromptStatus | undefined {
+    return this.completed.get(promptId)
+  }
+
+  private oldestForSession(sessionId: string): PendingEntry | undefined {
+    for (const entry of this.entries.values()) {
+      if (entry.sessionId === sessionId) return entry
+    }
+    return undefined
+  }
+
+  private markCompleted(id: string, status: NodePromptStatus): void {
+    this.completed.delete(id)
+    this.completed.set(id, status)
+    while (this.completed.size > MAX_COMPLETED_IDS) {
+      const oldest = this.completed.keys().next().value
+      if (oldest === undefined) break
+      this.completed.delete(oldest)
+    }
   }
 
   get size(): number {

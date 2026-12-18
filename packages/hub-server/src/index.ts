@@ -8,6 +8,7 @@ export * from './node-store.js'
 export * from './user-store.js'
 export * from './node-connection.js'
 export * from './node-registry.js'
+export * from './node-prompt-outbox.js'
 export * from './app.js'
 
 export async function startHubServer(config: HubServerConfig = loadHubConfigFromEnv()): Promise<{

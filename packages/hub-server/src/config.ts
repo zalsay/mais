@@ -112,6 +112,8 @@ export interface HubServerConfig {
   readonly botDispatchLedgerFile?: string
   /** Optional JSON file path for persisting dynamically added/removed forward and trusted nodes. */
   readonly nodesFile?: string
+  /** Optional JSON file path for the durable per-node prompt outbox. */
+  readonly nodePromptOutboxFile?: string
   /** Optional YAML file path for user accounts & passwords (`users.yaml`). */
   readonly usersFile?: string
   /** Optional JSON file path for persistent login sessions. Defaults beside usersFile. */
@@ -142,6 +144,7 @@ export interface RawHubConfigFile {
   botSessionAccess?: BotSessionAccess[]
   botDispatchLedgerFile?: string
   nodesFile?: string
+  nodePromptOutboxFile?: string
   usersFile?: string
   authSessionsFile?: string
   apiKeysFile?: string
@@ -192,6 +195,7 @@ export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
     botSessionAccess: raw.botSessionAccess ?? [],
     botDispatchLedgerFile: raw.botDispatchLedgerFile,
     nodesFile: raw.nodesFile,
+    nodePromptOutboxFile: raw.nodePromptOutboxFile,
     usersFile,
     authSessionsFile,
     apiKeysFile: raw.apiKeysFile,
@@ -214,6 +218,7 @@ export function loadHubConfigFromEnv(configPath?: string): HubServerConfig {
     host: process.env['DSH_HUB_HOST'] ?? fileRaw.host,
     port: process.env['DSH_HUB_PORT'] ? Number(process.env['DSH_HUB_PORT']) : fileRaw.port,
     nodesFile: process.env['DSH_HUB_NODES_FILE'] ?? fileRaw.nodesFile ?? './data/nodes.json',
+    nodePromptOutboxFile: process.env['DSH_HUB_PROMPT_OUTBOX_FILE'] ?? fileRaw.nodePromptOutboxFile,
     usersFile: process.env['DSH_HUB_USERS_FILE'] ?? fileRaw.usersFile ?? './data/users.yaml',
     authSessionsFile: process.env['DSH_HUB_AUTH_SESSIONS_FILE'] ?? fileRaw.authSessionsFile,
     apiKeysFile: process.env['DSH_HUB_API_KEYS_FILE'] ?? fileRaw.apiKeysFile ?? './data/api-keys.yaml',

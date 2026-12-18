@@ -29,6 +29,13 @@ import {
   type SessionNotification,
   type StopReason,
 } from '@agentclientprotocol/sdk'
+import {
+  PROMPT_OUTBOX_META_KEY,
+  PROMPT_OUTBOX_METHODS,
+  type NodePromptAck,
+  type NodePendingPrompt,
+  type NodePromptStatus,
+} from '@dsh-hub/protocol'
 import type { WakeQueue } from './wake-queue.js'
 import { museNodeVersion } from './version.js'
 
@@ -55,6 +62,10 @@ interface SessionRecord {
 }
 
 interface InflightPrompt {
+  readonly id: string
+  /** Hub outbox prompt id; only prompts delivered by the Hub are acknowledged. */
+  readonly promptId?: string
+  readonly sessionId: string
   readonly text: string
   cancelRequested: boolean
   readonly waiters: Array<{
@@ -114,6 +125,7 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
   const promptTimeoutMs = deps.promptTimeoutMs ?? 30 * 60 * 1000
   const sessions = new Map<string, SessionRecord>()
   const inflight = new Map<string, InflightPrompt>()
+  const sessionPrompts = new Map<string, string[]>()
 
   // The connection replies are currently emitted on. Replaced on every new
   // connection; cleared when it closes. Replies ready while no connection
@@ -182,6 +194,48 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
     return record
   }
 
+  const addInflight = (entry: InflightPrompt): void => {
+    inflight.set(entry.id, entry)
+    const list = sessionPrompts.get(entry.sessionId) ?? []
+    list.push(entry.id)
+    sessionPrompts.set(entry.sessionId, list)
+  }
+
+  const removeInflight = (entry: InflightPrompt): void => {
+    if (inflight.get(entry.id) === entry) inflight.delete(entry.id)
+    const list = sessionPrompts.get(entry.sessionId)
+    if (!list) return
+    const index = list.indexOf(entry.id)
+    if (index >= 0) list.splice(index, 1)
+    if (list.length === 0) sessionPrompts.delete(entry.sessionId)
+  }
+
+  const settleEntry = (entry: InflightPrompt, reason: StopReason): void => {
+    if (inflight.get(entry.id) !== entry) return
+    removeInflight(entry)
+    for (const waiter of entry.waiters) waiter.resolve(reason)
+  }
+
+  const rejectEntry = (entry: InflightPrompt, error: Error): void => {
+    if (inflight.get(entry.id) !== entry) return
+    removeInflight(entry)
+    for (const waiter of entry.waiters) waiter.reject(error)
+  }
+
+  const sendAck = async (
+    conn: AgentSideConnection | null,
+    promptId: string | undefined,
+    status: NodePromptStatus,
+  ): Promise<void> => {
+    if (!conn || !promptId) return
+    try {
+      const ack: NodePromptAck = { promptId, status }
+      await conn.request<{ ok?: boolean }, NodePromptAck>(PROMPT_OUTBOX_METHODS.ack, ack)
+    } catch {
+      // The Hub retains the prompt; the next pull re-acknowledges it.
+    }
+  }
+
   // Restore the session directory once from the transcripts loaded by the queue.
   for (const sessionId of deps.queue.sessionIds()) {
     const record = ensureSession(sessionId)
@@ -240,61 +294,119 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
       })
     })
 
-    const settleInflight = (sessionId: string, reason: StopReason): void => {
-      const entry = inflight.get(sessionId)
-      if (!entry) return
-      inflight.delete(sessionId)
-      for (const waiter of entry.waiters) waiter.resolve(reason)
-    }
-
-    const rejectInflight = (sessionId: string, error: Error): void => {
-      const entry = inflight.get(sessionId)
-      if (!entry) return
-      inflight.delete(sessionId)
-      for (const waiter of entry.waiters) waiter.reject(error)
-    }
-
-    const runPrompt = async (sessionId: string, text: string): Promise<void> => {
-      const entry = inflight.get(sessionId)
-      if (!entry) return
-      const isActive = () => inflight.get(sessionId) === entry && !entry.cancelRequested
+    const runPrompt = async (entry: InflightPrompt): Promise<void> => {
+      const isActive = () => inflight.get(entry.id) === entry && !entry.cancelRequested
+      let status: NodePromptStatus = 'completed'
       const timeout = setTimeout(() => {
         if (!isActive()) return
-        deps.queue.cancel(sessionId)
-        rejectInflight(
-          sessionId,
+        status = 'failed'
+        deps.queue.cancel(entry.sessionId, entry.id)
+        rejectEntry(
+          entry,
           RequestError.internalError(undefined, `Muse prompt did not settle within ${promptTimeoutMs}ms`),
         )
       }, promptTimeoutMs)
       try {
         let outbound = Promise.resolve()
-        const resolution = await deps.queue.enqueue(sessionId, text, reply => {
+        const resolutionPromise = deps.queue.enqueue(entry.sessionId, entry.text, reply => {
           // HTTP calls may overlap; finish all accepted replies before end_turn.
           outbound = outbound
-            .then(() => emitReply(sessionId, reply.text, reply.messageId, isActive))
+            .then(() => emitReply(entry.sessionId, reply.text, reply.messageId, isActive))
             .catch(() => undefined)
-        })
+        }, entry.id)
+        const record = sessions.get(entry.sessionId)
+        if (record) {
+          if (!record.title) {
+            record.title = entry.text.replace(/\s+/g, ' ').trim().slice(0, 60) || null
+            if (record.title) {
+              await liveConn?.sessionUpdate({
+                sessionId: entry.sessionId,
+                update: { sessionUpdate: 'session_info_update', title: record.title },
+              }).catch(() => undefined)
+            }
+          }
+          record.updatedAt = Date.now()
+        }
+        const resolution = await resolutionPromise
         await outbound
         if (!isActive()) return
         if (resolution.state === 'failed') {
-          rejectInflight(
-            sessionId,
+          status = 'failed'
+          rejectEntry(
+            entry,
             RequestError.internalError(undefined, resolution.text || 'the agent reported a failure'),
           )
           return
         }
-        const record = sessions.get(sessionId)
-        if (record) record.updatedAt = Date.now()
-        settleInflight(sessionId, 'end_turn')
+        const updated = sessions.get(entry.sessionId)
+        if (updated) updated.updatedAt = Date.now()
+        settleEntry(entry, 'end_turn')
       } catch (error) {
-        if (inflight.get(sessionId) !== entry) return
+        if (inflight.get(entry.id) !== entry) return
         if (entry.cancelRequested || (error instanceof Error && error.message === 'cancelled')) {
-          settleInflight(sessionId, 'cancelled')
+          settleEntry(entry, 'cancelled')
           return
         }
-        rejectInflight(sessionId, error instanceof Error ? error : new Error(String(error)))
+        status = 'failed'
+        rejectEntry(entry, error instanceof Error ? error : new Error(String(error)))
       } finally {
         clearTimeout(timeout)
+        if (entry.promptId) {
+          void sendAck(liveConn, entry.promptId, entry.cancelRequested ? 'cancelled' : status)
+        }
+      }
+    }
+
+    let pullInFlight = false
+    let pullQueued = false
+
+    const enqueueOutboxPrompt = (prompt: NodePendingPrompt): void => {
+      if (inflight.has(prompt.promptId)) return
+      const completed = deps.queue.completedStatus(prompt.promptId)
+      if (completed) {
+        void sendAck(conn, prompt.promptId, completed)
+        return
+      }
+      ensureSession(prompt.sessionId)
+      const entry: InflightPrompt = {
+        id: prompt.promptId,
+        promptId: prompt.promptId,
+        sessionId: prompt.sessionId,
+        text: prompt.text,
+        cancelRequested: false,
+        waiters: [],
+      }
+      addInflight(entry)
+      void runPrompt(entry)
+    }
+
+    const pullPending = async (): Promise<void> => {
+      if (conn !== liveConn || typeof conn.request !== 'function') return
+      if (pullInFlight) {
+        pullQueued = true
+        return
+      }
+      pullInFlight = true
+      try {
+        do {
+          pullQueued = false
+          const res = await conn.request<{ prompts?: NodePendingPrompt[] }, Record<string, never>>(
+            PROMPT_OUTBOX_METHODS.pending,
+            {},
+          )
+          if (conn !== liveConn) return
+          for (const prompt of res?.prompts ?? []) {
+            if (!prompt
+              || typeof prompt.promptId !== 'string'
+              || typeof prompt.sessionId !== 'string'
+              || typeof prompt.text !== 'string') continue
+            enqueueOutboxPrompt(prompt)
+          }
+        } while (pullQueued && conn === liveConn)
+      } catch {
+        // The next reconnect retries the pull.
+      } finally {
+        pullInFlight = false
       }
     }
 
@@ -302,6 +414,7 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
       async initialize(_params: InitializeRequest): Promise<InitializeResponse> {
         void flushOutbound()
         void flushProactive()
+        setTimeout(() => { void pullPending() }, 0)
         return {
           protocolVersion: PROTOCOL_VERSION,
           agentInfo: {
@@ -323,6 +436,9 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
             },
             // No `_meta.dsh`: this is a pure ACP node. The Hub forwards its
             // session/update notifications to the Web UI on the 'acp' channel.
+            _meta: {
+              [PROMPT_OUTBOX_META_KEY]: { version: 1 },
+            },
           },
           authMethods: [],
         }
@@ -379,29 +495,35 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
       },
 
       async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
-        if (inflight.has(params.sessionId)) {
-          deps.queue.cancel(params.sessionId)
-          settleInflight(params.sessionId, 'cancelled')
+        for (const id of [...(sessionPrompts.get(params.sessionId) ?? [])]) {
+          const entry = inflight.get(id)
+          if (!entry) continue
+          entry.cancelRequested = true
+          deps.queue.cancel(params.sessionId, entry.id)
+          settleEntry(entry, 'cancelled')
         }
         sessions.delete(params.sessionId)
         return {}
       },
 
       async prompt(params: PromptRequest): Promise<PromptResponse> {
-        const record = sessions.get(params.sessionId)
-        if (!record) {
+        if (!sessions.has(params.sessionId)) {
           throw RequestError.invalidParams(undefined, `Unknown session: ${params.sessionId}`)
         }
         const text = promptBlocksToText(params.prompt)
         if (!text.trim()) {
           throw RequestError.invalidParams(undefined, 'Prompt contains no supported content blocks')
         }
-        const existing = inflight.get(params.sessionId)
+        const meta = params._meta?.[PROMPT_OUTBOX_META_KEY] as { promptId?: unknown } | undefined
+        const hubPromptId = typeof meta?.promptId === 'string' && meta.promptId ? meta.promptId : undefined
+        const id = hubPromptId ?? randomUUID()
+        const existing = inflight.get(id)
         if (existing) {
-          // A re-send of the same prompt after a reconnect joins the
-          // in-flight turn; a different prompt while busy is an error.
+          if (existing.sessionId !== params.sessionId) {
+            throw RequestError.invalidParams(undefined, `Prompt ${id} belongs to another session`)
+          }
           if (existing.text !== text) {
-            throw RequestError.invalidParams(undefined, `Session ${params.sessionId} already has a prompt in flight`)
+            throw RequestError.invalidParams(undefined, `Prompt ${id} already exists with different text`)
           }
           return new Promise<PromptResponse>((resolve, reject) => {
             existing.waiters.push({
@@ -410,33 +532,39 @@ export function createMuseAcpAgent(deps: MuseAgentDeps): (conn: AgentSideConnect
             })
           })
         }
-        if (!record.title) {
-          record.title = text.replace(/\s+/g, ' ').trim().slice(0, 60) || null
-          if (record.title) {
-            await conn.sessionUpdate({
-              sessionId: params.sessionId,
-              update: { sessionUpdate: 'session_info_update', title: record.title },
-            }).catch(() => undefined)
+        const completed = deps.queue.completedStatus(id)
+        if (completed) {
+          if (hubPromptId) void sendAck(conn, hubPromptId, completed)
+          if (completed === 'failed') {
+            throw RequestError.internalError(undefined, 'Prompt already failed')
           }
+          return { stopReason: completed === 'cancelled' ? 'cancelled' : 'end_turn' }
         }
-        record.updatedAt = Date.now()
+        if ((sessionPrompts.get(params.sessionId)?.length ?? 0) > 0) {
+          throw RequestError.invalidParams(undefined, `Session ${params.sessionId} already has a prompt in flight`)
+        }
 
         return new Promise<PromptResponse>((resolve, reject) => {
-          inflight.set(params.sessionId, {
+          const entry: InflightPrompt = {
+            id,
+            ...(hubPromptId ? { promptId: hubPromptId } : {}),
+            sessionId: params.sessionId,
             text,
             cancelRequested: false,
             waiters: [{ resolve: stopReason => resolve({ stopReason }), reject }],
-          })
-          void runPrompt(params.sessionId, text)
+          }
+          addInflight(entry)
+          void runPrompt(entry)
         })
       },
 
       async cancel(params: CancelNotification): Promise<void> {
-        const entry = inflight.get(params.sessionId)
+        const id = sessionPrompts.get(params.sessionId)?.[0]
+        const entry = id === undefined ? undefined : inflight.get(id)
         if (!entry) return
         entry.cancelRequested = true
-        deps.queue.cancel(params.sessionId)
-        settleInflight(params.sessionId, 'cancelled')
+        deps.queue.cancel(params.sessionId, entry.id)
+        settleEntry(entry, 'cancelled')
       },
 
       async setSessionMode(_params: SetSessionModeRequest): Promise<SetSessionModeResponse> {

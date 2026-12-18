@@ -16,6 +16,7 @@ import {
 } from '@dsh-hub/protocol'
 import type { HubServerConfig, StaticForwardNodeConfig } from './config.js'
 import { AcpNodeConnection } from './node-connection.js'
+import { NodePromptOutbox } from './node-prompt-outbox.js'
 import { NodeStore, type NodeAppearanceRecord, type PersistedTrustedNodeRecord } from './node-store.js'
 
 interface ManagedNodeEntry {
@@ -52,11 +53,13 @@ export class NodeRegistry {
   private readonly displayNameOverrides = new Map<string, string>()
   private readonly appearanceOverrides = new Map<string, NodeAppearanceRecord>()
   private readonly subBotServerIds = new Set<string>()
+  private readonly promptOutbox: NodePromptOutbox
   private closed = false
 
   constructor(config: HubServerConfig, store: NodeStore = new NodeStore(config.nodesFile)) {
     this.config = config
     this.store = store
+    this.promptOutbox = new NodePromptOutbox(config.nodePromptOutboxFile ?? (config.nodesFile ? `${config.nodesFile}.prompts.json` : undefined))
     this.staticIds = new Set(config.staticNodes.map(n => n.serverId))
   }
 
@@ -212,6 +215,14 @@ export class NodeRegistry {
     if (!entry || entry.status !== 'online') return undefined
     return entry.connection
   }
+
+  enqueuePrompt(serverId: string, sessionId: string, text: string, promptId?: string): string {
+    return this.promptOutbox.enqueue(serverId, sessionId, text, promptId).promptId
+  }
+
+  pendingPrompts(serverId: string) { return this.promptOutbox.pending(serverId) }
+
+  ackPrompt(serverId: string, promptId: string): boolean { return this.promptOutbox.ack(serverId, promptId) }
 
   /** Register, persist, and begin dialing a forward-mode ACP node. */
   registerForwardNode(spec: StaticForwardNodeConfig): HubNodeInfo {
@@ -564,6 +575,11 @@ export class NodeRegistry {
           entry.status = 'offline'
           if (error) entry.lastError = error.message
           this.emitNodeStatus(entry)
+        },
+        onPendingPrompts: serverId => this.promptOutbox.pending(serverId),
+        onAckPrompt: (serverId, promptId) => this.promptOutbox.ack(serverId, promptId),
+        onEnqueuePrompt: (serverId, sessionId, text, promptId) => {
+          this.enqueuePrompt(serverId, sessionId, text, promptId)
         },
       },
     )

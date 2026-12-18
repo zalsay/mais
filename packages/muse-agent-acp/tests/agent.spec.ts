@@ -7,8 +7,11 @@ import { createMuseAcpAgent, promptBlocksToText, WakeQueue } from '@dsh-hub/muse
 
 const silentLogger = { info: () => {}, warn: () => {}, error: () => {} }
 
-function fakeConnection() {
+function fakeConnection(
+  respond?: (method: string, params: Record<string, unknown>) => Promise<unknown>,
+) {
   const updates: SessionNotification[] = []
+  const requests: Array<{ method: string; params: Record<string, unknown> }> = []
   let closeFn!: () => void
   const closed = new Promise<void>(resolve => {
     closeFn = resolve
@@ -17,13 +20,17 @@ function fakeConnection() {
     sessionUpdate: async (notification: SessionNotification) => {
       updates.push(notification)
     },
+    request: async (method: string, params: Record<string, unknown> = {}) => {
+      requests.push({ method, params })
+      return respond ? respond(method, params) : {}
+    },
     closed,
   } as unknown as AgentSideConnection
-  return { connection, updates, close: () => closeFn() }
+  return { connection, updates, requests, close: () => closeFn() }
 }
 
 function makeAgent(queue: WakeQueue, promptTimeoutMs = 5000) {
-  const { connection, updates } = fakeConnection()
+  const { connection, updates, requests } = fakeConnection()
   const agent = createMuseAcpAgent({
     queue,
     nodeId: 'muse-main',
@@ -31,7 +38,7 @@ function makeAgent(queue: WakeQueue, promptTimeoutMs = 5000) {
     logger: silentLogger,
     promptTimeoutMs,
   })(connection)
-  return { agent, updates }
+  return { agent, updates, requests }
 }
 
 const tick = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 10))
@@ -65,8 +72,8 @@ describe('MuseAgent', () => {
     expect(response.agentInfo?.name).toBe('muse-agent-acp')
     expect(response.agentCapabilities?.loadSession).toBe(true)
     expect(response.agentCapabilities?.promptCapabilities?.image).toBe(false)
-    expect(JSON.stringify(response)).not.toContain('_meta')
-    expect(JSON.stringify(response)).not.toContain('dsh')
+    expect(response.agentCapabilities?._meta?.['maisPromptOutbox']).toEqual({ version: 1 })
+    expect(JSON.stringify(response)).not.toContain('"dsh"')
   })
 
   it('streams the wake-queue resolution back as agent chunks and ends the turn', async () => {
@@ -234,21 +241,163 @@ describe('MuseAgent', () => {
     })
   })
 
-  it('joins a re-sent prompt to the in-flight turn instead of duplicating it', async () => {
+  it('deduplicates re-sent prompts by promptId instead of by text', async () => {
     const queue = new WakeQueue()
     const { agent } = makeAgent(queue)
     const sessionId = await newSession(agent)
-    const first = agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'same' }] })
+    const prompt = (promptId: string, text = 'same') => agent.prompt({
+      sessionId,
+      prompt: [{ type: 'text', text }],
+      _meta: { maisPromptOutbox: { promptId } },
+    })
+    const first = prompt('p1')
     await tick()
-    const second = agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'same' }] })
+    const second = prompt('p1')
     await tick()
     expect(queue.size).toBe(1)
-    await expect(
-      agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'different' }] }),
-    ).rejects.toThrow('already has a prompt in flight')
-    queue.resolve(sessionId, { text: 'once', state: 'completed' })
+    await expect(prompt('p2')).rejects.toThrow('already has a prompt in flight')
+    queue.resolve(sessionId, { text: 'once', state: 'completed' }, 'p1')
     await expect(first).resolves.toEqual({ stopReason: 'end_turn' })
     await expect(second).resolves.toEqual({ stopReason: 'end_turn' })
+  })
+
+  it('pulls pending prompts after initialize, dedupes by promptId, and acknowledges completion', async () => {
+    const queue = new WakeQueue()
+    const pulled = [
+      { promptId: 'p1', sessionId: 's1', text: 'hello' },
+      { promptId: 'p1', sessionId: 's1', text: 'hello' },
+    ]
+    const conn = fakeConnection(async method => {
+      if (method === 'node/pendingPrompts') return { prompts: pulled }
+      return { ok: true }
+    })
+    const agent = createMuseAcpAgent({
+      queue,
+      nodeId: 'muse-main',
+      displayName: '竹子 · Muse',
+      logger: silentLogger,
+      promptTimeoutMs: 5000,
+    })(conn.connection)
+    await agent.initialize({ protocolVersion: 1, clientCapabilities: {} })
+    await tick()
+    expect(conn.requests.some(item => item.method === 'node/pendingPrompts')).toBe(true)
+    expect(queue.size).toBe(1)
+    expect(queue.listPending().map(item => item.id)).toEqual(['p1'])
+
+    expect(queue.resolve('s1', { text: 'done', state: 'completed' }, 'p1')).toBe(true)
+    await tick()
+    expect(conn.requests).toContainEqual({
+      method: 'node/ackPrompt',
+      params: { promptId: 'p1', status: 'completed' },
+    })
+  })
+
+  it('queues same-text prompts with different promptIds and acknowledges each in order', async () => {
+    const queue = new WakeQueue()
+    const pulled = [
+      { promptId: 'p1', sessionId: 's1', text: 'same text' },
+      { promptId: 'p2', sessionId: 's1', text: 'same text' },
+    ]
+    const conn = fakeConnection(async method => {
+      if (method === 'node/pendingPrompts') return { prompts: pulled }
+      return { ok: true }
+    })
+    const agent = createMuseAcpAgent({
+      queue,
+      nodeId: 'muse-main',
+      displayName: '竹子 · Muse',
+      logger: silentLogger,
+      promptTimeoutMs: 5000,
+    })(conn.connection)
+    await agent.initialize({ protocolVersion: 1, clientCapabilities: {} })
+    await tick()
+    expect(queue.size).toBe(2)
+    expect(queue.listPending().map(item => item.id)).toEqual(['p1'])
+
+    expect(queue.resolve('s1', { text: 'one', state: 'completed' }, 'p1')).toBe(true)
+    await tick()
+    expect(queue.listPending().map(item => item.id)).toEqual(['p2'])
+    expect(queue.resolve('s1', { text: 'two', state: 'completed' }, 'p2')).toBe(true)
+    await tick()
+    expect(conn.requests.filter(item => item.method === 'node/ackPrompt').map(item => item.params))
+      .toEqual([
+        { promptId: 'p1', status: 'completed' },
+        { promptId: 'p2', status: 'completed' },
+      ])
+  })
+
+  it('does not enqueue an in-flight prompt twice after a reconnect pull', async () => {
+    const queue = new WakeQueue()
+    const factory = createMuseAcpAgent({
+      queue,
+      nodeId: 'muse-main',
+      displayName: '竹子 · Muse',
+      logger: silentLogger,
+      promptTimeoutMs: 5000,
+    })
+    const pulled = [{ promptId: 'p1', sessionId: 's1', text: 'long task' }]
+    const first = fakeConnection(async method => {
+      if (method === 'node/pendingPrompts') return { prompts: pulled }
+      return { ok: true }
+    })
+    const agentA = factory(first.connection)
+    await agentA.initialize({ protocolVersion: 1, clientCapabilities: {} })
+    await tick()
+    expect(queue.size).toBe(1)
+    first.close()
+    await tick()
+
+    const second = fakeConnection(async method => {
+      if (method === 'node/pendingPrompts') return { prompts: pulled }
+      return { ok: true }
+    })
+    const agentB = factory(second.connection)
+    await agentB.initialize({ protocolVersion: 1, clientCapabilities: {} })
+    await tick()
+    expect(queue.size).toBe(1)
+    expect(queue.resolve('s1', { text: 'finished', state: 'completed' }, 'p1')).toBe(true)
+    await tick()
+    expect(second.requests).toContainEqual({
+      method: 'node/ackPrompt',
+      params: { promptId: 'p1', status: 'completed' },
+    })
+  })
+
+  it('re-acknowledges a completed prompt after reconnect without running it again', async () => {
+    const queue = new WakeQueue()
+    const factory = createMuseAcpAgent({
+      queue,
+      nodeId: 'muse-main',
+      displayName: '竹子 · Muse',
+      logger: silentLogger,
+      promptTimeoutMs: 5000,
+    })
+    const pulled = [{ promptId: 'p1', sessionId: 's1', text: 'already done' }]
+    const first = fakeConnection(async method => {
+      if (method === 'node/pendingPrompts') return { prompts: pulled }
+      return { ok: true }
+    })
+    const agentA = factory(first.connection)
+    await agentA.initialize({ protocolVersion: 1, clientCapabilities: {} })
+    await tick()
+    expect(queue.resolve('s1', { text: 'done', state: 'completed' }, 'p1')).toBe(true)
+    await tick()
+    first.close()
+    await tick()
+
+    const second = fakeConnection(async method => {
+      if (method === 'node/pendingPrompts') return { prompts: pulled }
+      return { ok: true }
+    })
+    const agentB = factory(second.connection)
+    await agentB.initialize({ protocolVersion: 1, clientCapabilities: {} })
+    await tick()
+    expect(queue.size).toBe(0)
+    expect(queue.listPending()).toEqual([])
+    expect(second.requests).toContainEqual({
+      method: 'node/ackPrompt',
+      params: { promptId: 'p1', status: 'completed' },
+    })
   })
 
   it('rejects modes, config options and dsh extension methods', async () => {

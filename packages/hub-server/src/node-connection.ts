@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import {
   ClientSideConnection,
   PROTOCOL_VERSION,
+  RequestError,
   type Agent,
   type AgentCapabilities,
   type Client,
@@ -33,6 +34,8 @@ import {
   DSH_EXT_METHODS,
   DSH_EXT_NOTIFICATIONS,
   DSH_META_KEY,
+  PROMPT_OUTBOX_META_KEY,
+  PROMPT_OUTBOX_METHODS,
   type DshCapabilitiesMeta,
   type DshExportReadExtResult,
   type DshRespondExtParams,
@@ -40,6 +43,8 @@ import {
   type DshStreamFrameNotification,
   type DshTypertExtResult,
   type HubDownlinkEvent,
+  type NodePendingPrompt,
+  type NodePromptStatus,
   type WebSocketLike,
 } from '@dsh-hub/protocol'
 import {
@@ -48,12 +53,16 @@ import {
   findAcpThoughtConfigOption,
   flattenAcpSelectOptions,
   formatAcpErrorMessage,
+  extractAcpContentText,
   PureAcpSessionStore,
 } from './pure-acp-session.js'
 
 export interface NodeConnectionEvents {
   onDownlink(event: HubDownlinkEvent): void
   onClosed(error?: Error): void
+  onPendingPrompts?(serverId: string): NodePendingPrompt[]
+  onAckPrompt?(serverId: string, promptId: string): boolean
+  onEnqueuePrompt?(serverId: string, sessionId: string, text: string, promptId: string): void
 }
 
 interface PendingPermission {
@@ -83,11 +92,16 @@ export class AcpNodeConnection {
   private readonly beforePureAcpChunk = new Map<string, () => void>()
   private readonly pureAcpLoadPromises = new Map<string, Promise<void>>()
   private readonly pureAcp = new PureAcpSessionStore()
+  private readonly outboxPendingBySession = new Map<string, NodePendingPrompt[]>()
+  private readonly outboxActiveBySession = new Map<string, NodePendingPrompt>()
+  private readonly directPromptBySession = new Map<string, string>()
   private readonly events: NodeConnectionEvents
+  private closed = false
 
   agentInfo: Implementation | null | undefined
   agentCapabilities: AgentCapabilities | undefined
   dshCapabilities: DshCapabilitiesMeta | undefined
+  promptOutboxCapable = false
   rttMs: number | undefined
   lastSeenAt: number
 
@@ -113,10 +127,12 @@ export class AcpNodeConnection {
 
     void this.clientConn.closed
       .then(() => {
+        this.closed = true
         this.rejectAllPendingPermissions()
         this.events.onClosed()
       })
       .catch((error: unknown) => {
+        this.closed = true
         this.rejectAllPendingPermissions()
         this.events.onClosed(error instanceof Error ? error : new Error(String(error)))
       })
@@ -124,6 +140,10 @@ export class AcpNodeConnection {
 
   get isDshNode(): boolean {
     return this.dshCapabilities !== undefined
+  }
+
+  private get isTransportClosed(): boolean {
+    return this.closed || (this.socket.readyState !== undefined && this.socket.readyState !== 1)
   }
 
   private createClientHandler(): Client {
@@ -137,6 +157,7 @@ export class AcpNodeConnection {
         // For pure ACP nodes (no _dsh/mux.frame), track session events and forward standard ACP updates.
         if (!this.isDshNode) {
           this.beforePureAcpChunk.get(notification.sessionId)?.()
+          this.maybeBeginOutboxTurn(notification.sessionId)
           const suppressed = this.pureAcp.recordNotification(notification)
           if (!suppressed) {
             this.events.onDownlink({
@@ -214,6 +235,83 @@ export class AcpNodeConnection {
           })
         }
       },
+
+      extMethod: async (method: string, params: Record<string, unknown>) => {
+        this.lastSeenAt = Date.now()
+        if (method === PROMPT_OUTBOX_METHODS.pending) {
+          const prompts = this.events.onPendingPrompts?.(this.serverId) ?? []
+          if (!this.isDshNode) {
+            for (const prompt of prompts) this.queueOutboxPrompt(prompt)
+          }
+          return { prompts }
+        }
+        if (method === PROMPT_OUTBOX_METHODS.ack) {
+          const promptId = typeof params['promptId'] === 'string' ? params['promptId'] : ''
+          if (!promptId) throw RequestError.invalidParams(undefined, 'promptId is required')
+          const rawStatus = params['status']
+          const status: NodePromptStatus = rawStatus === 'cancelled' || rawStatus === 'failed'
+            ? rawStatus
+            : 'completed'
+          const ok = this.events.onAckPrompt?.(this.serverId, promptId) ?? false
+          if (!this.isDshNode) this.finishOutboxPrompt(promptId, status)
+          return { ok }
+        }
+        throw RequestError.methodNotFound(method)
+      },
+    }
+  }
+
+  private queueOutboxPrompt(prompt: NodePendingPrompt): void {
+    const active = this.outboxActiveBySession.get(prompt.sessionId)
+    if (active?.promptId === prompt.promptId) return
+    const pending = this.outboxPendingBySession.get(prompt.sessionId) ?? []
+    if (!pending.some(item => item.promptId === prompt.promptId)) pending.push(prompt)
+    this.outboxPendingBySession.set(prompt.sessionId, pending)
+  }
+
+  private maybeBeginOutboxTurn(sessionId: string): void {
+    if (this.outboxActiveBySession.has(sessionId)) return
+    if (this.directPromptBySession.has(sessionId)) return
+    const pending = this.outboxPendingBySession.get(sessionId)
+    if (!pending || pending.length === 0) return
+    const next = pending.shift()
+    if (!next) return
+    if (pending.length === 0) this.outboxPendingBySession.delete(sessionId)
+    this.beginOutboxTurn(next)
+  }
+
+  private beginOutboxTurn(prompt: NodePendingPrompt): void {
+    this.outboxActiveBySession.set(prompt.sessionId, prompt)
+    const { turnStart, userMessage } = this.pureAcp.beginTurn(
+      prompt.sessionId,
+      [{ type: 'text', text: prompt.text }],
+      prompt.promptId,
+    )
+    this.emitPureAcpSessionStatus(prompt.promptId, prompt.sessionId, true)
+    this.emitPureAcpMuxEvent(prompt.promptId, prompt.sessionId, turnStart.event)
+    this.emitPureAcpMuxEvent(prompt.promptId, prompt.sessionId, userMessage.event)
+  }
+
+  private finishOutboxPrompt(promptId: string, status: NodePromptStatus): void {
+    for (const [sessionId, active] of this.outboxActiveBySession) {
+      if (active.promptId !== promptId) continue
+      this.outboxActiveBySession.delete(sessionId)
+      const reason = status === 'failed'
+        ? { kind: 'error' as const, error: { message: '节点报告处理失败' } }
+        : status === 'cancelled'
+          ? { kind: 'cancelled' as const }
+          : { kind: 'completed' as const }
+      const turnEnd = this.pureAcp.endTurn(sessionId, reason)
+      this.emitPureAcpMuxEvent(promptId, sessionId, turnEnd.event)
+      this.emitPureAcpSessionStatus(promptId, sessionId, false)
+      return
+    }
+    for (const [sessionId, pending] of this.outboxPendingBySession) {
+      const index = pending.findIndex(item => item.promptId === promptId)
+      if (index < 0) continue
+      pending.splice(index, 1)
+      if (pending.length === 0) this.outboxPendingBySession.delete(sessionId)
+      return
     }
   }
 
@@ -233,6 +331,7 @@ export class AcpNodeConnection {
       clientCapabilities: {
         _meta: {
           [DSH_META_KEY]: { version: 1 },
+          [PROMPT_OUTBOX_META_KEY]: { version: 1 },
         },
       },
     })
@@ -245,6 +344,8 @@ export class AcpNodeConnection {
       this.dshCapabilities = dshMeta
       await this.clientConn.extMethod(DSH_EXT_METHODS.eventsSubscribe, { subscribe: true })
     }
+    const outboxMeta = res.agentCapabilities?._meta?.[PROMPT_OUTBOX_META_KEY] as { version?: unknown } | undefined
+    this.promptOutboxCapable = Boolean(outboxMeta && typeof outboxMeta === 'object' && outboxMeta.version === 1)
   }
 
   isPureAcpSessionRunning(sessionId: string): boolean {
@@ -581,9 +682,23 @@ export class AcpNodeConnection {
     if (this.isPureAcpSessionRunning(sessionId)) {
       return { ok: false, error: { code: 'conflict', message: '该会话上一条消息仍在等待响应，请等待完成后再发送或先停止。' } }
     }
+    const enqueuePrompt = this.promptOutboxCapable ? this.events.onEnqueuePrompt : undefined
+    const outboxPromptId = enqueuePrompt ? rpcId : undefined
+    if (outboxPromptId && enqueuePrompt) {
+      const text = promptBlocks.map(block => extractAcpContentText(block)).filter(Boolean).join('\n')
+      if (!text.trim()) {
+        return { ok: false, error: { code: 'bad-request', message: 'Prompt content is empty' } }
+      }
+      enqueuePrompt(this.serverId, sessionId, text, outboxPromptId)
+    }
 
     let turnStartedEmitted = false
     let rpcReturned = false
+    const clearDirectPrompt = (): void => {
+      if (this.directPromptBySession.get(sessionId) === rpcId) {
+        this.directPromptBySession.delete(sessionId)
+      }
+    }
     const ensureTurnStarted = (): void => {
       if (turnStartedEmitted) return
       turnStartedEmitted = true
@@ -594,10 +709,16 @@ export class AcpNodeConnection {
     }
 
     this.beforePureAcpChunk.set(sessionId, ensureTurnStarted)
-    const promptPromise = this.prompt({ sessionId, prompt: promptBlocks })
+    const promptPromise = this.prompt({
+      sessionId,
+      prompt: promptBlocks,
+      ...(outboxPromptId ? { _meta: { [PROMPT_OUTBOX_META_KEY]: { promptId: outboxPromptId } } } : {}),
+    })
+    this.directPromptBySession.set(sessionId, rpcId)
 
     const settledPromise = promptPromise.then(
       ({ stopReason }) => {
+        clearDirectPrompt()
         if (this.beforePureAcpChunk.get(sessionId) === ensureTurnStarted) {
           this.beforePureAcpChunk.delete(sessionId)
         }
@@ -613,8 +734,14 @@ export class AcpNodeConnection {
         return { ok: true as const }
       },
       (error: unknown) => {
+        clearDirectPrompt()
         if (this.beforePureAcpChunk.get(sessionId) === ensureTurnStarted) {
           this.beforePureAcpChunk.delete(sessionId)
+        }
+        if (outboxPromptId && !this.isTransportClosed) {
+          // The node explicitly rejected the prompt (unknown session, busy,
+          // etc.); clear it so a later pull does not run a rejected message.
+          this.events.onAckPrompt?.(this.serverId, outboxPromptId)
         }
         const message = formatAcpErrorMessage(error)
         if (turnStartedEmitted || rpcReturned) {
@@ -745,7 +872,12 @@ export class AcpNodeConnection {
       if (!signal.aborted) output += chunk.slice(0, Math.max(0, 16_000 - output.length))
     })
     try {
-      const { stopReason } = await this.prompt({ sessionId, prompt: [{ type: 'text', text }] })
+      const promptId = randomUUID()
+      const { stopReason } = await this.prompt({
+        sessionId,
+        prompt: [{ type: 'text', text }],
+        _meta: { [PROMPT_OUTBOX_META_KEY]: { promptId } },
+      })
       if (stopReason !== 'end_turn') throw new AcpPromptStoppedError(stopReason)
       return output
     } finally {
