@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "DSH_HUB_URL=${DSH_HUB_URL:-https://pie.meetlife.com.cn/dsh-hub} vite",
+    "dev": "DSH_HUB_URL=${DSH_HUB_URL:-https://mais.meetlife.com.cn} vite",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
     "preview": "vite preview"

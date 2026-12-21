@@ -1,8 +1,9 @@
 <script setup lang="ts">
-export type MobileTabId = 'bot' | 'workspace' | 'account'
+export type MobileTabId = 'todos' | 'bot' | 'workspace' | 'account'
 
 defineProps<{
   activeTab: MobileTabId
+  todoCount?: number
   botAttentionCount?: number
   hasRunningBot?: boolean
 }>()
@@ -12,6 +13,7 @@ const emit = defineEmits<{
 }>()
 
 const tabs: ReadonlyArray<{ id: MobileTabId; label: string; icon: string }> = [
+  { id: 'todos', label: '待办', icon: 'checklist' },
   { id: 'bot', label: '对话', icon: 'forum' },
   { id: 'workspace', label: '工作台', icon: 'grid_view' },
   { id: 'account', label: '我的', icon: 'person' },
@@ -36,7 +38,7 @@ const tabs: ReadonlyArray<{ id: MobileTabId; label: string; icon: string }> = [
           {{ tab.icon }}
         </span>
         <span
-          v-if="tab.id === 'bot' && (hasRunningBot || (botAttentionCount ?? 0) > 0)"
+          v-if="(tab.id === 'todos' && (todoCount ?? 0) > 0) || (tab.id === 'bot' && (hasRunningBot || (botAttentionCount ?? 0) > 0))"
           class="mobile-bottom-nav__badge"
           aria-hidden="true"
         />

@@ -118,7 +118,7 @@ describe('buildJoinedBotsList', () => {
     expect(botView).toContain('store.maisBotSessions')
     expect(header).toContain('Bot 对话')
     expect(header.indexOf('Bot 对话')).toBeLessThan(header.indexOf('工作台'))
-    expect(app).toContain("viewMode = ref<'workspace' | 'bot'>('bot')")
+    expect(app).toContain("viewMode = ref<'todos' | 'bot' | 'workspace'>('bot')")
     expect(app).toContain('<BotWorkspaceView')
     expect(canvas).toContain('expandedServers = ref<Set<string>>(new Set())')
     expect(canvas).toContain('!expandedServers.value.has(serverId)')

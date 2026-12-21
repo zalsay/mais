@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { fetchMaisTodos, maisTodosEndpoint } from './api/maisTodos.js'
 import AgentCardsCanvas from './components/AgentCardsCanvas.vue'
 import AuthGateView from './components/AuthGateView.vue'
 import BotWorkspaceView from './components/BotWorkspaceView.vue'
 import LeftCoordinatorPanel from './components/LeftCoordinatorPanel.vue'
+import MaisTodosView from './components/MaisTodosView.vue'
 import MobileBottomNav, { type MobileTabId } from './components/MobileBottomNav.vue'
 import NewSessionModal from './components/NewSessionModal.vue'
 import OfflineNotice from './components/OfflineNotice.vue'
@@ -30,11 +32,39 @@ let viewport: VisualViewport | null = null
 const showNewSession = ref(false)
 const newSessionServerId = ref<string | undefined>()
 const showPersonalCenter = ref(false)
-const viewMode = ref<'workspace' | 'bot'>('bot')
+const viewMode = ref<'todos' | 'bot' | 'workspace'>('bot')
+const todoCount = ref(0)
+let todoCountAbort: AbortController | undefined
+
+async function refreshTodoCount(): Promise<void> {
+  const endpoint = maisTodosEndpoint(store.hubBaseUrl)
+  if (!endpoint || store.authRequiresLogin || !store.currentUser) {
+    todoCountAbort?.abort()
+    todoCountAbort = undefined
+    todoCount.value = 0
+    return
+  }
+  todoCountAbort?.abort()
+  const ctrl = todoCountAbort = new AbortController()
+  try {
+    const list = await fetchMaisTodos(endpoint, AbortSignal.any([ctrl.signal, AbortSignal.timeout(10_000)]))
+    if (todoCountAbort === ctrl) todoCount.value = list.length
+  } catch {
+    // Badge count refresh is best-effort outside the Todos view.
+  } finally {
+    if (todoCountAbort === ctrl) todoCountAbort = undefined
+  }
+}
+
+watch(
+  () => [store.hubConnected, store.authRequiresLogin, store.currentUser?.username, store.hubBaseUrl],
+  () => { void refreshTodoCount() },
+  { immediate: true },
+)
 
 const activeMobileTab = computed<MobileTabId>(() => {
   if (showPersonalCenter.value) return 'account'
-  return viewMode.value === 'workspace' ? 'workspace' : 'bot'
+  return viewMode.value
 })
 
 const hasRunningBot = computed(() =>
@@ -66,14 +96,16 @@ function selectMobileTab(tab: MobileTabId): void {
   setViewMode(tab)
 }
 
-function setViewMode(mode: 'workspace' | 'bot'): void {
+function setViewMode(mode: 'todos' | 'bot' | 'workspace'): void {
   if (mode === viewMode.value) return
   viewMode.value = mode
   if (mode === 'workspace') {
     store.closeActiveSession()
-  } else if (store.hubConnected) {
+  } else if (mode === 'bot' && store.hubConnected) {
     closeCoordinator(false)
     void store.refreshMaisBotSessions()
+  } else if (mode === 'todos') {
+    closeCoordinator(false)
   }
 }
 
@@ -169,6 +201,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
+  todoCountAbort?.abort()
+  todoCountAbort = undefined
   desktopMedia?.removeEventListener('change', onBreakpointChange)
   viewport?.removeEventListener('resize', syncViewport)
   document.removeEventListener('focusin', onFocusChange)
@@ -196,6 +230,7 @@ onUnmounted(() => {
     <TopHeader
       :inert="coordinatorOpen"
       :view-mode="viewMode"
+      :todo-count="todoCount"
       @update:view-mode="setViewMode"
       @open-account="showPersonalCenter = true"
     />
@@ -205,6 +240,12 @@ onUnmounted(() => {
       v-model:mobile-sub-open="personalCenterSubOpen"
       class="min-h-0 flex-1"
       @close="selectMobileTab('bot')"
+    />
+
+    <MaisTodosView
+      v-else-if="viewMode === 'todos'"
+      :active="viewMode === 'todos' && !showPersonalCenter"
+      @update:count="todoCount = $event"
     />
 
     <BotWorkspaceView
@@ -234,6 +275,7 @@ onUnmounted(() => {
     <MobileBottomNav
       v-if="showMobileBottomNav"
       :active-tab="activeMobileTab"
+      :todo-count="todoCount"
       :has-running-bot="hasRunningBot"
       @select="selectMobileTab"
     />

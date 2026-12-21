@@ -26,10 +26,14 @@ const props = withDefaults(defineProps<{
   pendingQuestion?: InteractionQuestionData
   busy?: boolean
   allowCancelQuestion?: boolean
+  hideSkipButton?: boolean
+  hideHeaderClose?: boolean
   accentColor?: string | null
 }>(), {
   busy: false,
   allowCancelQuestion: false,
+  hideSkipButton: false,
+  hideHeaderClose: false,
   accentColor: undefined,
 })
 
@@ -301,7 +305,7 @@ function declinePlan(): void {
           </span>
         </button>
         <button
-          v-if="allowCancelQuestion || pendingQuestion.state === 'continued'"
+          v-if="!hideHeaderClose && (allowCancelQuestion || pendingQuestion.state === 'continued')"
           type="button"
           class="bt-q-icon-btn"
           aria-label="放弃整组问题"
@@ -392,7 +396,7 @@ function declinePlan(): void {
         </div>
         <div v-if="feedback" class="bt-q-feedback" role="status">{{ feedback }}</div>
         <div class="bt-q-foot">
-          <button type="button" class="bt-q-btn" :disabled="busy" @click="skipCurrent">
+          <button v-if="!hideSkipButton" type="button" class="bt-q-btn" :disabled="busy" @click="skipCurrent">
             跳过
           </button>
           <button

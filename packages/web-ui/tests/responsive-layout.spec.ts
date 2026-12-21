@@ -44,6 +44,7 @@ describe('cc-sandbox mobile dedicated shell & swipe contracts', () => {
     const account = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/PersonalCenterPage.vue'), 'utf8')
 
     expect(app).toContain('<MobileBottomNav')
+    expect(bottomNav).toContain("id: 'todos', label: '待办'")
     expect(bottomNav).toContain("id: 'bot', label: '对话'")
     expect(bottomNav).toContain("id: 'workspace', label: '工作台'")
     expect(bottomNav).toContain("id: 'account', label: '我的'")

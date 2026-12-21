@@ -2,9 +2,9 @@
 import { useHubStore } from '../stores/hubStore.js'
 import PersonalAgentAvatar from './PersonalAgentAvatar.vue'
 
-defineProps<{ viewMode: 'workspace' | 'bot' }>()
+defineProps<{ viewMode: 'todos' | 'bot' | 'workspace'; todoCount?: number }>()
 const emit = defineEmits<{
-  'update:viewMode': [mode: 'workspace' | 'bot']
+  'update:viewMode': [mode: 'todos' | 'bot' | 'workspace']
   openAccount: []
 }>()
 
@@ -36,6 +36,25 @@ const store = useHubStore()
         aria-label="页面视图切换"
         class="ml-1 md:ml-3 inline-flex items-center rounded-xl border border-studio-border bg-studio-bg/65 p-0.5 shrink-0"
       >
+        <button
+          type="button"
+          :aria-pressed="viewMode === 'todos'"
+          class="mobile-tap inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer"
+          :class="viewMode === 'todos'
+            ? 'bg-studio-accent text-studio-on-accent shadow-sm'
+            : 'text-studio-muted hover:text-studio-ink'"
+          @click="emit('update:viewMode', 'todos')"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">checklist</span>
+          <span>待办</span>
+          <span
+            v-if="(todoCount ?? 0) > 0"
+            class="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1 font-mono text-[10px] leading-none tabular-nums"
+            :class="viewMode === 'todos' ? 'bg-black/25 text-studio-on-accent' : 'bg-cyan-400/15 text-cyan-300'"
+          >
+            {{ todoCount }}
+          </span>
+        </button>
         <button
           type="button"
           :aria-pressed="viewMode === 'bot'"

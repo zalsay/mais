@@ -14,6 +14,7 @@ export default defineConfig({
         target: hubTarget,
         changeOrigin: true,
         ws: true,
+        cookiePathRewrite: '/',
       },
       '/healthz': { target: hubTarget, changeOrigin: true },
       '/readyz': { target: hubTarget, changeOrigin: true },
