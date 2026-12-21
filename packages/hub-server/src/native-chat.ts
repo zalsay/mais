@@ -586,14 +586,24 @@ export function registerNativeChatRoutes(
     return task?.confirmation && task.status !== 'done' && task.status !== 'cancelled' ? task : undefined
   }
 
-  function visibleQuestion(owner: string, question: NativePendingQuestion | undefined): NativePendingQuestion | undefined {
+  function visibleQuestion(
+    owner: string,
+    question: NativePendingQuestion | undefined,
+    liveBlocking = false,
+  ): NativePendingQuestion | undefined {
     if (!question || question.questions.length !== 1) return question
     const id = z.uuid().safeParse(question.questions[0]?.id)
     if (!id.success) return question
     const task = taskFor?.(owner, id.data)
     if (!task) return question
-    if (task.confirmation !== 'ask_user' || task.status === 'done' || task.status === 'cancelled') return undefined
-    return { ...question, taskId: task.taskId }
+    if (task.confirmation === 'ask_user' && task.status !== 'done' && task.status !== 'cancelled') {
+      return { ...question, taskId: task.taskId }
+    }
+    if (liveBlocking || question.state !== 'continued') {
+      const { taskId: _taskId, ...unbound } = question
+      return unbound
+    }
+    return undefined
   }
 
   function ownerPendingSnapshot(owner: string, sessionId: string) {
@@ -603,7 +613,7 @@ export function registerNativeChatRoutes(
     let pendingApproval: NativePendingApproval | undefined
     for (const entry of entries.values()) {
       if (entry.sessionId !== sessionId || entry.deliveries.size === 0) continue
-      if (entry.kind === 'question') pendingQuestion = visibleQuestion(owner, entry.payload) ?? pendingQuestion
+      if (entry.kind === 'question') pendingQuestion = visibleQuestion(owner, entry.payload, true) ?? pendingQuestion
       else pendingApproval = entry.payload
     }
     return {
@@ -1327,7 +1337,7 @@ export function registerNativeChatRoutes(
             if (value.type === 'waterfall' && value.agentId === sessionId && typeof value.eventId === 'string' && eventsClientId) {
               const reqPayload = object(value.request)
               if (value.event === 'user-questions/request') {
-                const question = visibleQuestion(owner, projectNativeQuestion(value.eventId, reqPayload))
+                const question = visibleQuestion(owner, projectNativeQuestion(value.eventId, reqPayload), true)
                 if (!question) return
                 activeWaterfallQuestion = question
                 recordPendingDelivery(owner, connId, eventsClientId, {
@@ -1384,7 +1394,11 @@ export function registerNativeChatRoutes(
             const attempt = object(object(value.assistantStream)?.activeAttempt)
             running = Boolean(attempt) || (boundary ?? running)
             const snapshotPending = ownerPendingSnapshot(owner, sessionId)
-            publishedQuestion = visibleQuestion(owner, bufferedQuestion) ?? snapshotPending.pendingQuestion
+            publishedQuestion = visibleQuestion(
+              owner,
+              bufferedQuestion,
+              Boolean(activeWaterfallQuestion && bufferedQuestion?.eventId === activeWaterfallQuestion.eventId),
+            ) ?? snapshotPending.pendingQuestion
             emit({
               type: 'snapshot',
               sessionId,
@@ -1462,8 +1476,11 @@ export function registerNativeChatRoutes(
         try {
           if (runtimeFor(owner)?.sessionId !== sessionId) return finish()
         } catch { return finish() }
-        if (publishedQuestion?.taskId && !visibleQuestion(owner, publishedQuestion)) {
-          resolveQuestion(publishedQuestion.eventId)
+        if (publishedQuestion?.taskId) {
+          const isLiveBlocking = Boolean(activeWaterfallQuestion && publishedQuestion.eventId === activeWaterfallQuestion.eventId)
+          if (!visibleQuestion(owner, publishedQuestion, isLiveBlocking)) {
+            resolveQuestion(publishedQuestion.eventId)
+          }
         }
         emit({ type: 'heartbeat' })
       }, 15_000).unref()

@@ -436,6 +436,52 @@ describe('native-chat Ask-User & Approval bridge', () => {
     expect(journal.confirmationTask(owner, task.taskId)?.status).toBe('todo')
   })
 
+  it('keeps live blocking waterfall questions visible and answerable even when matching task has no ask_user confirmation', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'mais-live-blocking-'))
+    cleanups.push(() => rm(directory, { recursive: true, force: true }))
+    const journal = await CoordinatorJournal.open(join(directory, 'coordinator.sqlite'))
+    cleanups.push(async () => journal.close())
+    const owner = 'account-a'
+    const task = journal.createTask(owner, { title: '小红书登录已过期' })
+    const dsh = await startMockDsh()
+    cleanups.push(dsh.close)
+    const app = Fastify()
+    registerNativeChatRoutes(app, () => owner, () => ({ baseUrl: dsh.baseUrl, token: 'secret', sessionId: 'sess-main' }),
+      (account, id) => journal.task(account, id))
+    cleanups.push(() => app.close())
+    const url = await app.listen({ host: '127.0.0.1', port: 0 })
+    const abort = new AbortController()
+    cleanups.push(async () => abort.abort())
+    const stream = await fetch(`${url}/api/mais-bot/chat/events`, { signal: abort.signal })
+    const reader = stream.body!.getReader()
+    await readNdjsonUntil(reader, frames => frames.some(frame => frame.type === 'snapshot'))
+    dsh.sendEventsFrame({
+      type: 'waterfall', event: 'user-questions/request', eventId: 'blocking-ev-1', agentId: 'sess-main',
+      request: { questions: [{ id: task.taskId, question: '今天怎么处理？', options: [{ label: 'A' }, { label: 'B' }] }] },
+    })
+    const liveFrames = await readNdjsonUntil(reader, frames => frames.some(frame => frame.type === 'question/requested'))
+    const requested = liveFrames.find(frame => frame.type === 'question/requested') as { question?: Record<string, unknown> }
+    expect(requested.question).toMatchObject({ id: 'blocking-ev-1', eventId: 'blocking-ev-1' })
+    expect(requested.question).not.toHaveProperty('taskId')
+
+    const page = await app.inject({ method: 'GET', url: '/api/mais-bot/chat' })
+    expect(page.json().pendingQuestion).toMatchObject({ id: 'blocking-ev-1', eventId: 'blocking-ev-1' })
+    expect(page.json().pendingQuestion).not.toHaveProperty('taskId')
+
+    const answered = await app.inject({
+      method: 'POST', url: '/api/mais-bot/chat/respond',
+      payload: { kind: 'question', eventId: 'blocking-ev-1', answers: [{ id: task.taskId, selected: ['B'] }] },
+    })
+    expect(answered.statusCode).toBe(202)
+    expect(dsh.respondPayloads).toEqual([{
+      method: '$events/result',
+      args: {
+        clientId: 'client-1', eventId: 'blocking-ev-1',
+        outcome: { kind: 'result', value: { answers: [{ id: task.taskId, selected: ['B'] }] } },
+      },
+    }])
+  })
+
   it('embeds buffered pendingQuestion into snapshot and settles it via /api/mais-bot/chat/respond', async () => {
     const dsh = await startMockDsh({ bufferedQuestion: true })
     cleanups.push(dsh.close)
