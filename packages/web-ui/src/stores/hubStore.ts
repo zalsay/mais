@@ -741,10 +741,16 @@ export const useHubStore = defineStore('hub', () => {
   let mentionSyncResyncRequested = false
   let loadedMentionKey: string | undefined
 
-  function mentionStorageKey(): string {
+  function legacyMentionStorageKey(): string {
     const base = hubBaseUrl.value.trim() || 'same-origin'
     const owner = currentUser.value?.username || 'anon'
     return `dsh_mais_remote_msgs:${base}:${owner}`
+  }
+
+  function mentionStorageKey(): string {
+    // v2 ignores pre-native mention-history cache left over from the old
+    // coordinator chat, which otherwise leaks into the native main transcript.
+    return `dsh_mais_remote_msgs:v2:${legacyMentionStorageKey().slice('dsh_mais_remote_msgs:'.length)}`
   }
 
   function serializeMentionForServer(item: CoordinatorMessage): CoordinatorMessage {
@@ -844,6 +850,7 @@ export const useHubStore = defineStore('hub', () => {
     if (!force && loadedMentionKey === key) return
     loadedMentionKey = key
     try {
+      localStorage?.removeItem?.(legacyMentionStorageKey())
       const raw = localStorage?.getItem?.(key)
       const hydrated = raw ? parseStoredMentionItems(JSON.parse(raw) as unknown) : []
       coordinatorRemoteMessages.value = hydrated.slice(-100)

@@ -506,6 +506,27 @@ describe('Mais native Web access', () => {
     } finally { disposePinia(pinia) }
   })
 
+  it('ignores the legacy pre-native mention cache so old @Bot records do not leak into the main chat', () => {
+    vi.stubGlobal('location', new URL('https://mais.test/'))
+    const storage = new Map<string, string>()
+    storage.set('dsh_mais_remote_msgs:same-origin:anon', JSON.stringify([
+      { id: 'coord-u-old', role: 'user', text: '测试5', time: 1 },
+      { id: 'coord-a-old', role: 'assistant', text: '测试 5 收到', time: 2 },
+    ]))
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, v) },
+      removeItem: (k: string) => { storage.delete(k) },
+    })
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      store.loadMentionHistory(true)
+      expect(store.coordinatorRemoteMessages).toEqual([])
+      expect(storage.has('dsh_mais_remote_msgs:same-origin:anon')).toBe(false)
+    } finally { disposePinia(pinia) }
+  })
+
   it('replaces old main Bot history when a reconnect opens a different session', async () => {
     let sessionId = 'old-session'
     const page = () => ({
