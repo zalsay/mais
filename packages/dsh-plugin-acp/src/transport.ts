@@ -214,6 +214,10 @@ export function startReverseTunnelConnector(
 
     const abort = new AbortController()
     currentAbort = abort
+    const timeout = setTimeout(() => {
+      abort.abort(new Error(`registration timed out after ${config.registerTimeoutMs}ms`))
+    }, config.registerTimeoutMs)
+    timeout.unref?.()
     try {
       const res = await fetch(endpoints.registerHttpUrl, {
         method: 'POST',
@@ -246,6 +250,7 @@ export function startReverseTunnelConnector(
       }
       return false
     } finally {
+      clearTimeout(timeout)
       if (currentAbort === abort) currentAbort = undefined
     }
   }
@@ -274,6 +279,7 @@ export function startReverseTunnelConnector(
     const ws = new WebSocket(wsUrl, {
       headers,
       maxPayload: config.maxWsMessageBytes,
+      handshakeTimeout: config.handshakeTimeoutMs,
     })
     currentSocket = ws
 

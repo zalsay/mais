@@ -33,6 +33,10 @@ export interface AcpNodePluginConfig {
   reconnectMinMs?: number
   /** Maximum reconnect delay in milliseconds for reverse tunnel (default 30000). */
   reconnectMaxMs?: number
+  /** WebSocket opening-handshake timeout in milliseconds (default 15000). */
+  handshakeTimeoutMs?: number
+  /** Hub registration request timeout in milliseconds (default 15000). */
+  registerTimeoutMs?: number
   /** Maximum WebSocket JSON-RPC message size in bytes (default 32 MiB). */
   maxWsMessageBytes?: number
 }
@@ -65,6 +69,8 @@ export const Config: Schema<AcpNodePluginConfig, AcpNodeRuntimeConfig> = Schema.
   hubToken: Schema.string().role('secret').hidden().volatile(),
   reconnectMinMs: Schema.number().default(1000).description('反向隧道最小重连间隔（毫秒）'),
   reconnectMaxMs: Schema.number().default(30000).description('反向隧道最大重连间隔（毫秒）'),
+  handshakeTimeoutMs: Schema.number().default(15000).description('反向隧道 WebSocket 握手超时（毫秒）'),
+  registerTimeoutMs: Schema.number().default(15000).description('向 Mais 注册请求的超时（毫秒）'),
   maxWsMessageBytes: Schema.number().default(32 * 1024 * 1024).description('WebSocket 单消息最大字节数'),
 })
 
@@ -82,6 +88,8 @@ export interface ResolvedNodeConfig {
   readonly reconnectToggle: boolean
   readonly reconnectMinMs: number
   readonly reconnectMaxMs: number
+  readonly handshakeTimeoutMs: number
+  readonly registerTimeoutMs: number
   readonly maxWsMessageBytes: number
 }
 
@@ -111,6 +119,8 @@ export function resolveNodeConfig(raw: AcpNodeRuntimeConfig): ResolvedNodeConfig
     hubToken: apiKey,
     reconnectMinMs: Math.max(200, raw.reconnectMinMs ?? 1000),
     reconnectMaxMs: Math.max(1000, raw.reconnectMaxMs ?? 30000),
+    handshakeTimeoutMs: Math.max(100, raw.handshakeTimeoutMs ?? 15000),
+    registerTimeoutMs: Math.max(100, raw.registerTimeoutMs ?? 15000),
     maxWsMessageBytes: raw.maxWsMessageBytes ?? 32 * 1024 * 1024,
   }
 }
