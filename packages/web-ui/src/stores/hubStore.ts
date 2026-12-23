@@ -1798,13 +1798,15 @@ export const useHubStore = defineStore('hub', () => {
 
     if (options?.baseUrl !== undefined || options?.token !== undefined) resetCoordinatorView()
     client.updateConfig({ baseUrl: hubBaseUrl.value, token: webToken.value })
+    let personalLoginMissing = false
     try {
       const authStatus = await client.fetchAuthStatus()
       if (epoch !== hubConnectEpoch || homeRedirectNotice.value) return
       authChecked.value = true
       userAuthEnabled.value = authStatus.userAuthEnabled
       hasUsers.value = authStatus.hasUsers
-      if (authStatus.userAuthEnabled && !authStatus.user && !webToken.value) {
+      personalLoginMissing = authStatus.userAuthEnabled && !authStatus.user
+      if (personalLoginMissing && !webToken.value) {
         hubConnected.value = false
         handleAuthExpired()
         void refreshMaisNativeWeb()
@@ -1833,6 +1835,14 @@ export const useHubStore = defineStore('hub', () => {
       hubConnected.value = false
       const status = (error as { status?: number })?.status
       if (status === 401 || homeRedirectNotice.value) return
+      if (personalLoginMissing && status !== undefined && status >= 400 && status < 500) {
+        // The saved token did not authenticate a personal account (for example
+        // an expired session whose invalid request did not return 401). Clear
+        // it and return to the login page instead of showing a half-connected UI.
+        handleAuthExpired()
+        void refreshMaisNativeWeb()
+        return
+      }
       connectionError.value = error instanceof Error ? error.message : String(error)
     } finally {
       if (epoch === hubConnectEpoch) nodesLoading.value = false

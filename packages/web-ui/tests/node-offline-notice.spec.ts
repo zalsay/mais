@@ -9,6 +9,7 @@ let initialNodes: HubNodeInfo[]
 let joinedSessions: Array<Record<string, unknown>>
 let rpcFailure: { status: number; code: string } | undefined
 let nodesUnauthorized: boolean
+let nodesFailureStatus: number | undefined
 let userAuthEnabled: boolean
 let hasSessionUser: boolean
 let socketCount: number
@@ -47,6 +48,7 @@ beforeEach(() => {
   joinedSessions = []
   rpcFailure = undefined
   nodesUnauthorized = false
+  nodesFailureStatus = undefined
   userAuthEnabled = false
   hasSessionUser = false
   socketCount = 0
@@ -67,6 +69,7 @@ beforeEach(() => {
     }
     if (path === '/api/auth/login') return Response.json({ error: 'invalid_credentials' }, { status: 401 })
     if (path === '/api/nodes') {
+      if (nodesFailureStatus !== undefined) return Response.json({ error: 'not_found' }, { status: nodesFailureStatus })
       if (nodesUnauthorized) return Response.json({ error: 'unauthorized' }, { status: 401 })
       return Response.json({ nodes: initialNodes })
     }
@@ -242,6 +245,19 @@ describe('return to the app home', () => {
     const store = useHubStore()
     await store.connectHub()
     expect(store.authRequiresLogin).toBe(true)
+    expect(tokenStorage.has('dsh_hub_token')).toBe(false)
+    vi.advanceTimersByTime(3000)
+    expect(replaceHome).toHaveBeenCalledExactlyOnceWith('/dsh-hub/')
+  })
+
+  it('clears an expired saved token and redirects to login when the protected request fails without 401', async () => {
+    userAuthEnabled = true
+    nodesFailureStatus = 404
+    tokenStorage.set('dsh_hub_token', 'stale-token')
+    const store = useHubStore()
+    await store.connectHub()
+    expect(store.authRequiresLogin).toBe(true)
+    expect(store.webToken).toBe('')
     expect(tokenStorage.has('dsh_hub_token')).toBe(false)
     vi.advanceTimersByTime(3000)
     expect(replaceHome).toHaveBeenCalledExactlyOnceWith('/dsh-hub/')

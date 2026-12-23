@@ -50,7 +50,7 @@ const store = useHubStore()
           <span
             v-if="(todoCount ?? 0) > 0"
             class="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1 font-mono text-[10px] leading-none tabular-nums"
-            :class="viewMode === 'todos' ? 'bg-black/25 text-studio-on-accent' : 'bg-cyan-400/15 text-cyan-300'"
+            :class="viewMode === 'todos' ? 'bg-orange-400/25 text-orange-200' : 'bg-orange-400/15 text-orange-300'"
           >
             {{ todoCount }}
           </span>
