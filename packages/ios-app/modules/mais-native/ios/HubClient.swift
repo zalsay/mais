@@ -69,11 +69,12 @@ struct HubClient {
 
   init(address: String, cookie: String? = nil) throws {
     guard var components = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
-          components.scheme == "https", let host = components.host, !host.isEmpty,
+          components.scheme?.lowercased() == "https", let host = components.host, !host.isEmpty,
           components.user == nil, components.password == nil,
           components.query == nil, components.fragment == nil else {
       throw HubFailure(status: 0, code: "invalid_address", message: "请输入完整的 HTTPS Hub 地址。")
     }
+    components.scheme = "https"
     while components.percentEncodedPath.last == "/" {
       components.percentEncodedPath.removeLast()
     }
@@ -88,7 +89,7 @@ struct HubClient {
   }
 
   private func request(
-    _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil, atOrigin: Bool = false
+    _ path: String, method: String? = nil, query: [URLQueryItem] = [], body: [String: Any]? = nil, atOrigin: Bool = false
   ) throws -> URLRequest {
     guard var url = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { throw URLError(.badURL) }
     url.percentEncodedPath = atOrigin ? path : url.percentEncodedPath + "/api/" + path
@@ -98,9 +99,11 @@ struct HubClient {
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     if let cookie { request.setValue("dsh_hub_session=\(cookie)", forHTTPHeaderField: "Cookie") }
     if let body {
-      request.httpMethod = "POST"
+      request.httpMethod = method ?? "POST"
       request.httpBody = try JSONSerialization.data(withJSONObject: body)
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    } else if let method {
+      request.httpMethod = method
     }
     return request
   }
@@ -114,9 +117,9 @@ struct HubClient {
   }
 
   func json<Value: Decodable>(
-    _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil
+    _ path: String, method: String? = nil, query: [URLQueryItem] = [], body: [String: Any]? = nil
   ) async throws -> Value {
-    let (data, response) = try await Self.network.data(for: request(path, query: query, body: body))
+    let (data, response) = try await Self.network.data(for: request(path, method: method, query: query, body: body))
     try check(response, data: data)
     return try JSONDecoder().decode(Value.self, from: data)
   }

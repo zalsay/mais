@@ -179,9 +179,13 @@ private struct SignedInView: View {
         .padding(18)
         .maisPanel()
 
-        profileRow("版本", value: version, icon: "info.circle")
-          .padding(.horizontal, 15)
-          .maisPanel()
+        VStack(spacing: 0) {
+          profileRow("Hub 地址", value: identity.client.baseURL.absoluteString, icon: "globe")
+          Divider().overlay(MaisTheme.outline.opacity(0.4))
+          profileRow("版本", value: version, icon: "info.circle")
+        }
+        .padding(.horizontal, 15)
+        .maisPanel()
 
         Button(role: .destructive) {
           Task { await account.logout() }

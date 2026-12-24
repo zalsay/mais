@@ -11,6 +11,20 @@ export interface MaisBotSessionTarget {
   sessionId: string
 }
 
+export interface MaisBotRecentBotRecord {
+  readonly serverId: string
+  readonly sessionId: string
+  readonly openedAt: number
+  readonly title?: string
+  readonly serverName?: string
+  readonly modelLabel?: string
+  readonly cwd?: string
+  readonly summaryText?: string
+  readonly lastMessageText?: string
+  readonly lastMessageAt?: number
+  readonly updatedAt?: number
+}
+
 export interface MaisBotSessionAccess {
   botId: string
   shareId: string | null
@@ -161,6 +175,34 @@ export class HubClient {
       signal,
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ items }),
+    })
+  }
+
+  async fetchMaisBotRecentBots(signal?: AbortSignal): Promise<{ readonly items: readonly MaisBotRecentBotRecord[] }> {
+    return this.requestJson('/api/mais-bot/recent-bots', { signal })
+  }
+
+  async saveMaisBotRecentBot(record: MaisBotRecentBotRecord, signal?: AbortSignal): Promise<{ readonly items: readonly MaisBotRecentBotRecord[] }> {
+    return this.requestJson('/api/mais-bot/recent-bots', {
+      method: 'PUT',
+      signal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(record),
+    })
+  }
+
+  async removeMaisBotRecentBot(target: MaisBotSessionTarget, signal?: AbortSignal): Promise<{ readonly items: readonly MaisBotRecentBotRecord[] }> {
+    const query = new URLSearchParams({ serverId: target.serverId, sessionId: target.sessionId })
+    return this.requestJson(`/api/mais-bot/recent-bots?${query.toString()}`, {
+      method: 'DELETE',
+      signal,
+    })
+  }
+
+  async clearMaisBotRecentBots(signal?: AbortSignal): Promise<{ readonly items: readonly MaisBotRecentBotRecord[] }> {
+    return this.requestJson('/api/mais-bot/recent-bots', {
+      method: 'DELETE',
+      signal,
     })
   }
 

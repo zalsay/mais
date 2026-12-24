@@ -8,6 +8,202 @@ import type {
   ToolCallEntry,
 } from '../types.js'
 
+import { isWorkspaceVisibleSession } from './sessionGroups.js'
+
+export const MAX_RECENT_BOTS = 8
+
+export interface RecentBotRecord {
+  readonly serverId: string
+  readonly sessionId: string
+  readonly openedAt: number
+  readonly title?: string
+  readonly serverName?: string
+  readonly modelLabel?: string
+  readonly cwd?: string
+  readonly summaryText?: string
+  readonly lastMessageText?: string
+  readonly lastMessageAt?: number
+  readonly updatedAt?: number
+}
+
+export interface RecentBotItem {
+  readonly key: string
+  readonly serverId: string
+  readonly sessionId: string
+  readonly openedAt: number
+  readonly displayName: string
+  readonly alias?: string
+  readonly originalTitle?: string
+  readonly serverName: string
+  readonly modelLabel?: string
+  readonly cwd?: string
+  readonly summaryText?: string
+  readonly lastMessageText?: string
+  readonly lastMessageAt?: number
+  readonly statusCategory: SessionStatusCategory
+  readonly online: boolean
+  readonly isJoined: boolean
+  readonly canSend: boolean
+  readonly updatedAt: number
+  readonly botShape?: string
+  readonly botColor?: string
+}
+
+function optionalTrimmedString(value: unknown, maxLen = 512): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed ? trimmed.slice(0, maxLen) : undefined
+}
+
+function optionalTimestamp(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > 8.64e15) {
+    return undefined
+  }
+  return Math.trunc(value)
+}
+
+export function parseStoredRecentBots(raw: unknown, limit = MAX_RECENT_BOTS): RecentBotRecord[] {
+  if (!Array.isArray(raw)) return []
+  const byKey = new Map<string, RecentBotRecord>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const entry = item as Record<string, unknown>
+    const serverId = optionalTrimmedString(entry['serverId'], 256)
+    const sessionId = optionalTrimmedString(entry['sessionId'], 256)
+    const openedAt = optionalTimestamp(entry['openedAt'])
+    if (!serverId || !sessionId || !openedAt) continue
+
+    const record: RecentBotRecord = {
+      serverId,
+      sessionId,
+      openedAt,
+      ...(optionalTrimmedString(entry['title'], 256) ? { title: optionalTrimmedString(entry['title'], 256) } : {}),
+      ...(optionalTrimmedString(entry['serverName'], 256) ? { serverName: optionalTrimmedString(entry['serverName'], 256) } : {}),
+      ...(optionalTrimmedString(entry['modelLabel'], 256) ? { modelLabel: optionalTrimmedString(entry['modelLabel'], 256) } : {}),
+      ...(optionalTrimmedString(entry['cwd'], 1024) ? { cwd: optionalTrimmedString(entry['cwd'], 1024) } : {}),
+      ...(optionalTrimmedString(entry['summaryText'], 512) ? { summaryText: optionalTrimmedString(entry['summaryText'], 512) } : {}),
+      ...(optionalTrimmedString(entry['lastMessageText'], 512) ? { lastMessageText: optionalTrimmedString(entry['lastMessageText'], 512) } : {}),
+      ...(optionalTimestamp(entry['lastMessageAt']) ? { lastMessageAt: optionalTimestamp(entry['lastMessageAt']) } : {}),
+      ...(optionalTimestamp(entry['updatedAt']) ? { updatedAt: optionalTimestamp(entry['updatedAt']) } : {}),
+    }
+
+    const key = `${serverId}::${sessionId}`
+    const prev = byKey.get(key)
+    if (!prev || record.openedAt > prev.openedAt) {
+      byKey.set(key, record)
+    }
+  }
+  return [...byKey.values()]
+    .sort((a, b) => b.openedAt - a.openedAt)
+    .slice(0, Math.max(0, limit))
+}
+
+export function upsertRecentBotRecord(
+  existing: ReadonlyArray<RecentBotRecord>,
+  incoming: Omit<RecentBotRecord, 'openedAt'> & { readonly openedAt?: number },
+  limit = MAX_RECENT_BOTS,
+): RecentBotRecord[] {
+  const serverId = optionalTrimmedString(incoming.serverId, 256)
+  const sessionId = optionalTrimmedString(incoming.sessionId, 256)
+  if (!serverId || !sessionId) return [...existing]
+
+  const key = `${serverId}::${sessionId}`
+  const prior = existing.find(item => `${item.serverId}::${item.sessionId}` === key)
+  const openedAt = optionalTimestamp(incoming.openedAt) ?? Date.now()
+
+  const pickString = (next: string | undefined, prev: string | undefined, maxLen = 512): string | undefined =>
+    optionalTrimmedString(next, maxLen) ?? optionalTrimmedString(prev, maxLen)
+  const pickTime = (next: number | undefined, prev: number | undefined): number | undefined =>
+    optionalTimestamp(next) ?? optionalTimestamp(prev)
+
+  const title = pickString(incoming.title, prior?.title, 256)
+  const serverName = pickString(incoming.serverName, prior?.serverName, 256)
+  const modelLabel = pickString(incoming.modelLabel, prior?.modelLabel, 256)
+  const cwd = pickString(incoming.cwd, prior?.cwd, 1024)
+  const summaryText = pickString(incoming.summaryText, prior?.summaryText, 512)
+  const lastMessageText = pickString(incoming.lastMessageText, prior?.lastMessageText, 512)
+  const lastMessageAt = pickTime(incoming.lastMessageAt, prior?.lastMessageAt)
+  const updatedAt = pickTime(incoming.updatedAt, prior?.updatedAt)
+
+  const merged: RecentBotRecord = {
+    serverId,
+    sessionId,
+    openedAt,
+    ...(title ? { title } : {}),
+    ...(serverName ? { serverName } : {}),
+    ...(modelLabel ? { modelLabel } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(summaryText ? { summaryText } : {}),
+    ...(lastMessageText ? { lastMessageText } : {}),
+    ...(lastMessageAt ? { lastMessageAt } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+  }
+
+  const remaining = existing.filter(item => `${item.serverId}::${item.sessionId}` !== key)
+  return [merged, ...remaining]
+    .sort((a, b) => b.openedAt - a.openedAt)
+    .slice(0, Math.max(0, limit))
+}
+
+export function buildRecentBotsList(
+  records: ReadonlyArray<RecentBotRecord>,
+  liveSessions: ReadonlyArray<HubSessionView>,
+  joinedSessions: ReadonlyArray<MaisBotJoinedSession>,
+  nodes: ReadonlyArray<HubNodeInfo>,
+  appearanceLookup: (serverId: string) => { readonly botShape?: string; readonly botColor?: string },
+  options?: {
+    readonly hideMissingNodes?: boolean
+    readonly loadedServerIds?: ReadonlySet<string>
+  },
+): RecentBotItem[] {
+  const sessionByKey = new Map(liveSessions.map(s => [s.key, s]))
+  const joinedByKey = new Map(joinedSessions.map(j => [`${j.serverId}::${j.sessionId}`, j]))
+  const nodeById = new Map(nodes.map(n => [n.serverId, n]))
+
+  const items: RecentBotItem[] = []
+  for (const record of records) {
+    const key = `${record.serverId}::${record.sessionId}`
+    const live = sessionByKey.get(key)
+    const joined = joinedByKey.get(key)
+    const node = nodeById.get(record.serverId)
+
+    if (live && !isWorkspaceVisibleSession(live)) continue
+    if (options?.hideMissingNodes && !node) continue
+    if (options?.loadedServerIds?.has(record.serverId) && !live && !joined) continue
+
+    const appearance = appearanceLookup(record.serverId)
+    const originalTitle = live?.title?.trim() || joined?.label?.trim() || record.title?.trim() || ''
+    const alias = joined?.alias?.trim() || undefined
+    const displayName = alias || originalTitle || `Session ${record.sessionId.slice(0, 8)}`
+    const online = node ? node.status === 'online' : (joined ? joined.online : false)
+    const serverName = live?.serverName || node?.displayName || record.serverName || record.serverId
+
+    items.push({
+      key,
+      serverId: record.serverId,
+      sessionId: record.sessionId,
+      openedAt: record.openedAt,
+      displayName,
+      ...(alias ? { alias } : {}),
+      ...(originalTitle ? { originalTitle } : {}),
+      serverName,
+      ...(live?.modelLabel || record.modelLabel ? { modelLabel: live?.modelLabel || record.modelLabel } : {}),
+      ...(live?.cwd || record.cwd ? { cwd: live?.cwd || record.cwd } : {}),
+      ...(live?.summaryText || record.summaryText ? { summaryText: live?.summaryText || record.summaryText } : {}),
+      ...(live?.lastMessageText ?? record.lastMessageText ? { lastMessageText: live?.lastMessageText ?? record.lastMessageText } : {}),
+      ...(live?.lastMessageAt ?? record.lastMessageAt ? { lastMessageAt: live?.lastMessageAt ?? record.lastMessageAt } : {}),
+      statusCategory: live?.statusCategory ?? 'idle',
+      online,
+      isJoined: Boolean(joined),
+      canSend: joined ? joined.canSend : true,
+      updatedAt: live?.updatedAt ?? record.updatedAt ?? record.openedAt,
+      botShape: appearance.botShape,
+      botColor: appearance.botColor,
+    })
+  }
+  return items
+}
+
 export interface JoinedBotItem {
   readonly key: string
   readonly shareId: string
@@ -275,20 +471,16 @@ export interface ConnectionTarget<T> {
 }
 
 export function selectConnectionTargets<T>(
-  joinedTargets: ReadonlyArray<ConnectionTarget<T>>,
-  serverTargets: ReadonlyArray<ConnectionTarget<T>>,
+  ...targetGroups: ReadonlyArray<ReadonlyArray<ConnectionTarget<T>>>
 ): ConnectionTarget<T>[] {
   const result: ConnectionTarget<T>[] = []
   const seen = new Set<string>()
-  for (const item of joinedTargets) {
-    if (!item.key || seen.has(item.key)) continue
-    seen.add(item.key)
-    result.push(item)
-  }
-  for (const item of serverTargets) {
-    if (!item.key || seen.has(item.key)) continue
-    seen.add(item.key)
-    result.push(item)
+  for (const group of targetGroups) {
+    for (const item of group) {
+      if (!item.key || seen.has(item.key)) continue
+      seen.add(item.key)
+      result.push(item)
+    }
   }
   return result
 }

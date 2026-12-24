@@ -43,7 +43,13 @@ import type {
   TodoEntry,
 } from '../types.js'
 import { appendIdentifiedAcpText, applyAcpSessionUpdate } from '../utils/acpNotification.js'
-import { extractLatestMessagePreview } from '../utils/botWorkspace.js'
+import {
+  extractLatestMessagePreview,
+  MAX_RECENT_BOTS,
+  parseStoredRecentBots,
+  upsertRecentBotRecord,
+  type RecentBotRecord,
+} from '../utils/botWorkspace.js'
 import { basenameOfPath, buildNodeMediaUrl, isImageFilePath } from '../utils/mediaUrl.js'
 import { groupSessionsByTitle, isWorkspaceVisibleSession } from '../utils/sessionGroups.js'
 
@@ -702,6 +708,10 @@ export const useHubStore = defineStore('hub', () => {
   const maisBotAccessAvailable = ref<boolean | null>(null)
   const maisBotSessionsError = ref<string>()
   const maisBotSendBusy = ref(false)
+  const recentBots = ref<RecentBotRecord[]>([])
+  let loadedRecentBotsKey: string | undefined
+  let recentBotsFetchRequest: AbortController | undefined
+  let recentBotsMutationEpoch = 0
   const maisBotModelConfig = ref<MaisBotModelConfig | undefined>()
   const maisBotModelError = ref<string>()
   const maisBotModelSaving = ref(false)
@@ -751,6 +761,206 @@ export const useHubStore = defineStore('hub', () => {
     // v2 ignores pre-native mention-history cache left over from the old
     // coordinator chat, which otherwise leaks into the native main transcript.
     return `dsh_mais_remote_msgs:v2:${legacyMentionStorageKey().slice('dsh_mais_remote_msgs:'.length)}`
+  }
+
+  function recentBotsStorageKey(): string {
+    const base = hubBaseUrl.value.trim() || 'same-origin'
+    const owner = currentUser.value?.username || 'anon'
+    return `dsh_hub_recent_bots:v1:${base}:${owner}`
+  }
+
+  function writeRecentBotsCache(): void {
+    try {
+      localStorage?.setItem?.(recentBotsStorageKey(), JSON.stringify(recentBots.value))
+    } catch {
+      // Ignore storage quota / private mode failures
+    }
+  }
+
+  function serializeRecentBotForServer(record: RecentBotRecord): RecentBotRecord {
+    const pickStr = (value: string | undefined, maxLen: number): string | undefined => {
+      const trimmed = value?.trim()
+      return trimmed ? trimmed.slice(0, maxLen) : undefined
+    }
+    const pickTs = (value: number | undefined): number | undefined =>
+      typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 8.64e15
+        ? Math.trunc(value)
+        : undefined
+    const title = pickStr(record.title, 256)
+    const serverName = pickStr(record.serverName, 256)
+    const modelLabel = pickStr(record.modelLabel, 256)
+    const cwd = pickStr(record.cwd, 1024)
+    const summaryText = pickStr(record.summaryText, 512)
+    const lastMessageText = pickStr(record.lastMessageText, 512)
+    const lastMessageAt = pickTs(record.lastMessageAt)
+    const updatedAt = pickTs(record.updatedAt)
+    return {
+      serverId: record.serverId.trim().slice(0, 128),
+      sessionId: record.sessionId.trim().slice(0, 128),
+      openedAt: pickTs(record.openedAt) ?? Date.now(),
+      ...(title ? { title } : {}),
+      ...(serverName ? { serverName } : {}),
+      ...(modelLabel ? { modelLabel } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(summaryText ? { summaryText } : {}),
+      ...(lastMessageText ? { lastMessageText } : {}),
+      ...(lastMessageAt ? { lastMessageAt } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
+    }
+  }
+
+  async function refreshRecentBotsFromServer(): Promise<void> {
+    if (!currentUser.value) return
+    recentBotsFetchRequest?.abort()
+    const request = recentBotsFetchRequest = new AbortController()
+    const key = recentBotsStorageKey()
+    const startEpoch = recentBotsMutationEpoch
+    try {
+      const res = await client.fetchMaisBotRecentBots(request.signal).catch(() => undefined)
+      if (
+        !res
+        || !Array.isArray(res.items)
+        || request.signal.aborted
+        || recentBotsFetchRequest !== request
+        || recentBotsStorageKey() !== key
+        || recentBotsMutationEpoch !== startEpoch
+      ) {
+        return
+      }
+      recentBots.value = parseStoredRecentBots(res.items, MAX_RECENT_BOTS)
+      writeRecentBotsCache()
+    } finally {
+      if (recentBotsFetchRequest === request) recentBotsFetchRequest = undefined
+    }
+  }
+
+  function loadRecentBots(force = false): void {
+    const key = recentBotsStorageKey()
+    if (!force && loadedRecentBotsKey === key) return
+    loadedRecentBotsKey = key
+    try {
+      const raw = localStorage?.getItem?.(key)
+      recentBots.value = raw ? parseStoredRecentBots(JSON.parse(raw) as unknown, MAX_RECENT_BOTS) : []
+    } catch {
+      recentBots.value = []
+    }
+    if (currentUser.value) {
+      void refreshRecentBotsFromServer()
+    }
+  }
+
+  function recordRecentBot(
+    input: Omit<RecentBotRecord, 'openedAt'> & { readonly openedAt?: number },
+  ): void {
+    loadRecentBots()
+    const k = sessionKey(input.serverId, input.sessionId)
+    const live = sessionsMap.value.get(k)
+    const joined = maisBotSessions.value.find(
+      item => item.serverId === input.serverId && item.sessionId === input.sessionId,
+    )
+    const node = nodes.value.find(n => n.serverId === input.serverId)
+    const enriched: Omit<RecentBotRecord, 'openedAt'> & { readonly openedAt?: number } = {
+      ...input,
+      title: input.title ?? live?.title ?? joined?.label,
+      serverName: input.serverName ?? live?.serverName ?? node?.displayName,
+      modelLabel: input.modelLabel ?? live?.modelLabel,
+      cwd: input.cwd ?? live?.cwd,
+      summaryText: input.summaryText ?? live?.summaryText,
+      lastMessageText: input.lastMessageText ?? live?.lastMessageText,
+      lastMessageAt: input.lastMessageAt ?? live?.lastMessageAt,
+      updatedAt: input.updatedAt ?? live?.updatedAt,
+    }
+    recentBots.value = upsertRecentBotRecord(recentBots.value, enriched, MAX_RECENT_BOTS)
+    writeRecentBotsCache()
+    const epoch = ++recentBotsMutationEpoch
+    const key = recentBotsStorageKey()
+    const merged = recentBots.value.find(item => sessionKey(item.serverId, item.sessionId) === k)
+    if (currentUser.value && merged) {
+      void client.saveMaisBotRecentBot(serializeRecentBotForServer(merged))
+        .then((res) => {
+          if (res && Array.isArray(res.items) && recentBotsStorageKey() === key && recentBotsMutationEpoch === epoch) {
+            recentBots.value = parseStoredRecentBots(res.items, MAX_RECENT_BOTS)
+            writeRecentBotsCache()
+          }
+        })
+        .catch(() => undefined)
+    }
+  }
+
+  function syncRecentBotSnapshot(session: HubSessionView): void {
+    const idx = recentBots.value.findIndex(
+      item => item.serverId === session.serverId && item.sessionId === session.sessionId,
+    )
+    if (idx < 0) return
+    const prev = recentBots.value[idx]!
+    const next: RecentBotRecord = {
+      ...prev,
+      ...(session.title?.trim() ? { title: session.title.trim() } : {}),
+      ...(session.serverName?.trim() ? { serverName: session.serverName.trim() } : {}),
+      ...(session.modelLabel?.trim() ? { modelLabel: session.modelLabel.trim() } : {}),
+      ...(session.cwd?.trim() ? { cwd: session.cwd.trim() } : {}),
+      ...(session.summaryText?.trim() ? { summaryText: session.summaryText.trim() } : {}),
+      ...(session.lastMessageText?.trim() ? { lastMessageText: session.lastMessageText.trim() } : {}),
+      ...(session.lastMessageAt ? { lastMessageAt: session.lastMessageAt } : {}),
+      ...(session.updatedAt ? { updatedAt: session.updatedAt } : {}),
+    }
+    if (
+      next.title === prev.title
+      && next.serverName === prev.serverName
+      && next.modelLabel === prev.modelLabel
+      && next.cwd === prev.cwd
+      && next.summaryText === prev.summaryText
+      && next.lastMessageText === prev.lastMessageText
+      && next.lastMessageAt === prev.lastMessageAt
+      && next.updatedAt === prev.updatedAt
+    ) {
+      return
+    }
+    const copy = [...recentBots.value]
+    copy[idx] = next
+    recentBots.value = copy
+    writeRecentBotsCache()
+    if (currentUser.value) {
+      void client.saveMaisBotRecentBot(serializeRecentBotForServer(next)).catch(() => undefined)
+    }
+  }
+
+  function removeRecentBot(
+    target: string | { readonly serverId: string; readonly sessionId: string },
+  ): void {
+    loadRecentBots()
+    let serverId: string
+    let sessionId: string
+    let key: string
+    if (typeof target === 'string') {
+      key = target
+      const sep = target.indexOf('::')
+      serverId = sep >= 0 ? target.slice(0, sep) : ''
+      sessionId = sep >= 0 ? target.slice(sep + 2) : ''
+    } else {
+      serverId = target.serverId
+      sessionId = target.sessionId
+      key = sessionKey(serverId, sessionId)
+    }
+    const next = recentBots.value.filter(item => sessionKey(item.serverId, item.sessionId) !== key)
+    if (next.length === recentBots.value.length) return
+    recentBots.value = next
+    writeRecentBotsCache()
+    ++recentBotsMutationEpoch
+    if (currentUser.value && serverId.trim() && sessionId.trim()) {
+      void client.removeMaisBotRecentBot({ serverId: serverId.trim(), sessionId: sessionId.trim() }).catch(() => undefined)
+    }
+  }
+
+  function clearRecentBots(): void {
+    loadRecentBots()
+    if (recentBots.value.length === 0) return
+    recentBots.value = []
+    writeRecentBotsCache()
+    ++recentBotsMutationEpoch
+    if (currentUser.value) {
+      void client.clearMaisBotRecentBots().catch(() => undefined)
+    }
   }
 
   function serializeMentionForServer(item: CoordinatorMessage): CoordinatorMessage {
@@ -1825,6 +2035,7 @@ export const useHubStore = defineStore('hub', () => {
       }
       currentUser.value = authStatus.user
       loadMentionHistory()
+      loadRecentBots()
       authRequiresLogin.value = false
       void refreshMaisNativeWeb()
       if (authStatus.user) void refreshMaisBotSessions()
@@ -2018,6 +2229,24 @@ export const useHubStore = defineStore('hub', () => {
           running: false,
           blank: false,
         })
+      } else {
+        const node = nodes.value.find(n => n.serverId === serverId)
+        const sessionLoadDone = serverSessionLoads.value.get(serverId)?.status === 'loaded'
+        if (!node || node.status !== 'online' || !sessionLoadDone) {
+          const recent = recentBots.value.find(item => item.serverId === serverId && item.sessionId === sessionId)
+          if (recent) {
+            cur = upsertSessionFromSummary({
+              serverId,
+              sessionId,
+              serverName: node?.displayName ?? recent.serverName ?? serverId,
+              ...(recent.title ? { title: recent.title } : {}),
+              ...(recent.cwd ? { cwd: recent.cwd } : {}),
+              updatedAt: recent.updatedAt ?? recent.openedAt,
+              running: false,
+              blank: false,
+            })
+          }
+        }
       }
     }
     if (!cur || !isWorkspaceVisibleSession(cur)) return
@@ -2076,7 +2305,7 @@ export const useHubStore = defineStore('hub', () => {
           lastError: latest.lastError,
         })
         const latestPreview = extractLatestMessagePreview(folded.messages)
-        sessionsMap.value.set(k, {
+        const updatedSession: HubSessionView = {
           ...latest,
           messages: folded.messages,
           todos: folded.todos.length > 0 ? folded.todos : latest.todos,
@@ -2094,7 +2323,9 @@ export const useHubStore = defineStore('hub', () => {
           summaryText: latestPreview?.text ?? latest.summaryText,
           lastMessageText: latestPreview?.text ?? latest.lastMessageText,
           lastMessageAt: latestPreview?.time ?? latest.lastMessageAt,
-        })
+        }
+        sessionsMap.value.set(k, updatedSession)
+        syncRecentBotSnapshot(updatedSession)
       } catch (err) {
         const latest = sessionsMap.value.get(k) ?? cur
         sessionsMap.value.set(k, {
@@ -2144,12 +2375,14 @@ export const useHubStore = defineStore('hub', () => {
           if (!latest || latest.historyLoaded) return
           const folded = foldRawEventsToTimeline(res.events, latest.running)
           const preview = extractLatestMessagePreview(folded.messages)
-          sessionsMap.value.set(k, {
+          const updatedSession: HubSessionView = {
             ...latest,
             lastMessageText: preview?.text ?? '',
             lastMessageAt: preview?.time ?? latest.lastMessageAt,
             summaryText: preview?.text || latest.summaryText,
-          })
+          }
+          sessionsMap.value.set(k, updatedSession)
+          syncRecentBotSnapshot(updatedSession)
         } catch {
           // Preview lookup is best-effort for card summaries.
         } finally {
@@ -2638,7 +2871,9 @@ export const useHubStore = defineStore('hub', () => {
       sessionId: cur.sessionId,
       title: trimmed,
     })
-    sessionsMap.value.set(cur.key, { ...cur, title: trimmed })
+    const renamed: HubSessionView = { ...cur, title: trimmed }
+    sessionsMap.value.set(cur.key, renamed)
+    syncRecentBotSnapshot(renamed)
   }
 
   async function createNewSession(params: { serverId: string; cwd: string; agentPreset?: string }): Promise<void> {
@@ -2856,6 +3091,11 @@ export const useHubStore = defineStore('hub', () => {
     coordinatorMessages.value = []
     coordinatorRemoteMessages.value = []
     loadedMentionKey = undefined
+    recentBotsFetchRequest?.abort()
+    recentBotsFetchRequest = undefined
+    ++recentBotsMutationEpoch
+    recentBots.value = []
+    loadedRecentBotsKey = undefined
     stopMentionSyncTimer()
     mentionSyncInFlight.clear()
     mentionObservedRunning.clear()
@@ -3318,6 +3558,11 @@ export const useHubStore = defineStore('hub', () => {
     maisBotAccessAvailable,
     maisBotSessionsError,
     maisBotSendBusy,
+    recentBots,
+    recordRecentBot,
+    removeRecentBot,
+    clearRecentBots,
+    refreshRecentBotsFromServer,
     refreshMaisBotSessions,
     sendMaisBotSessionMessage,
     syncPendingMentionMessages,

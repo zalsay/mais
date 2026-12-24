@@ -103,6 +103,38 @@ it('retains receipts across reopen, does not replay unfinished sends, and isolat
     })
     expect(ledger.renameGrant('alice', { serverId: 'node-a', sessionId: 'original' }, null)?.alias).toBeUndefined()
     expect(ledger.listGrants('alice')[0]?.alias).toBeUndefined()
+
+    // Recent Bots preserve latest openedAt, coalesce metadata, prune to limit, persist across reopen, and isolate users
+    expect(ledger.upsertRecentBot('alice', {
+      serverId: 'node-a',
+      sessionId: 's-1',
+      openedAt: 2000,
+      title: 'Session 1',
+      cwd: '/repo',
+    }, 2)).toEqual([
+      { serverId: 'node-a', sessionId: 's-1', openedAt: 2000, title: 'Session 1', cwd: '/repo' },
+    ])
+    // Older metadata sync must not rewind openedAt, while filling new preview fields
+    expect(ledger.upsertRecentBot('alice', {
+      serverId: 'node-a',
+      sessionId: 's-1',
+      openedAt: 1500,
+      summaryText: 'Synced preview',
+    }, 2)).toEqual([
+      { serverId: 'node-a', sessionId: 's-1', openedAt: 2000, title: 'Session 1', cwd: '/repo', summaryText: 'Synced preview' },
+    ])
+    ledger.upsertRecentBot('alice', { serverId: 'node-a', sessionId: 's-2', openedAt: 3000, title: 'Session 2' }, 2)
+    ledger.upsertRecentBot('alice', { serverId: 'node-b', sessionId: 's-3', openedAt: 4000, title: 'Session 3' }, 2)
+    ledger.upsertRecentBot('bob', { serverId: 'node-a', sessionId: 'bob-1', openedAt: 5000, title: 'Bob Session' }, 2)
+    ledger.close()
+    ledger = await BotDispatchLedger.open(path)
+    expect(ledger.listRecentBots('alice', 8).map(item => item.sessionId)).toEqual(['s-3', 's-2'])
+    expect(ledger.listRecentBots('bob', 8).map(item => item.sessionId)).toEqual(['bob-1'])
+    ledger.removeRecentBot('alice', { serverId: 'node-a', sessionId: 's-2' })
+    expect(ledger.listRecentBots('alice', 8).map(item => item.sessionId)).toEqual(['s-3'])
+    ledger.clearRecentBots('alice')
+    expect(ledger.listRecentBots('alice', 8)).toEqual([])
+    expect(ledger.listRecentBots('bob', 8).map(item => item.sessionId)).toEqual(['bob-1'])
   } finally {
     ledger?.close()
     await rm(dir, { recursive: true, force: true })

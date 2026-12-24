@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { HubNodeInfo } from '@dsh-hub/protocol'
 import type { MaisBotJoinedSession } from '../src/api/hubClient.js'
 import type { HubSessionView } from '../src/types.js'
-import { buildBotDisplayMessages, buildJoinedBotsList, extractLatestMessagePreview, formatCoordinatorThinkingLabel, formatRecentMessageTime, isJoinedBotHistoryLoading, isJoinedBotsListLoading, resolveMentionAppearance, resolveSessionCardPreview, selectConnectionTargets } from '../src/utils/botWorkspace.js'
+import { buildBotDisplayMessages, buildJoinedBotsList, buildRecentBotsList, extractLatestMessagePreview, formatCoordinatorThinkingLabel, formatRecentMessageTime, isJoinedBotHistoryLoading, isJoinedBotsListLoading, parseStoredRecentBots, resolveMentionAppearance, resolveSessionCardPreview, selectConnectionTargets, upsertRecentBotRecord } from '../src/utils/botWorkspace.js'
 import { effectiveBotColor } from '../src/utils/botCatalog.js'
 import { resolveSessionModelEfforts } from '../src/utils/reasoningEffort.js'
 import { foldRawEventsToTimeline, useHubStore } from '../src/stores/hubStore.js'
@@ -640,6 +640,269 @@ describe('selectConnectionTargets', () => {
     )).toEqual([
       { key: 'n1::s1', status: 'idle', target: 'server-s1' },
     ])
+  })
+
+  it('deduplicates across recent, joined, and server target groups in priority order', () => {
+    const picked = selectConnectionTargets(
+      [{ key: 'n1::s1', status: 'running', target: 'recent-s1' }],
+      [
+        { key: 'n1::s1', status: 'running', target: 'joined-s1' },
+        { key: 'n2::s2', status: 'idle', target: 'joined-s2' },
+      ],
+      [
+        { key: 'n2::s2', status: 'idle', target: 'server-s2' },
+        { key: 'n3::s3', status: 'pending', target: 'server-s3' },
+      ],
+    )
+    expect(picked).toEqual([
+      { key: 'n1::s1', status: 'running', target: 'recent-s1' },
+      { key: 'n2::s2', status: 'idle', target: 'joined-s2' },
+      { key: 'n3::s3', status: 'pending', target: 'server-s3' },
+    ])
+  })
+})
+
+describe('recent bots list', () => {
+  it('parses, deduplicates, merges, orders, and caps stored recent bot records', () => {
+    const parsed = parseStoredRecentBots([
+      null,
+      { serverId: ' ', sessionId: 's1', openedAt: 100 },
+      { serverId: 'n1', sessionId: 's1', openedAt: 100, title: 'Old' },
+      { serverId: 'n1', sessionId: 's1', openedAt: 200, title: 'New' },
+      { serverId: 'n2', sessionId: 's2', openedAt: 150, title: 'Second' },
+      { serverId: 'n3', sessionId: 's3', openedAt: -5 },
+    ], 5)
+    expect(parsed).toEqual([
+      { serverId: 'n1', sessionId: 's1', openedAt: 200, title: 'New' },
+      { serverId: 'n2', sessionId: 's2', openedAt: 150, title: 'Second' },
+    ])
+
+    let list = upsertRecentBotRecord([], { serverId: 'n1', sessionId: 's1', title: 'Alpha', cwd: '/repo', openedAt: 100 }, 2)
+    list = upsertRecentBotRecord(list, { serverId: 'n2', sessionId: 's2', title: 'Beta', openedAt: 200 }, 2)
+    list = upsertRecentBotRecord(list, { serverId: 'n1', sessionId: 's1', summaryText: 'Latest preview', openedAt: 300 }, 2)
+    expect(list).toEqual([
+      { serverId: 'n1', sessionId: 's1', title: 'Alpha', cwd: '/repo', summaryText: 'Latest preview', openedAt: 300 },
+      { serverId: 'n2', sessionId: 's2', title: 'Beta', openedAt: 200 },
+    ])
+
+    list = upsertRecentBotRecord(list, { serverId: 'n3', sessionId: 's3', title: 'Gamma', openedAt: 400 }, 2)
+    expect(list.map(item => item.sessionId)).toEqual(['s3', 's1'])
+  })
+
+  it('enriches recent bots from live sessions, joined bots, and nodes while filtering invalid entries', () => {
+    const nodes: HubNodeInfo[] = [
+      { serverId: 'n1', displayName: 'MacBook', transport: 'reverse', status: 'online' },
+      { serverId: 'n2', displayName: 'Mini', transport: 'reverse', status: 'offline' },
+    ]
+    const joined: MaisBotJoinedSession[] = [
+      {
+        shareId: 'sh-1',
+        serverId: 'n1',
+        sessionId: 's1',
+        label: '原会话标题',
+        alias: '代码助手',
+        online: true,
+        canSend: false,
+        source: 'web',
+      },
+    ]
+    const liveSessions: HubSessionView[] = [
+      makeSession({
+        serverId: 'n1',
+        sessionId: 's1',
+        serverName: 'MacBook',
+        title: '原会话标题',
+        statusCategory: 'running',
+        lastMessageText: '已完成重构',
+      }),
+      makeSession({
+        serverId: 'n1',
+        sessionId: 'sub-1',
+        origin: 'subagent',
+        parentSessionId: 's1',
+      }),
+    ]
+    const records = [
+      { serverId: 'n1', sessionId: 's1', openedAt: 500 },
+      { serverId: 'n2', sessionId: 's2', openedAt: 400, title: '离线会话', summaryText: '缓存摘要' },
+      { serverId: 'n1', sessionId: 'sub-1', openedAt: 300, title: 'Subagent' },
+      { serverId: 'n1', sessionId: 'deleted', openedAt: 200, title: '已删除' },
+      { serverId: 'missing', sessionId: 's9', openedAt: 100, title: '缺失节点' },
+    ]
+
+    const result = buildRecentBotsList(
+      records,
+      liveSessions,
+      joined,
+      nodes,
+      serverId => ({ botShape: serverId === 'n1' ? 'whale' : 'bot', botColor: '#4D6BFE' }),
+      {
+        hideMissingNodes: true,
+        loadedServerIds: new Set(['n1']),
+      },
+    )
+
+    expect(result).toHaveLength(2)
+    expect(result[0]).toMatchObject({
+      key: 'n1::s1',
+      displayName: '代码助手',
+      originalTitle: '原会话标题',
+      serverName: 'MacBook',
+      statusCategory: 'running',
+      online: true,
+      isJoined: true,
+      canSend: false,
+      lastMessageText: '已完成重构',
+      botShape: 'whale',
+    })
+    expect(result[1]).toMatchObject({
+      key: 'n2::s2',
+      displayName: '离线会话',
+      serverName: 'Mini',
+      online: false,
+      isJoined: false,
+      summaryText: '缓存摘要',
+    })
+  })
+
+  it('places the recent bots section above joined bots in AgentCardsCanvas and routes card clicks through openBotCard', async () => {
+    const canvas = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/AgentCardsCanvas.vue'), 'utf8')
+    const recentIdx = canvas.indexOf('aria-label="最近进入对话的 Bot"')
+    const joinedIdx = canvas.indexOf('aria-label="已加入 Mais Bot 的会话"')
+    expect(recentIdx).toBeGreaterThan(-1)
+    expect(joinedIdx).toBeGreaterThan(recentIdx)
+    expect(canvas).toContain('aria-label="清空最近列表"')
+    expect(canvas).toContain('从最近移除')
+    const template = canvas.slice(canvas.indexOf('<template>'))
+    expect(template).toContain('openBotCard(')
+    expect(template).not.toContain('store.openSession(')
+  })
+
+  it('syncs recent bots across devices via /api/mais-bot/recent-bots with per-user isolation and offline open support', async () => {
+    const deviceAStorage = new Map<string, string>()
+    const deviceBStorage = new Map<string, string>()
+    let activeStorage = deviceAStorage
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => activeStorage.get(k) ?? null,
+      setItem: (k: string, v: string) => { activeStorage.set(k, v) },
+      removeItem: (k: string) => { activeStorage.delete(k) },
+    })
+    vi.stubGlobal('location', new URL('https://hub.test/'))
+    vi.stubGlobal('WebSocket', class extends EventTarget { close() {} })
+
+    const serverRecentByUser = new Map<string, Array<Record<string, unknown>>>()
+    let currentUsername = 'alice'
+    const getServerItems = (user: string) => [...(serverRecentByUser.get(user) ?? [])]
+      .sort((a, b) => Number(b['openedAt']) - Number(a['openedAt']))
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const parsed = new URL(url, 'https://hub.test')
+      const path = parsed.pathname
+      if (path === '/api/auth/status') {
+        return Response.json({
+          userAuthEnabled: true,
+          user: { username: currentUsername, displayName: currentUsername, role: 'user', createdAt: '1', updatedAt: '1' },
+        })
+      }
+      if (path === '/api/nodes') {
+        return Response.json({
+          nodes: [{ serverId: 'offline-node', displayName: 'Offline Box', transport: 'reverse', status: 'offline' }],
+        })
+      }
+      if (path === '/api/mais-bot/sessions') return Response.json({ sessions: [] })
+      if (path === '/api/mais-bot/mention-history') return Response.json({ items: [] })
+      if (path === '/api/mais-bot/models') return Response.json({ configured: false, models: [] })
+      if (path === '/api/mais-bot/recent-bots') {
+        const method = init?.method ?? 'GET'
+        if (method === 'GET') {
+          return Response.json({ items: getServerItems(currentUsername) })
+        }
+        if (method === 'PUT') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          const list = serverRecentByUser.get(currentUsername) ?? []
+          const idx = list.findIndex(item => item['serverId'] === body['serverId'] && item['sessionId'] === body['sessionId'])
+          if (idx >= 0) {
+            const prev = list[idx]!
+            list[idx] = { ...prev, ...body, openedAt: Math.max(Number(prev['openedAt']), Number(body['openedAt'])) }
+          } else {
+            list.push(body)
+          }
+          serverRecentByUser.set(currentUsername, list)
+          return Response.json({ items: getServerItems(currentUsername) })
+        }
+        if (method === 'DELETE') {
+          const serverId = parsed.searchParams.get('serverId')
+          const sessionId = parsed.searchParams.get('sessionId')
+          if (!serverId && !sessionId) {
+            serverRecentByUser.set(currentUsername, [])
+          } else {
+            const filtered = (serverRecentByUser.get(currentUsername) ?? [])
+              .filter(item => !(item['serverId'] === serverId && item['sessionId'] === sessionId))
+            serverRecentByUser.set(currentUsername, filtered)
+          }
+          return Response.json({ items: getServerItems(currentUsername) })
+        }
+      }
+      if (path === '/api/sessions') return Response.json({ items: [], errors: [] })
+      throw new Error(`Unexpected fetch: ${url}`)
+    }))
+
+    const piniaA = createPinia()
+    const piniaB = createPinia()
+    try {
+      // Device A records a recent bot and opens it offline
+      activeStorage = deviceAStorage
+      const storeA = useHubStore(piniaA)
+      await storeA.connectHub()
+      storeA.recordRecentBot({ serverId: 'offline-node', sessionId: 's-off', title: '离线任务', cwd: '/work', openedAt: 1000 })
+      storeA.recordRecentBot({ serverId: 'offline-node', sessionId: 's-two', title: '第二任务', openedAt: 2000 })
+      await vi.waitFor(() => expect(serverRecentByUser.get('alice')).toHaveLength(2))
+
+      await storeA.openSession('offline-node', 's-off')
+      expect(storeA.activeSession).toMatchObject({
+        serverId: 'offline-node',
+        sessionId: 's-off',
+        serverName: 'Offline Box',
+        title: '离线任务',
+      })
+
+      // Device B has empty localStorage and hydrates from the server
+      activeStorage = deviceBStorage
+      const storeB = useHubStore(piniaB)
+      await storeB.connectHub()
+      await vi.waitFor(() => expect(storeB.recentBots.map(b => b.sessionId)).toEqual(['s-two', 's-off']))
+
+      // Device A removes one item -> Device B refreshes and does not resurrect it
+      activeStorage = deviceAStorage
+      storeA.removeRecentBot('offline-node::s-off')
+      await vi.waitFor(() => expect(serverRecentByUser.get('alice')).toHaveLength(1))
+
+      activeStorage = deviceBStorage
+      await storeB.refreshRecentBotsFromServer()
+      expect(storeB.recentBots.map(b => b.sessionId)).toEqual(['s-two'])
+
+      // Device A clears all -> Device B refreshes and becomes empty
+      activeStorage = deviceAStorage
+      storeA.clearRecentBots()
+      await vi.waitFor(() => expect(serverRecentByUser.get('alice')).toEqual([]))
+
+      activeStorage = deviceBStorage
+      await storeB.refreshRecentBotsFromServer()
+      expect(storeB.recentBots).toEqual([])
+
+      // Different user sees an empty recent list
+      activeStorage = deviceAStorage
+      storeA.recordRecentBot({ serverId: 'offline-node', sessionId: 'alice-only', title: 'Alice', openedAt: 3000 })
+      await vi.waitFor(() => expect(serverRecentByUser.get('alice')).toHaveLength(1))
+
+      currentUsername = 'bob'
+      await storeB.connectHub()
+      await vi.waitFor(() => expect(storeB.recentBots).toEqual([]))
+    } finally {
+      disposePinia(piniaA)
+      disposePinia(piniaB)
+      vi.unstubAllGlobals()
+    }
   })
 })
 

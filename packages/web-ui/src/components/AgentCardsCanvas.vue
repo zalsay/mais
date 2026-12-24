@@ -7,7 +7,7 @@ import { isWorkspaceVisibleSession, type SessionTitleGroup } from '../utils/sess
 import BotIcon from './BotIcon.vue'
 import StatusDot from './StatusDot.vue'
 import { effectiveBotColor, nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
-import { buildJoinedBotsList, formatRecentMessageTime, resolveSessionCardPreview, selectConnectionTargets, type ConnectionTarget, type JoinedBotItem } from '../utils/botWorkspace.js'
+import { buildJoinedBotsList, buildRecentBotsList, formatRecentMessageTime, resolveSessionCardPreview, selectConnectionTargets, type ConnectionTarget, type JoinedBotItem, type RecentBotItem } from '../utils/botWorkspace.js'
 
 const props = defineProps<{
   anchorEl: HTMLElement | null
@@ -23,6 +23,7 @@ const searchOpen = ref(Boolean(store.searchQuery))
 const searchButton = ref<HTMLButtonElement | null>(null)
 const searchInput = ref<HTMLInputElement | null>(null)
 const containerEl = ref<HTMLElement | null>(null)
+const recentGridEl = ref<HTMLElement | null>(null)
 const joinedGridEl = ref<HTMLElement | null>(null)
 const gridEl = ref<HTMLElement | null>(null)
 const svgWidth = ref(0)
@@ -54,6 +55,46 @@ function dismissMenuOutside(event: PointerEvent): void {
 const joinedSessionKeys = computed(() =>
   new Set(store.maisBotSessions.map(item => `${item.serverId}::${item.sessionId}`)),
 )
+
+interface RecentBotCanvasCard {
+  readonly bot: RecentBotItem
+  readonly session?: HubSessionView
+}
+
+const recentBotCards = computed<RecentBotCanvasCard[]>(() => {
+  const sessionByKey = new Map(store.sessions.map(s => [s.key, s]))
+  const loadedServerIds = new Set<string>()
+  for (const [serverId, load] of store.serverSessionLoads.entries()) {
+    if (load.status === 'loaded') loadedServerIds.add(serverId)
+  }
+  const q = store.searchQuery.trim().toLowerCase()
+  return buildRecentBotsList(
+    store.recentBots,
+    store.sessions,
+    store.maisBotSessions,
+    store.nodes,
+    store.nodeAppearance,
+    {
+      hideMissingNodes: store.hubConnected && !store.nodesLoading && store.nodes.length > 0,
+      loadedServerIds,
+    },
+  )
+    .filter((bot) => {
+      const session = sessionByKey.get(bot.key)
+      if (store.serverFilter !== 'all' && bot.serverId !== store.serverFilter) return false
+      if (store.statusFilter !== 'all' && bot.statusCategory !== store.statusFilter) return false
+      if (!q) return true
+      return (
+        bot.displayName.toLowerCase().includes(q)
+        || (bot.originalTitle ?? '').toLowerCase().includes(q)
+        || bot.serverName.toLowerCase().includes(q)
+        || (session?.cwd ?? bot.cwd ?? '').toLowerCase().includes(q)
+        || (session?.summaryText ?? bot.summaryText ?? '').toLowerCase().includes(q)
+        || (session?.lastMessageText ?? bot.lastMessageText ?? '').toLowerCase().includes(q)
+      )
+    })
+    .map(bot => ({ bot, session: sessionByKey.get(bot.key) }))
+})
 
 interface JoinedBotCanvasCard {
   readonly bot: JoinedBotItem
@@ -179,7 +220,29 @@ interface ServerSessionGroup {
 
 const startingServerId = ref<string | null>(null)
 const startError = ref<{ serverId: string; message: string } | null>(null)
+const recentBotsExpanded = ref(true)
 const joinedBotsExpanded = ref(true)
+
+function openBotCard(target: {
+  readonly serverId: string
+  readonly sessionId: string
+  readonly title?: string
+  readonly serverName?: string
+  readonly modelLabel?: string
+  readonly cwd?: string
+  readonly summaryText?: string
+  readonly lastMessageText?: string
+  readonly lastMessageAt?: number
+  readonly updatedAt?: number
+}): void {
+  store.recordRecentBot(target)
+  void store.openSession(target.serverId, target.sessionId)
+}
+
+function removeRecentBotCard(key: string): void {
+  closeSessionMenu(true)
+  store.removeRecentBot(key)
+}
 
 async function startConversation(group: ServerSessionGroup): Promise<void> {
   if (group.nodeStatus !== 'online' || startingServerId.value) return
@@ -362,18 +425,39 @@ function formatUpdatedAt(updatedAt: number): string {
   return updatedAt > 0 && updatedAt <= 8.64e15 ? updatedAtFormat.format(updatedAt) : '更新时间未知'
 }
 
-function cardPreviewText(session: HubSessionView | undefined, online = true): string {
+function cardPreviewText(
+  session: Pick<HubSessionView, 'lastMessageText' | 'lastError' | 'summaryText'> | undefined,
+  online = true,
+  key?: string,
+): string {
   return resolveSessionCardPreview(session, {
     online,
-    loading: Boolean(session && store.previewLoadingKeys.has(session.key)),
+    loading: Boolean(key && store.previewLoadingKeys.has(key)),
   })
 }
 
-function cardPreviewTimestamp(session: HubSessionView | undefined, fallbackUpdatedAt?: number): number {
+function recentCardPreviewText(bot: RecentBotItem, session: HubSessionView | undefined): string {
+  return cardPreviewText(
+    session ?? {
+      summaryText: bot.summaryText ?? '',
+      lastMessageText: bot.lastMessageText,
+    },
+    bot.online,
+    bot.key,
+  )
+}
+
+function cardPreviewTimestamp(
+  session: Pick<HubSessionView, 'lastMessageAt' | 'updatedAt'> | undefined,
+  fallbackUpdatedAt?: number,
+): number {
   return session?.lastMessageAt || session?.updatedAt || fallbackUpdatedAt || 0
 }
 
-function cardPreviewTime(session: HubSessionView | undefined, fallbackUpdatedAt?: number): string {
+function cardPreviewTime(
+  session: Pick<HubSessionView, 'lastMessageAt' | 'updatedAt'> | undefined,
+  fallbackUpdatedAt?: number,
+): string {
   return formatRecentMessageTime(cardPreviewTimestamp(session, fallbackUpdatedAt))
 }
 
@@ -401,7 +485,8 @@ function drawConnections(): void {
   const container = containerEl.value
   const grid = gridEl.value
   const joinedGrid = joinedGridEl.value
-  if (!container || (!grid && !joinedGrid)) {
+  const recentGrid = recentGridEl.value
+  if (!container || (!grid && !joinedGrid && !recentGrid)) {
     curves.value = []
     return
   }
@@ -421,6 +506,15 @@ function drawConnections(): void {
     )
   }
 
+  const recentByKey = new Map(recentBotCards.value.map(entry => [entry.bot.key, entry.bot]))
+  const recentTargets: ConnectionTarget<HTMLElement>[] = []
+  recentGrid?.querySelectorAll<HTMLElement>('[data-recent-session-key]').forEach((card) => {
+    const key = card.dataset.recentSessionKey ?? ''
+    const bot = recentByKey.get(key)
+    if (!bot) return
+    recentTargets.push({ key, status: bot.statusCategory, target: card })
+  })
+
   const joinedByKey = new Map(joinedBotCards.value.map(entry => [entry.bot.key, entry.bot]))
   const joinedTargets: ConnectionTarget<HTMLElement>[] = []
   joinedGrid?.querySelectorAll<HTMLElement>('[data-joined-session-key]').forEach((card) => {
@@ -439,7 +533,7 @@ function drawConnections(): void {
     serverTargets.push({ key, status: session.statusCategory, target: card })
   })
 
-  const nextCurves: CurveSpec[] = selectConnectionTargets(joinedTargets, serverTargets).map((entry, idx) => {
+  const nextCurves: CurveSpec[] = selectConnectionTargets(recentTargets, joinedTargets, serverTargets).map((entry, idx) => {
     const rect = entry.target.getBoundingClientRect()
     const endX = rect.left - containerRect.left + scrollLeft
     const endY = rect.top - containerRect.top + scrollTop + rect.height / 2
@@ -462,6 +556,9 @@ onMounted(() => {
   if (store.hubConnected && store.maisBotAccessAvailable === null && !store.maisBotSessionsLoading) {
     void store.refreshMaisBotSessions()
   }
+  if (store.hubConnected && store.currentUser) {
+    void store.refreshRecentBotsFromServer()
+  }
   void nextTick(() => requestAnimationFrame(drawConnections))
   window.addEventListener('resize', drawConnections)
   window.addEventListener('pointerdown', dismissMenuOutside)
@@ -481,6 +578,8 @@ onUnmounted(() => {
 watch(
   () => [
     store.hubConnected,
+    recentBotsExpanded.value,
+    recentBotCards.value,
     joinedBotsExpanded.value,
     joinedBotCards.value,
     expandedServers.value,
@@ -490,6 +589,11 @@ watch(
   () => {
     if (!store.hubConnected) return
     const targets: Array<{ serverId: string; sessionId: string }> = []
+    if (recentBotsExpanded.value) {
+      for (const entry of recentBotCards.value) {
+        targets.push({ serverId: entry.bot.serverId, sessionId: entry.bot.sessionId })
+      }
+    }
     if (joinedBotsExpanded.value) {
       for (const entry of joinedBotCards.value) {
         targets.push({ serverId: entry.bot.serverId, sessionId: entry.bot.sessionId })
@@ -511,6 +615,8 @@ watch(
 
 watch(
   () => [
+    recentBotCards.value,
+    recentBotsExpanded.value,
     joinedBotCards.value,
     joinedBotsExpanded.value,
     renamingBotKey.value,
@@ -810,6 +916,204 @@ watch(
       </button>
     </div>
 
+    <!-- Recent Bot Session Cards -->
+    <div
+      v-if="recentBotCards.length > 0"
+      aria-label="最近进入对话的 Bot"
+      class="relative z-10 mx-auto flex w-full max-w-5xl flex-col gap-3"
+    >
+      <div class="w-full flex items-center justify-between gap-2 px-3 py-2 md:px-4 rounded-xl border border-studio-border/80 bg-studio-panel/75 hover:border-studio-accent/45 transition-colors">
+        <button
+          type="button"
+          class="flex min-w-0 flex-1 items-center gap-2 text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-studio-accent/70"
+          :aria-expanded="recentBotsExpanded"
+          @click="recentBotsExpanded = !recentBotsExpanded"
+        >
+          <span
+            aria-hidden="true"
+            class="material-symbols-outlined text-studio-muted transition-transform duration-150 shrink-0"
+            :class="!recentBotsExpanded ? '-rotate-90' : ''"
+          >
+            expand_more
+          </span>
+          <span aria-hidden="true" class="material-symbols-outlined text-studio-accent ui-icon-sm shrink-0">history</span>
+          <span class="text-xs font-medium text-studio-ink truncate">最近</span>
+          <span class="font-mono text-[11px] text-studio-muted px-2 py-0.5 rounded-full bg-studio-bg/60 border border-studio-border/60 shrink-0">
+            {{ recentBotCards.length }}
+          </span>
+        </button>
+        <button
+          type="button"
+          aria-label="清空最近列表"
+          class="mobile-tap shrink-0 rounded-md px-2 py-0.5 text-[11px] text-studio-muted transition-colors hover:bg-studio-bg/60 hover:text-studio-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-studio-accent/70"
+          @click="store.clearRecentBots()"
+        >
+          清空
+        </button>
+      </div>
+
+      <div v-if="recentBotsExpanded" ref="recentGridEl" class="grid grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fit,minmax(min(100%,15.5rem),1fr))] md:gap-5">
+        <article
+          v-for="{ bot, session } in recentBotCards"
+          :key="`recent::${bot.key}`"
+          :data-recent-session-key="bot.key"
+          :class="sessionMenu === `recent::${bot.key}` ? 'relative z-20' : undefined"
+          class="relative agent-liquid-glass rounded-2xl p-4 md:p-5 min-w-0 flex flex-col"
+        >
+          <div
+            role="button"
+            tabindex="0"
+            class="group flex flex-1 flex-col justify-between gap-4 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-studio-accent/70"
+            @click="openBotCard({
+              serverId: bot.serverId,
+              sessionId: bot.sessionId,
+              title: session?.title ?? bot.originalTitle,
+              serverName: session?.serverName ?? bot.serverName,
+              modelLabel: session?.modelLabel ?? bot.modelLabel,
+              cwd: session?.cwd ?? bot.cwd,
+              summaryText: session?.summaryText ?? bot.summaryText,
+              lastMessageText: session?.lastMessageText ?? bot.lastMessageText,
+              lastMessageAt: session?.lastMessageAt ?? bot.lastMessageAt,
+              updatedAt: session?.updatedAt ?? bot.updatedAt,
+            })"
+            @keydown.enter.prevent="openBotCard({
+              serverId: bot.serverId,
+              sessionId: bot.sessionId,
+              title: session?.title ?? bot.originalTitle,
+              serverName: session?.serverName ?? bot.serverName,
+              modelLabel: session?.modelLabel ?? bot.modelLabel,
+              cwd: session?.cwd ?? bot.cwd,
+              summaryText: session?.summaryText ?? bot.summaryText,
+              lastMessageText: session?.lastMessageText ?? bot.lastMessageText,
+              lastMessageAt: session?.lastMessageAt ?? bot.lastMessageAt,
+              updatedAt: session?.updatedAt ?? bot.updatedAt,
+            })"
+            @keydown.space.prevent="openBotCard({
+              serverId: bot.serverId,
+              sessionId: bot.sessionId,
+              title: session?.title ?? bot.originalTitle,
+              serverName: session?.serverName ?? bot.serverName,
+              modelLabel: session?.modelLabel ?? bot.modelLabel,
+              cwd: session?.cwd ?? bot.cwd,
+              summaryText: session?.summaryText ?? bot.summaryText,
+              lastMessageText: session?.lastMessageText ?? bot.lastMessageText,
+              lastMessageAt: session?.lastMessageAt ?? bot.lastMessageAt,
+              updatedAt: session?.updatedAt ?? bot.updatedAt,
+            })"
+          >
+            <div class="flex flex-col gap-3">
+              <div class="flex items-start justify-between gap-2 pr-8">
+                <div class="flex items-center gap-3 min-w-0">
+                  <div
+                    class="w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 transition-all"
+                    :class="effectiveBotColor(bot.botColor, bot.online) || (bot.botShape && bot.botShape !== 'bot')
+                      ? 'group-hover:scale-105'
+                      : 'bg-studio-accent-soft text-studio-accent border-studio-accent/20 group-hover:bg-studio-accent group-hover:text-studio-on-accent'"
+                    :style="nodeAvatarBoxStyle(effectiveBotColor(bot.botColor, bot.online)) ?? (bot.botShape && bot.botShape !== 'bot' ? {
+                      backgroundColor: 'var(--color-studio-accent-soft)',
+                      borderColor: 'color-mix(in srgb, var(--color-studio-accent) 24%, transparent)',
+                      color: 'var(--color-studio-accent)',
+                    } : undefined)"
+                  >
+                    <BotIcon
+                      :size="22"
+                      :status="bot.online ? bot.statusCategory : 'idle'"
+                      :shape="bot.botShape"
+                      :color="effectiveBotColor(bot.botColor, bot.online)"
+                    />
+                  </div>
+                  <div class="min-w-0">
+                    <h3 class="text-sm font-semibold text-studio-ink truncate">
+                      {{ bot.displayName }}
+                    </h3>
+                    <p v-if="bot.alias && bot.originalTitle && bot.originalTitle !== bot.displayName" class="text-[11px] text-studio-muted/80 truncate">
+                      原名：{{ bot.originalTitle }}
+                    </p>
+                    <p class="text-[11px] text-studio-muted truncate">
+                      {{ bot.serverName }}<template v-if="session?.modelLabel || bot.modelLabel"> · {{ session?.modelLabel || bot.modelLabel }}</template><template v-if="!bot.online"> · 已离线</template><template v-else-if="bot.isJoined && !bot.canSend"> · 只读</template>
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="session?.cwd || bot.cwd" :title="session?.cwd || bot.cwd" class="font-mono text-[11px] text-studio-accent/85 truncate bg-studio-bg/50 px-2 py-1 rounded-md border border-studio-border/50">
+                {{ session?.cwd || bot.cwd }}
+              </div>
+
+              <div class="flex items-start justify-between gap-2.5 min-w-0">
+                <p class="min-w-0 flex-1 text-xs text-studio-muted leading-relaxed line-clamp-2">
+                  {{ recentCardPreviewText(bot, session) }}
+                </p>
+                <span
+                  v-if="cardPreviewTime(session ?? { lastMessageAt: bot.lastMessageAt, updatedAt: bot.updatedAt }, bot.openedAt)"
+                  class="shrink-0 whitespace-nowrap font-mono text-[11px] text-studio-muted/80 leading-relaxed"
+                  :title="formatUpdatedAt(cardPreviewTimestamp(session ?? { lastMessageAt: bot.lastMessageAt, updatedAt: bot.updatedAt }, bot.openedAt))"
+                >
+                  {{ cardPreviewTime(session ?? { lastMessageAt: bot.lastMessageAt, updatedAt: bot.updatedAt }, bot.openedAt) }}
+                </span>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between gap-2 pt-3 border-t border-studio-border/60">
+              <span
+                class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium shrink-0"
+                :class="badgeClass(bot.statusCategory)"
+              >
+                <StatusDot :status="bot.statusCategory" />
+                <span>{{ statusText(bot.statusCategory) }}</span>
+              </span>
+              <span class="inline-flex items-center gap-1 text-xs font-medium text-studio-accent shrink-0">
+                <span>进入对话</span>
+                <span aria-hidden="true" class="material-symbols-outlined text-[14px] transition-transform duration-150 group-hover:translate-x-1">arrow_forward</span>
+              </span>
+            </div>
+          </div>
+
+          <div data-mais-bot-session-menu class="absolute right-3 top-3 shrink-0"
+            @click.stop @keydown.enter.stop @keydown.space.stop
+            @keydown.esc.stop="closeSessionMenu(true)"
+            @focusout="($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node | null) || closeSessionMenu()">
+            <button
+              type="button"
+              aria-label="更多操作"
+              title="更多操作"
+              :aria-expanded="sessionMenu === `recent::${bot.key}`"
+              class="w-7 h-7 max-md:min-h-9 max-md:min-w-9 rounded-lg inline-flex items-center justify-center text-studio-muted hover:text-studio-ink hover:bg-studio-bg/60 transition-colors"
+              @click="toggleSessionMenu(`recent::${bot.key}`, $event)"
+            >
+              <span aria-hidden="true" class="material-symbols-outlined">more_horiz</span>
+            </button>
+            <div v-if="sessionMenu === `recent::${bot.key}`" class="studio-dropdown-panel absolute right-0 top-full z-30 mt-1 min-w-44 p-1">
+              <button
+                type="button"
+                class="mobile-tap flex w-full items-center justify-between gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-left text-xs text-studio-ink hover:bg-studio-accent-soft"
+                :disabled="Boolean(membershipPending)"
+                @click="toggleBotMembership(bot)"
+              >
+                <span class="inline-flex items-center gap-2">
+                  <BotIcon
+                    :size="19"
+                    :shape="bot.botShape"
+                    :color="bot.botColor"
+                    :class="!bot.botColor ? 'text-studio-accent' : undefined"
+                  />
+                  <span>{{ membershipPending === bot.key ? '处理中…' : joinedSessionKeys.has(bot.key) ? '从 Mais Bot 移除' : '加入到 Mais Bot' }}</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                class="mobile-tap flex w-full items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-left text-xs text-studio-ink hover:bg-studio-accent-soft"
+                @click="removeRecentBotCard(bot.key)"
+              >
+                <span aria-hidden="true" class="material-symbols-outlined text-[16px] text-studio-muted">close</span>
+                <span>从最近移除</span>
+              </button>
+            </div>
+          </div>
+        </article>
+      </div>
+    </div>
+
     <!-- Joined Mais Bot Session Cards -->
     <div
       v-if="joinedBotCards.length > 0"
@@ -850,9 +1154,42 @@ watch(
             role="button"
             tabindex="0"
             class="group flex flex-1 flex-col justify-between gap-4 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-studio-accent/70"
-            @click="store.openSession(bot.serverId, bot.sessionId)"
-            @keydown.enter.prevent="store.openSession(bot.serverId, bot.sessionId)"
-            @keydown.space.prevent="store.openSession(bot.serverId, bot.sessionId)"
+            @click="openBotCard({
+              serverId: bot.serverId,
+              sessionId: bot.sessionId,
+              title: session?.title ?? bot.originalTitle,
+              serverName: session?.serverName ?? bot.serverName,
+              modelLabel: session?.modelLabel,
+              cwd: session?.cwd,
+              summaryText: session?.summaryText,
+              lastMessageText: session?.lastMessageText,
+              lastMessageAt: session?.lastMessageAt,
+              updatedAt: session?.updatedAt ?? bot.updatedAt,
+            })"
+            @keydown.enter.prevent="openBotCard({
+              serverId: bot.serverId,
+              sessionId: bot.sessionId,
+              title: session?.title ?? bot.originalTitle,
+              serverName: session?.serverName ?? bot.serverName,
+              modelLabel: session?.modelLabel,
+              cwd: session?.cwd,
+              summaryText: session?.summaryText,
+              lastMessageText: session?.lastMessageText,
+              lastMessageAt: session?.lastMessageAt,
+              updatedAt: session?.updatedAt ?? bot.updatedAt,
+            })"
+            @keydown.space.prevent="openBotCard({
+              serverId: bot.serverId,
+              sessionId: bot.sessionId,
+              title: session?.title ?? bot.originalTitle,
+              serverName: session?.serverName ?? bot.serverName,
+              modelLabel: session?.modelLabel,
+              cwd: session?.cwd,
+              summaryText: session?.summaryText,
+              lastMessageText: session?.lastMessageText,
+              lastMessageAt: session?.lastMessageAt,
+              updatedAt: session?.updatedAt ?? bot.updatedAt,
+            })"
           >
             <div class="flex flex-col gap-3">
               <div class="flex items-start justify-between gap-2 pr-8">
@@ -929,7 +1266,7 @@ watch(
 
               <div class="flex items-start justify-between gap-2.5 min-w-0">
                 <p class="min-w-0 flex-1 text-xs text-studio-muted leading-relaxed line-clamp-2">
-                  {{ cardPreviewText(session, bot.online) }}
+                  {{ cardPreviewText(session, bot.online, session?.key) }}
                 </p>
                 <span
                   v-if="cardPreviewTime(session, bot.updatedAt)"
@@ -1182,9 +1519,42 @@ watch(
                 role="button"
                 tabindex="0"
                 class="group flex flex-1 flex-col justify-between gap-4 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-studio-accent/70"
-                @click="store.openSession(session.serverId, session.sessionId)"
-                @keydown.enter.prevent="store.openSession(session.serverId, session.sessionId)"
-                @keydown.space.prevent="store.openSession(session.serverId, session.sessionId)"
+                @click="openBotCard({
+                  serverId: session.serverId,
+                  sessionId: session.sessionId,
+                  title: session.title,
+                  serverName: session.serverName,
+                  modelLabel: session.modelLabel,
+                  cwd: session.cwd,
+                  summaryText: session.summaryText,
+                  lastMessageText: session.lastMessageText,
+                  lastMessageAt: session.lastMessageAt,
+                  updatedAt: session.updatedAt,
+                })"
+                @keydown.enter.prevent="openBotCard({
+                  serverId: session.serverId,
+                  sessionId: session.sessionId,
+                  title: session.title,
+                  serverName: session.serverName,
+                  modelLabel: session.modelLabel,
+                  cwd: session.cwd,
+                  summaryText: session.summaryText,
+                  lastMessageText: session.lastMessageText,
+                  lastMessageAt: session.lastMessageAt,
+                  updatedAt: session.updatedAt,
+                })"
+                @keydown.space.prevent="openBotCard({
+                  serverId: session.serverId,
+                  sessionId: session.sessionId,
+                  title: session.title,
+                  serverName: session.serverName,
+                  modelLabel: session.modelLabel,
+                  cwd: session.cwd,
+                  summaryText: session.summaryText,
+                  lastMessageText: session.lastMessageText,
+                  lastMessageAt: session.lastMessageAt,
+                  updatedAt: session.updatedAt,
+                })"
               >
                 <div class="flex flex-col gap-3">
                   <div class="flex items-start justify-between gap-2 pr-8">
@@ -1224,7 +1594,7 @@ watch(
 
                   <div class="flex items-start justify-between gap-2.5 min-w-0">
                     <p class="min-w-0 flex-1 text-xs text-studio-muted leading-relaxed line-clamp-2">
-                      {{ cardPreviewText(session, group.nodeStatus === 'online') }}
+                      {{ cardPreviewText(session, group.nodeStatus === 'online', session.key) }}
                     </p>
                     <span
                       v-if="cardPreviewTime(session, session.updatedAt)"
@@ -1299,14 +1669,25 @@ watch(
                       type="button"
                       class="flex min-h-11 min-w-0 flex-1 flex-col gap-1 px-2 py-2 text-left hover:bg-studio-panel focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-studio-accent"
                       :title="item.sessionId"
-                      @click="store.openSession(item.serverId, item.sessionId)"
+                      @click="openBotCard({
+                        serverId: item.serverId,
+                        sessionId: item.sessionId,
+                        title: item.title,
+                        serverName: item.serverName,
+                        modelLabel: item.modelLabel,
+                        cwd: item.cwd,
+                        summaryText: item.summaryText,
+                        lastMessageText: item.lastMessageText,
+                        lastMessageAt: item.lastMessageAt,
+                        updatedAt: item.updatedAt,
+                      })"
                     >
                       <span class="flex w-full flex-wrap items-center justify-between gap-x-2 text-xs tabular-nums text-studio-ink">
                         <span>{{ formatUpdatedAt(item.updatedAt) }}</span>
                         <span class="inline-flex items-center gap-1 text-studio-muted"><StatusDot :status="item.statusCategory" />{{ statusText(item.statusCategory) }}</span>
                       </span>
                       <span class="flex w-full min-w-0 items-center gap-2 text-xs text-studio-muted">
-                        <span class="min-w-0 flex-1 truncate">{{ cardPreviewText(item, group.nodeStatus === 'online') }}</span>
+                        <span class="min-w-0 flex-1 truncate">{{ cardPreviewText(item, group.nodeStatus === 'online', item.key) }}</span>
                         <span class="font-mono shrink-0">{{ item.sessionId.slice(-8) }}</span>
                       </span>
                     </button>

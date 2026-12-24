@@ -501,3 +501,89 @@ it('correlates a pure ACP reply to its prompt and ignores private chunks', () =>
   expect(findTurnReply(store.getHistory(sessionId), 'dispatch-one', true)).toEqual({ status: 'completed', text: 'public reply' })
   expect(findTurnReply(store.getHistory(sessionId), 'dispatch-two', true)).toEqual({ status: 'pending' })
 })
+
+it('persists and isolates /api/mais-bot/recent-bots per personal user across restarts', async () => {
+  const hub = await setup('builtin')
+  // Create two personal accounts via setup + login endpoints on the running Hub
+  const setupRes = await fetch(`${hub.url}/api/auth/setup`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'alice', password: 'password-alice-1', displayName: 'Alice' }),
+  })
+  expect(setupRes.status).toBe(200)
+  const aliceToken = ((await setupRes.json()) as { token: string }).token
+
+  const createBob = await fetch(`${hub.url}/api/auth/users`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${aliceToken}` },
+    body: JSON.stringify({ username: 'bob', password: 'password-bob-1', displayName: 'Bob', role: 'user' }),
+  })
+  expect(createBob.status).toBe(200)
+  const loginBob = await fetch(`${hub.url}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'bob', password: 'password-bob-1' }),
+  })
+  expect(loginBob.status).toBe(200)
+  const bobToken = ((await loginBob.json()) as { token: string }).token
+
+  // Unauthenticated and external bot tokens are rejected
+  expect((await fetch(`${hub.url}/api/mais-bot/recent-bots`)).status).toBe(401)
+  expect((await fetch(`${hub.url}/api/mais-bot/recent-bots`, {
+    headers: { authorization: `Bearer ${writeToken}` },
+  })).status).toBe(401)
+
+  // Validation checks
+  expect((await fetch(`${hub.url}/api/mais-bot/recent-bots`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${aliceToken}`, 'content-type': 'text/plain' },
+    body: 'not json',
+  })).status).toBe(415)
+  expect((await fetch(`${hub.url}/api/mais-bot/recent-bots`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${aliceToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: 'node-a', sessionId: 's-1', openedAt: -1 }),
+  })).status).toBe(400)
+
+  // Save items for Alice and verify ordering + Bob isolation
+  const put1 = await fetch(`${hub.url}/api/mais-bot/recent-bots`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${aliceToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: 'node-a', sessionId: 's-1', openedAt: 1000, title: '任务一', cwd: '/repo' }),
+  })
+  expect(put1.status).toBe(200)
+  const put2 = await fetch(`${hub.url}/api/mais-bot/recent-bots`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${aliceToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ serverId: 'node-a', sessionId: 's-2', openedAt: 2000, title: '任务二', summaryText: '   ' }),
+  })
+  expect(put2.status).toBe(200)
+  expect(await put2.json()).toEqual({
+    items: [
+      { serverId: 'node-a', sessionId: 's-2', openedAt: 2000, title: '任务二' },
+      { serverId: 'node-a', sessionId: 's-1', openedAt: 1000, title: '任务一', cwd: '/repo' },
+    ],
+  })
+  expect(await (await fetch(`${hub.url}/api/mais-bot/recent-bots`, {
+    headers: { authorization: `Bearer ${bobToken}` },
+  })).json()).toEqual({ items: [] })
+
+  // Persists across hub restart
+  await hub.restart()
+  expect(await (await hub.request('/api/mais-bot/recent-bots', aliceToken)).json()).toEqual({
+    items: [
+      { serverId: 'node-a', sessionId: 's-2', openedAt: 2000, title: '任务二' },
+      { serverId: 'node-a', sessionId: 's-1', openedAt: 1000, title: '任务一', cwd: '/repo' },
+    ],
+  })
+
+  // Delete single entry and then clear all
+  const delOne = await hub.request('/api/mais-bot/recent-bots?serverId=node-a&sessionId=s-2', aliceToken, undefined, 'DELETE')
+  expect(delOne.status).toBe(200)
+  expect(await delOne.json()).toEqual({
+    items: [{ serverId: 'node-a', sessionId: 's-1', openedAt: 1000, title: '任务一', cwd: '/repo' }],
+  })
+  const delAll = await hub.request('/api/mais-bot/recent-bots', aliceToken, undefined, 'DELETE')
+  expect(delAll.status).toBe(200)
+  expect(await delAll.json()).toEqual({ items: [] })
+})

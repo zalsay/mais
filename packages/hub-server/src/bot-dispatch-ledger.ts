@@ -47,6 +47,20 @@ export interface PersistedBotMentionRecord {
   readonly time: number
 }
 
+export interface PersistedRecentBotRecord {
+  readonly serverId: string
+  readonly sessionId: string
+  readonly openedAt: number
+  readonly title?: string
+  readonly serverName?: string
+  readonly modelLabel?: string
+  readonly cwd?: string
+  readonly summaryText?: string
+  readonly lastMessageText?: string
+  readonly lastMessageAt?: number
+  readonly updatedAt?: number
+}
+
 /** Persists exactly one enqueue attempt per Bot/request ID, not a remote execution result. */
 export class BotDispatchLedger {
   private readonly inFlight = new Set<string>()
@@ -82,6 +96,22 @@ export class BotDispatchLedger {
         PRIMARY KEY (bot_id, id)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_bot_mention_records_time ON bot_mention_records (bot_id, time);
+      CREATE TABLE IF NOT EXISTS bot_recent_sessions (
+        bot_id TEXT NOT NULL,
+        server_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        opened_at INTEGER NOT NULL,
+        title TEXT,
+        server_name TEXT,
+        model_label TEXT,
+        cwd TEXT,
+        summary_text TEXT,
+        last_message_text TEXT,
+        last_message_at INTEGER,
+        updated_at INTEGER,
+        PRIMARY KEY (bot_id, server_id, session_id)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_bot_recent_sessions_opened ON bot_recent_sessions (bot_id, opened_at DESC);
     `)
     const grantCols = db.prepare('PRAGMA table_info(bot_session_web_grants)').all() as Array<{ name: string }>
     if (!grantCols.some(col => col.name === 'alias')) {
@@ -191,6 +221,94 @@ export class BotDispatchLedger {
         SELECT id FROM bot_mention_records WHERE bot_id = ? ORDER BY time DESC, rowid DESC LIMIT 500
       )
     `).run(botId, botId)
+  }
+
+  listRecentBots(botId: string, limit = 8): PersistedRecentBotRecord[] {
+    const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)))
+    const rows = this.db.prepare(`
+      SELECT server_id AS serverId, session_id AS sessionId, opened_at AS openedAt,
+        title, server_name AS serverName, model_label AS modelLabel, cwd,
+        summary_text AS summaryText, last_message_text AS lastMessageText,
+        last_message_at AS lastMessageAt, updated_at AS updatedAt
+      FROM bot_recent_sessions
+      WHERE bot_id = ?
+      ORDER BY opened_at DESC, rowid DESC
+      LIMIT ?
+    `).all(botId, safeLimit) as Array<{
+      serverId: string
+      sessionId: string
+      openedAt: number
+      title: string | null
+      serverName: string | null
+      modelLabel: string | null
+      cwd: string | null
+      summaryText: string | null
+      lastMessageText: string | null
+      lastMessageAt: number | null
+      updatedAt: number | null
+    }>
+    return rows.map(row => ({
+      serverId: row.serverId,
+      sessionId: row.sessionId,
+      openedAt: row.openedAt,
+      ...(row.title !== null ? { title: row.title } : {}),
+      ...(row.serverName !== null ? { serverName: row.serverName } : {}),
+      ...(row.modelLabel !== null ? { modelLabel: row.modelLabel } : {}),
+      ...(row.cwd !== null ? { cwd: row.cwd } : {}),
+      ...(row.summaryText !== null ? { summaryText: row.summaryText } : {}),
+      ...(row.lastMessageText !== null ? { lastMessageText: row.lastMessageText } : {}),
+      ...(row.lastMessageAt !== null ? { lastMessageAt: row.lastMessageAt } : {}),
+      ...(row.updatedAt !== null ? { updatedAt: row.updatedAt } : {}),
+    }))
+  }
+
+  upsertRecentBot(botId: string, record: PersistedRecentBotRecord, limit = 8): PersistedRecentBotRecord[] {
+    const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)))
+    this.db.prepare(`
+      INSERT INTO bot_recent_sessions (
+        bot_id, server_id, session_id, opened_at, title, server_name,
+        model_label, cwd, summary_text, last_message_text, last_message_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(bot_id, server_id, session_id) DO UPDATE SET
+        opened_at = MAX(bot_recent_sessions.opened_at, excluded.opened_at),
+        title = COALESCE(excluded.title, bot_recent_sessions.title),
+        server_name = COALESCE(excluded.server_name, bot_recent_sessions.server_name),
+        model_label = COALESCE(excluded.model_label, bot_recent_sessions.model_label),
+        cwd = COALESCE(excluded.cwd, bot_recent_sessions.cwd),
+        summary_text = COALESCE(excluded.summary_text, bot_recent_sessions.summary_text),
+        last_message_text = COALESCE(excluded.last_message_text, bot_recent_sessions.last_message_text),
+        last_message_at = COALESCE(excluded.last_message_at, bot_recent_sessions.last_message_at),
+        updated_at = COALESCE(excluded.updated_at, bot_recent_sessions.updated_at)
+    `).run(
+      botId,
+      record.serverId,
+      record.sessionId,
+      record.openedAt,
+      record.title ?? null,
+      record.serverName ?? null,
+      record.modelLabel ?? null,
+      record.cwd ?? null,
+      record.summaryText ?? null,
+      record.lastMessageText ?? null,
+      record.lastMessageAt ?? null,
+      record.updatedAt ?? null,
+    )
+    this.db.prepare(`
+      DELETE FROM bot_recent_sessions
+      WHERE bot_id = ? AND rowid NOT IN (
+        SELECT rowid FROM bot_recent_sessions WHERE bot_id = ? ORDER BY opened_at DESC, rowid DESC LIMIT ?
+      )
+    `).run(botId, botId, safeLimit)
+    return this.listRecentBots(botId, safeLimit)
+  }
+
+  removeRecentBot(botId: string, target: { readonly serverId: string; readonly sessionId: string }): void {
+    this.db.prepare('DELETE FROM bot_recent_sessions WHERE bot_id = ? AND server_id = ? AND session_id = ?')
+      .run(botId, target.serverId, target.sessionId)
+  }
+
+  clearRecentBots(botId: string): void {
+    this.db.prepare('DELETE FROM bot_recent_sessions WHERE bot_id = ?').run(botId)
   }
 
   listGrants(botId: string): BotSessionGrant[] {

@@ -159,9 +159,79 @@ struct NodeSession: Decodable, Identifiable, Hashable {
   var title: String?
   let origin: String?
   let parentSessionId: String?
+  var cwd: String? = nil
 
   var id: String { sessionId }
   var label: String { title.flatMap { $0.isEmpty ? nil : $0 } ?? "会话 \(sessionId.prefix(8))" }
+}
+
+struct RecentBotRecord: Decodable, Identifiable, Hashable {
+  let serverId: String
+  let sessionId: String
+  let openedAt: Int64
+  var title: String? = nil
+  var serverName: String? = nil
+  var modelLabel: String? = nil
+  var cwd: String? = nil
+  var summaryText: String? = nil
+  var lastMessageText: String? = nil
+  var lastMessageAt: Int64? = nil
+  var updatedAt: Int64? = nil
+
+  var id: String { "\(serverId)::\(sessionId)" }
+  var label: String {
+    guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+      return "会话 \(sessionId.prefix(8))"
+    }
+    return title
+  }
+
+  var body: [String: Any] {
+    func bounded(_ value: String?, limit: Int) -> String? {
+      guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return nil
+      }
+      return String(trimmed.prefix(limit))
+    }
+    func positive(_ value: Int64?) -> Int64? {
+      guard let value, value > 0, value <= 8_640_000_000_000_000 else { return nil }
+      return value
+    }
+
+    var payload: [String: Any] = [
+      "serverId": String(serverId.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128)),
+      "sessionId": String(sessionId.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128)),
+      "openedAt": positive(openedAt) ?? Int64(Date().timeIntervalSince1970 * 1000)
+    ]
+    if let title = bounded(title, limit: 256) { payload["title"] = title }
+    if let serverName = bounded(serverName, limit: 256) { payload["serverName"] = serverName }
+    if let modelLabel = bounded(modelLabel, limit: 256) { payload["modelLabel"] = modelLabel }
+    if let cwd = bounded(cwd, limit: 1024) { payload["cwd"] = cwd }
+    if let summaryText = bounded(summaryText, limit: 512) { payload["summaryText"] = summaryText }
+    if let lastMessageText = bounded(lastMessageText, limit: 512) { payload["lastMessageText"] = lastMessageText }
+    if let lastMessageAt = positive(lastMessageAt) { payload["lastMessageAt"] = lastMessageAt }
+    if let updatedAt = positive(updatedAt) { payload["updatedAt"] = updatedAt }
+    return payload
+  }
+}
+
+struct JoinedBotSession: Decodable, Identifiable, Hashable {
+  let shareId: String
+  let serverId: String
+  let sessionId: String
+  let label: String
+  let alias: String?
+  let online: Bool
+  let canSend: Bool
+
+  var id: String { "\(serverId)::\(sessionId)" }
+  var displayName: String {
+    if let alias = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+      return alias
+    }
+    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? "会话 \(sessionId.prefix(8))" : trimmed
+  }
 }
 
 struct NodeHistory: Decodable {

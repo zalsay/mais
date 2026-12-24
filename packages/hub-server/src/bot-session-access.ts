@@ -49,6 +49,23 @@ const mentionRecordShape = z.strictObject({
 const mentionHistoryBody = z.strictObject({
   items: z.array(mentionRecordShape).min(1).max(50),
 })
+const optionalText = (maxLen: number) => z.string().trim().max(maxLen)
+  .transform(value => value || undefined)
+  .optional()
+const optionalTimestamp = z.number().int().positive().max(8.64e15).optional()
+const recentBotRecordShape = z.strictObject({
+  serverId: id,
+  sessionId: id,
+  openedAt: z.number().int().positive().max(8.64e15),
+  title: optionalText(256),
+  serverName: optionalText(256),
+  modelLabel: optionalText(256),
+  cwd: optionalText(1024),
+  summaryText: optionalText(512),
+  lastMessageText: optionalText(512),
+  lastMessageAt: optionalTimestamp,
+  updatedAt: optionalTimestamp,
+})
 
 function active(grant: BotSessionGrant): boolean {
   return grant.expiresAt === undefined || Date.parse(grant.expiresAt) > Date.now()
@@ -466,6 +483,32 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       ledger!.upsertMentionRecord(bot.id, item)
     }
     return { ok: true }
+  })
+  app.get(`${prefix}/recent-bots`, async (request, reply) => {
+    const bot = authorizeBuiltInRoster(request, reply)
+    if (!bot) return
+    return { items: ledger!.listRecentBots(bot.id, 8) }
+  })
+  app.put(`${prefix}/recent-bots`, { bodyLimit: 16_384 }, async (request, reply) => {
+    const bot = authorizeBuiltInRoster(request, reply)
+    if (!bot) return
+    if (!request.headers['content-type']?.startsWith('application/json')) return reply.code(415).send({ error: 'json_required' })
+    const parsed = recentBotRecordShape.safeParse(request.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_recent_bot', message: '最近 Bot 记录格式无效。' })
+    return { items: ledger!.upsertRecentBot(bot.id, parsed.data, 8) }
+  })
+  app.delete(`${prefix}/recent-bots`, async (request, reply) => {
+    const bot = authorizeBuiltInRoster(request, reply)
+    if (!bot) return
+    const query = (request.query && typeof request.query === 'object' ? request.query : {}) as Record<string, unknown>
+    if (query.serverId === undefined && query.sessionId === undefined) {
+      ledger!.clearRecentBots(bot.id)
+      return { items: [] }
+    }
+    const parsed = targetSchema.safeParse({ serverId: query.serverId, sessionId: query.sessionId })
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_session_target' })
+    ledger!.removeRecentBot(bot.id, parsed.data)
+    return { items: ledger!.listRecentBots(bot.id, 8) }
   })
 
   function authenticate(request: FastifyRequest, reply: FastifyReply) {

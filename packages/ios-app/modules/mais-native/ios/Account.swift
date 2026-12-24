@@ -12,7 +12,7 @@ final class AccountSession: ObservableObject {
   @Published private(set) var identity: Identity?
   @Published private(set) var busy = false
   @Published private(set) var notice: String?
-  private var address = UserDefaults.standard.string(forKey: "mais.hub") ?? HubClient.defaultAddress
+  @Published private(set) var hubAddress = UserDefaults.standard.string(forKey: "mais.hub") ?? HubClient.defaultAddress
 
   private var checked = false
 
@@ -22,7 +22,7 @@ final class AccountSession: ObservableObject {
     busy = true
     defer { busy = false }
     do {
-      var client = try HubClient(address: address)
+      var client = try HubClient(address: hubAddress)
       guard let cookie = try readCookie(client) else { return }
       client.cookie = cookie
       guard let user = try await client.status() else {
@@ -35,18 +35,19 @@ final class AccountSession: ObservableObject {
     }
   }
 
-  func login(username: String, password: String) async {
+  func login(address: String? = nil, username: String, password: String) async {
     guard !busy else { return }
     busy = true
     notice = nil
     defer { busy = false }
     do {
-      var client = try HubClient(address: address)
+      let targetAddress = (address ?? hubAddress).trimmingCharacters(in: .whitespacesAndNewlines)
+      var client = try HubClient(address: targetAddress)
       let (user, cookie) = try await client.login(username: username, password: password)
       try storeCookie(cookie, client: client)
       client.cookie = cookie
-      address = client.baseURL.absoluteString
-      UserDefaults.standard.set(address, forKey: "mais.hub")
+      hubAddress = client.baseURL.absoluteString
+      UserDefaults.standard.set(hubAddress, forKey: "mais.hub")
       identity = Identity(client: client, user: user)
     } catch {
       notice = error.localizedDescription
@@ -121,8 +122,18 @@ final class AccountSession: ObservableObject {
 
 struct LoginView: View {
   @ObservedObject var account: AccountSession
+  @State private var hubURL: String
   @State private var username = ""
   @State private var password = ""
+
+  init(account: AccountSession) {
+    self.account = account
+    _hubURL = State(initialValue: account.hubAddress)
+  }
+
+  private var trimmedHubURL: String {
+    hubURL.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
 
   var body: some View {
     ScrollView {
@@ -136,6 +147,24 @@ struct LoginView: View {
         }
 
         VStack(spacing: 12) {
+          field(icon: "globe") {
+            HStack(spacing: 8) {
+              TextField("Hub 地址（https://…）", text: $hubURL)
+                .textContentType(.URL)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+              if trimmedHubURL != HubClient.defaultAddress {
+                Button("默认") {
+                  hubURL = HubClient.defaultAddress
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(MaisTheme.lavender)
+                .buttonStyle(.plain)
+                .accessibilityLabel("恢复默认 Hub 地址")
+              }
+            }
+          }
           field(icon: "person") {
             TextField("账号", text: $username)
               .textContentType(.username)
@@ -154,7 +183,11 @@ struct LoginView: View {
           }
           Button {
             Task {
-              await account.login(username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
+              await account.login(
+                address: trimmedHubURL,
+                username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+                password: password
+              )
               if account.identity != nil { password = "" }
             }
           } label: {
@@ -165,7 +198,12 @@ struct LoginView: View {
             .frame(maxWidth: .infinity, minHeight: 50)
           }
           .buttonStyle(MaisPrimaryButtonStyle())
-          .disabled(account.busy || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+          .disabled(
+            account.busy
+            || trimmedHubURL.isEmpty
+            || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || password.isEmpty
+          )
           .padding(.top, 6)
         }
 
@@ -175,6 +213,9 @@ struct LoginView: View {
       .padding(.top, 52)
       .padding(.bottom, 24)
       .frame(maxWidth: .infinity, alignment: .center)
+    }
+    .onChange(of: account.hubAddress) { updated in
+      hubURL = updated
     }
     .background {
       ZStack(alignment: .topLeading) {

@@ -7,6 +7,12 @@ struct NodeClient {
     let items: [NodeSession]
     let errors: [Failure]
   }
+  private struct RecentBotsResponse: Decodable {
+    let items: [RecentBotRecord]
+  }
+  private struct JoinedBotsResponse: Decodable {
+    let sessions: [JoinedBotSession]
+  }
   private struct RPC<Value: Decodable>: Decodable {
     struct Result: Decodable {
       struct Failure: Decodable {
@@ -46,6 +52,38 @@ struct NodeClient {
       throw HubFailure(status: 503, code: "sessions_unavailable", message: error.message)
     }
     return result.items.filter { $0.origin != "subagent" && $0.parentSessionId == nil }
+  }
+
+  func recentBots() async throws -> [RecentBotRecord] {
+    let result: RecentBotsResponse = try await client.json("mais-bot/recent-bots")
+    return result.items
+  }
+
+  func saveRecentBot(_ record: RecentBotRecord) async throws -> [RecentBotRecord] {
+    let result: RecentBotsResponse = try await client.json("mais-bot/recent-bots", method: "PUT", body: record.body)
+    return result.items
+  }
+
+  func removeRecentBot(serverId: String, sessionId: String) async throws -> [RecentBotRecord] {
+    let result: RecentBotsResponse = try await client.json(
+      "mais-bot/recent-bots",
+      method: "DELETE",
+      query: [
+        URLQueryItem(name: "serverId", value: serverId),
+        URLQueryItem(name: "sessionId", value: sessionId)
+      ]
+    )
+    return result.items
+  }
+
+  func clearRecentBots() async throws -> [RecentBotRecord] {
+    let result: RecentBotsResponse = try await client.json("mais-bot/recent-bots", method: "DELETE")
+    return result.items
+  }
+
+  func joinedBots() async throws -> [JoinedBotSession] {
+    let result: JoinedBotsResponse = try await client.json("mais-bot/sessions")
+    return result.sessions
   }
 
   func history(_ session: NodeSession, before: Int? = nil) async throws -> NodeHistory {
