@@ -346,12 +346,12 @@ export async function buildHubApp(
       void reply.code(503).send({ error: 'coordinator_unconfigured', message: '主 Agent 未配置。' })
       return
     }
-    const owner = auth.session && userStore.getUser(auth.session.username)
+    const owner = nativeOwnerForSession(auth.session)
     if (!owner) {
       void reply.code(403).send({ error: 'user_session_required', message: needsCoordinator ? '请使用个人账户登录主 Agent。' : '请使用个人账户登录 Mais Bot。' })
       return
     }
-    return JSON.stringify([owner.username, owner.createdAt])
+    return owner
   }
 
   function coordinatorOwner(request: FastifyRequest, reply: FastifyReply): string | undefined {

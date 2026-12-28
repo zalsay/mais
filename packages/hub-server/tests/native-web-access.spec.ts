@@ -3,8 +3,10 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { sha256Hex } from '@dsh-hub/protocol'
+import { BotDispatchLedger } from '../src/bot-dispatch-ledger.js'
 import { resolveHubConfig, startHubServer, UserStore } from '../src/index.js'
-import { createNativeWebAccess } from '../src/native-web-access.js'
+import { createNativeWebAccess, nativeWebOwner } from '../src/native-web-access.js'
 
 const publicOrigin = 'https://mais.example.test'
 const authority = new URL(publicOrigin).host
@@ -221,6 +223,10 @@ it('maps listed shared admins to the host native Bot and rejects overlapping bin
     const sisu = users.createUser({ username: 'sisu', password: 'test-password', role: 'admin' })
     users.createUser({ username: 'bob', password: 'test-password', role: 'admin' })
     const host = { username: 'alice', userCreatedAt: users.getUser('alice')!.createdAt, routeId: alphaId, mainSessionId: alphaSession, origin: alpha.origin, tokenEnv: 'TEST_NATIVE_ALPHA' }
+    const ledger = await BotDispatchLedger.open(`${usersFile}.mais-bot.sqlite`)
+    const hostRosterId = `mais_builtin:${sha256Hex(nativeWebOwner('alice', host.userCreatedAt))}`
+    const seededGrant = ledger.saveGrant(hostRosterId, { serverId: 'node-a', sessionId: 'sess-1' }, 'Shared Bot', true)!
+    ledger.close()
     const config = resolveHubConfig({ usersFile, port: 0, nativeWeb: {
       proxySecretEnv: 'TEST_NATIVE_PROXY', publicOrigin,
       accounts: [{ ...host, sharedAdmins: [{ username: 'sisu', userCreatedAt: sisu.createdAt }] }],
@@ -232,11 +238,42 @@ it('maps listed shared admins to the host native Bot and rejects overlapping bin
       return response.headers.get('set-cookie')!.split(';')[0]!
     }
     const entry = async (cookie: string) => (await fetch(`${base}/api/mais-bot/native-web`, { headers: { cookie } })).json()
+    const aliceCookie = await login('alice')
     const sisuCookie = await login('sisu')
+    const bobCookie = await login('bob')
     expect(await entry(sisuCookie)).toEqual({ url: alphaPath })
     expect(await (await fetch(`${base}/api/mais-bot/native-web/session?routeId=${alphaId}`, { headers: { cookie: sisuCookie } })).json()).toEqual({ sessionId: alphaSession })
     expect((await fetch(`${base}/_mais_internal/native-web`, { headers: { cookie: sisuCookie, 'x-mais-native-proxy': sentinel, 'x-mais-native-route': alphaId } })).status).toBe(204)
-    expect(await entry(await login('bob'))).toEqual({ url: null })
+    expect(await entry(bobCookie)).toEqual({ url: null })
+
+    // Shared admin shares the host Bot roster, session-access, and recent-bots while unlisted admin stays isolated.
+    const joinedFor = async (cookie: string) => (await fetch(`${base}/api/mais-bot/sessions`, { headers: { cookie } })).json() as Promise<{ sessions: Array<{ shareId: string }> }>
+    const accessFor = async (cookie: string) => (await fetch(`${base}/api/mais-bot/session-access?serverId=node-a&sessionId=sess-1`, { headers: { cookie } })).json() as Promise<{ shareId: string | null }>
+    expect((await joinedFor(aliceCookie)).sessions.map(s => s.shareId)).toEqual([seededGrant.shareId])
+    expect((await joinedFor(sisuCookie)).sessions.map(s => s.shareId)).toEqual([seededGrant.shareId])
+    expect((await joinedFor(bobCookie)).sessions).toEqual([])
+    expect((await accessFor(aliceCookie)).shareId).toBe(seededGrant.shareId)
+    expect((await accessFor(sisuCookie)).shareId).toBe(seededGrant.shareId)
+    expect((await accessFor(bobCookie)).shareId).toBeNull()
+
+    const putRecent = await fetch(`${base}/api/mais-bot/recent-bots`, {
+      method: 'PUT',
+      headers: { cookie: aliceCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ serverId: 'node-a', sessionId: 'sess-1', openedAt: 1700000000000, title: 'Shared Bot' }),
+    })
+    expect(putRecent.status).toBe(200)
+    const recentFor = async (cookie: string) => (await fetch(`${base}/api/mais-bot/recent-bots`, { headers: { cookie } })).json() as Promise<{ items: Array<{ sessionId: string }> }>
+    expect((await recentFor(sisuCookie)).items.map(i => i.sessionId)).toEqual(['sess-1'])
+    expect((await recentFor(bobCookie)).items).toEqual([])
+
+    const revoke = await fetch(`${base}/api/mais-bot/session-access/revoke`, {
+      method: 'POST',
+      headers: { cookie: sisuCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ serverId: 'node-a', sessionId: 'sess-1' }),
+    })
+    expect(revoke.status).toBe(200)
+    expect((await joinedFor(aliceCookie)).sessions).toEqual([])
+    expect((await joinedFor(sisuCookie)).sessions).toEqual([])
 
     const other = { ...host, username: 'bob', userCreatedAt: users.getUser('bob')!.createdAt, routeId: betaId, mainSessionId: betaSession, origin: 'http://127.0.0.1:4099', tokenEnv: 'TEST_NATIVE_BETA', sharedAdmins: [{ username: 'sisu', userCreatedAt: sisu.createdAt }] }
     expect(() => createNativeWebAccess(resolveHubConfig({ nativeWeb: {
