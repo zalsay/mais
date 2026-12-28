@@ -77,6 +77,7 @@ interface NativeWebConfig {
     readonly origin?: string
     readonly tokenEnv?: string
     readonly tokenFile?: string
+    readonly sharedAdmins?: readonly { username: string; userCreatedAt: string }[]
   }[]
 }
 

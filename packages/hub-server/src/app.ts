@@ -304,13 +304,17 @@ export async function buildHubApp(
     const [username, createdAt] = JSON.parse(ownerKey) as [string, string]
     return userStore.getUser(username)?.createdAt === createdAt
   }
+  function nativeOwnerForSession(session: AuthSession | undefined): string | undefined {
+    const current = session && userStore.getUser(session.username)
+    if (!current || current.createdAt !== session?.userCreatedAt) return undefined
+    const owner = nativeWebOwner(current.username, current.createdAt)
+    const shared = current.role === 'admin' && session.role === 'admin' ? nativeWeb?.sharedOwner(owner) : undefined
+    return shared && isCurrentOwner(shared) ? shared : owner
+  }
   const iosPush = config.apns && nativeWeb ? await createMaisIosPush(
     config.apns,
     owner => nativeWeb.runtime(owner),
-    (owner, digest) => {
-      const session = sessionManager.verifyDigest(digest)
-      return session !== undefined && nativeWebOwner(session.username, session.userCreatedAt) === owner && isCurrentOwner(owner)
-    },
+    (owner, digest) => nativeOwnerForSession(sessionManager.verifyDigest(digest)) === owner,
     error => {
       const status = error instanceof Error && /^APNs rejected a Mais notification/.test(error.message) ? error.message : 'Mais iOS notification check failed'
       process.stderr.write(`${status}\n`)
@@ -368,9 +372,7 @@ export async function buildHubApp(
     // Technical API keys and bearer tokens do not select an account runtime.
     let session: AuthSession | undefined
     try { session = sessionManager.verify(parseSessionCookie(request.headers.cookie)) } catch { return undefined }
-    const current = session && userStore.getUser(session.username)
-    return current && current.createdAt === session?.userCreatedAt
-      ? nativeWebOwner(current.username, current.createdAt) : undefined
+    return nativeOwnerForSession(session)
   }
 
   app.post('/api/mais-bot/ios-push', { bodyLimit: 2048 }, async (request, reply) => {

@@ -160,7 +160,7 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
       },
     })
     tools.register({
-      name: 'mais_notify_acp_plugin_update', description: 'Admin only: notify online dsh-plugin-acp nodes running an older version to update to the latest published plugin package. Creates a dedicated session on each outdated node and queues the update prompt; already-current nodes are skipped. Returns targetVersion, notified, failed and upToDate, or an error message. Does not confirm the update finished.',
+      name: 'mais_notify_acp_plugin_update', description: '通知 ACP 插件更新（仅管理员）：将低于最新已发布安装包版本的在线 dsh-plugin-acp 节点升级到该版本。在每台待更新节点新建会话并排队更新提示词，已是最新版的节点跳过。返回 targetVersion、notified、failed、upToDate 或错误对象；started 仅表示提示已发出，不代表更新已完成。',
       parameters: parameters({}), output,
       execute: async (args, exec) => {
         input(args, [])
