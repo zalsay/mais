@@ -1,5 +1,5 @@
 import { DEFAULT_REASONING_EFFORT, isReasoningEffort, type MaisBotModel, type ReasoningEffort } from '@dsh-hub/protocol'
-import { DshNativeClient, type DshNativeClientConfig, type DshNativeModelCatalog } from './dsh-native-client.js'
+import { DshNativeClient, readDshNativeModelCatalog, type DshNativeClientConfig, type DshNativeModelCatalog } from './dsh-native-client.js'
 import { CoordinatorContextError, CoordinatorExecutionError, CoordinatorCancelledError, type CoordinatorMain } from './coordinator.js'
 import { delayWithAbort } from './until-abort.js'
 
@@ -43,7 +43,7 @@ function modelsFromCatalog(catalog: DshNativeModelCatalog): MaisBotModel[] {
 export async function loadDshNativeModels(config: DshNativeClientConfig) {
   const client = new DshNativeClient(config)
   try {
-    const catalog = await client.call<DshNativeModelCatalog>('session/modelCatalog', undefined, AbortSignal.timeout(15_000))
+    const catalog = await readDshNativeModelCatalog(client, AbortSignal.timeout(15_000))
     return { models: modelsFromCatalog(catalog), defaultModel: catalog.default?.model }
   } finally { client.close() }
 }
@@ -68,7 +68,7 @@ export async function openDshNativeMain(config: DshNativeMainConfig, requestedMo
   let sessionId: string
   const setModel = async (model: string, signal: AbortSignal, reasoningEffort?: ReasoningEffort): Promise<void> => {
     const requestSignal = AbortSignal.any([abort.signal, signal])
-    catalog = modelsFromCatalog(await client.call<DshNativeModelCatalog>('session/modelCatalog', undefined, requestSignal))
+    catalog = modelsFromCatalog(await readDshNativeModelCatalog(client, requestSignal))
     const entry = catalog.find(item => item.id === model)
     if (!entry) throw new CoordinatorContextError('主 Agent 的 DSH 原生目录未声明该模型。')
     const provider = entry.provider ?? config.provider ?? ''

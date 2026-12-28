@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { PassThrough } from 'node:stream'
 import { extname, join, normalize, resolve } from 'node:path'
 import websocket from '@fastify/websocket'
@@ -43,6 +43,7 @@ import type { AcpNodeConnection } from './node-connection.js'
 import { NodeRegistry } from './node-registry.js'
 import type { PersistedTrustedNodeRecord } from './node-store.js'
 import { buildAcpPromptBlocks, extractAcpContentText } from './pure-acp-session.js'
+import { untilAbort } from './until-abort.js'
 import { AuthSessionManager, UserStore, type AuthSession, type PublicUserView } from './user-store.js'
 
 const SESSION_COOKIE_NAME = 'dsh_hub_session'
@@ -281,6 +282,8 @@ export async function buildHubApp(
   const userStore = new UserStore(config.usersFile)
   const apiKeyStore = new ApiKeyStore(config.apiKeysFile, config.apiKeyCopyKeyFile)
   const sessionManager = new AuthSessionManager(undefined, config.authSessionsFile)
+  const staticRoot = resolveStaticRoot(config.webDistDir)
+  const acpPluginUpdateInFlight = new Set<string>()
   const verifiedWsKeyMap = new WeakMap<FastifyRequest, VerifiedApiKeyPrincipal>()
   const verifiedTrustedSocketMap = new WeakMap<FastifyRequest, PersistedTrustedNodeRecord>()
   const app = Fastify({
@@ -976,6 +979,111 @@ export async function buildHubApp(
     return { nodes: registry.listNodes() }
   })
 
+  async function runAcpPluginUpdateNotifications() {
+    const targetVersion = latestAcpPluginVersion(staticRoot)
+    if (!targetVersion) return undefined
+
+    const candidates = registry.listNodes().filter(node =>
+      node.agentInfo?.name === 'dsh-plugin-acp' && isAcpPluginVersionOlder(node.agentInfo.version, targetVersion),
+    )
+    const results = await Promise.all(candidates.map(async node => {
+      const conn = registry.getConnection(node.serverId)
+      if (!conn) return { serverId: node.serverId, status: 'failed' as const, reason: 'node_offline' }
+      if (acpPluginUpdateInFlight.has(node.serverId)) {
+        return { serverId: node.serverId, status: 'failed' as const, reason: 'update_in_progress' }
+      }
+
+      acpPluginUpdateInFlight.add(node.serverId)
+      try {
+        const created = await untilAbort(
+          conn.callRpc('session.create', {}, randomUUID()),
+          AbortSignal.timeout(10_000),
+        )
+        if (!created.result.ok) {
+          acpPluginUpdateInFlight.delete(node.serverId)
+          return { serverId: node.serverId, status: 'failed' as const, reason: 'session_create_failed' }
+        }
+        const value = created.result.value as { sessionId?: unknown }
+        if (typeof value?.sessionId !== 'string' || !value.sessionId) {
+          acpPluginUpdateInFlight.delete(node.serverId)
+          return { serverId: node.serverId, status: 'failed' as const, reason: 'session_create_failed' }
+        }
+        if (registry.getConnection(node.serverId) !== conn) {
+          acpPluginUpdateInFlight.delete(node.serverId)
+          return { serverId: node.serverId, status: 'failed' as const, reason: 'node_offline' }
+        }
+
+        const sessionId = value.sessionId
+        const prompt = [
+          'Mais 后台管理员已触发本机 ACP 插件更新。',
+          `请使用当前 DSH Profile 的插件管理器，将 @dsh-hub/dsh-plugin-acp 更新到 ${targetVersion}。`,
+          `安装包路径为当前 Mais 连接配置的 hubUrl 下的 /plugins/dsh-plugin-acp-${targetVersion}.tgz。`,
+          '保留已有的 Mais 连接地址、API Key 和其他插件。若 DSH 要求重启才能启用新版本，请按当前 Profile 的正常方式完成重启。',
+          '完成后核验实际安装版本，并在本会话报告成功或失败。',
+        ].join('\n')
+        acpPluginUpdateInFlight.add(node.serverId)
+        void conn.callRpc('session.prompt', {
+          sessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text: prompt }],
+        }, randomUUID()).then(result => {
+          if (!result.result.ok) {
+            app.log.warn({ serverId: node.serverId, sessionId }, 'ACP plugin update prompt was rejected')
+          }
+          acpPluginUpdateInFlight.delete(node.serverId)
+        }, error => {
+          app.log.warn({ serverId: node.serverId, sessionId, error }, 'ACP plugin update prompt did not complete')
+          acpPluginUpdateInFlight.delete(node.serverId)
+        })
+        return { serverId: node.serverId, sessionId, status: 'started' as const }
+      } catch {
+        acpPluginUpdateInFlight.delete(node.serverId)
+        return { serverId: node.serverId, status: 'failed' as const, reason: 'session_create_failed' }
+      }
+    }))
+
+    return {
+      targetVersion,
+      notified: results.filter(result => result.status === 'started'),
+      failed: results.filter(result => result.status === 'failed'),
+      upToDate: registry.listNodes().filter(node =>
+        node.agentInfo?.name === 'dsh-plugin-acp' && !isAcpPluginVersionOlder(node.agentInfo.version, targetVersion),
+      ).length,
+    }
+  }
+
+  async function sendAcpPluginUpdateResult(reply: FastifyReply) {
+    const result = await runAcpPluginUpdateNotifications()
+    if (!result) {
+      return reply.code(503).send({
+        error: 'acp_plugin_package_missing',
+        message: '静态插件目录中没有可下载的 ACP 插件安装包，请先构建并发布插件包。',
+      })
+    }
+    return result
+  }
+
+  app.post('/api/nodes/acp-plugin-update-notifications', async (request, reply) => {
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return
+    const admin = auth.session && userStore.getUser(auth.session.username)
+    if (admin?.role !== 'admin' || admin.createdAt !== auth.session?.userCreatedAt) {
+      return reply.code(403).send({ error: 'admin_required', message: '仅管理员可以通知 ACP 插件更新。' })
+    }
+    return sendAcpPluginUpdateResult(reply)
+  })
+
+  app.post('/api/native-tools/acp-plugin-update-notifications', async (request, reply) => {
+    const owner = authorizeNativeTools(request, reply)
+    if (!owner) return
+    const [username, userCreatedAt] = JSON.parse(owner) as [string, string]
+    const admin = userStore.getUser(username)
+    if (admin?.role !== 'admin' || admin.createdAt !== userCreatedAt) {
+      return reply.code(403).send({ error: 'admin_required', message: '仅管理员可以通知 ACP 插件更新。' })
+    }
+    return sendAcpPluginUpdateResult(reply)
+  })
+
   app.post('/api/nodes', async (request, reply) => {
     if (!authenticateWebCaller(request, reply, config, userStore, sessionManager).ok) return
     const parsed = addNodeBodySchema.safeParse(request.body)
@@ -1312,7 +1420,6 @@ export async function buildHubApp(
   })
 
   // Optional static Vue 3 Web UI serving
-  const staticRoot = resolveStaticRoot(config.webDistDir)
   if (staticRoot) {
     const indexHtml = readFileSync(join(staticRoot, 'index.html'))
     const mimeMap: Record<string, string> = {
@@ -1340,6 +1447,44 @@ export async function buildHubApp(
   }
 
   return { app, registry, userStore, apiKeyStore }
+}
+
+function latestAcpPluginVersion(staticRoot: string | undefined): string | undefined {
+  if (!staticRoot) return undefined
+  const pluginsDir = join(staticRoot, 'plugins')
+  if (!existsSync(pluginsDir)) return undefined
+  try {
+    const versions = readdirSync(pluginsDir)
+      .filter(name => {
+        const path = join(pluginsDir, name)
+        return /^dsh-plugin-acp-\d+\.\d+\.\d+\.tgz$/.test(name)
+          && existsSync(path)
+          && statSync(path).isFile()
+      })
+      .map(name => /^dsh-plugin-acp-(\d+\.\d+\.\d+)\.tgz$/.exec(name)?.[1])
+      .filter((version): version is string => version !== undefined)
+    return versions.sort(compareAcpPluginVersions).at(-1)
+  } catch {
+    return undefined
+  }
+}
+
+function isAcpPluginVersionOlder(installed: string | undefined, target: string): boolean {
+  if (!installed) return true
+  const installedMatch = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(installed)
+  if (!installedMatch) return true
+  const comparison = compareAcpPluginVersions(`${installedMatch[1]}.${installedMatch[2]}.${installedMatch[3]}`, target)
+  return comparison < 0 || (comparison === 0 && installedMatch[4] !== undefined)
+}
+
+function compareAcpPluginVersions(left: string, right: string): number {
+  const leftParts = left.split('.').map(Number)
+  const rightParts = right.split('.').map(Number)
+  for (let index = 0; index < 3; index += 1) {
+    const delta = (leftParts[index] ?? 0) - (rightParts[index] ?? 0)
+    if (delta !== 0) return delta
+  }
+  return 0
 }
 
 function resolveStaticRoot(explicitDir?: string): string | undefined {

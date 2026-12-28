@@ -5,7 +5,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import WebSocket from 'ws'
 import { z } from 'zod'
 import type { MaisTask } from '@dsh-hub/protocol'
-import { DshNativeClient, type DshNativeModelCatalog, type DshNativeModelSelection } from './dsh-native-client.js'
+import { DshNativeClient, readDshNativeModelCatalog, type DshNativeModelCatalog, type DshNativeModelSelection } from './dsh-native-client.js'
 import {
   decodeTypertBytes,
   imageMimeForPath,
@@ -91,20 +91,22 @@ export type NativePendingApproval = {
   reason?: string
 }
 
+type EventDelivery = { clientId: string; client: DshNativeClient; resolve: () => void }
+
 type PendingEntry =
   | {
       kind: 'question'
       eventId: string
       sessionId: string
       payload: NativePendingQuestion
-      deliveries: Map<string, string>
+      deliveries: Map<string, EventDelivery>
     }
   | {
       kind: 'approval'
       eventId: string
       sessionId: string
       payload: NativePendingApproval
-      deliveries: Map<string, string>
+      deliveries: Map<string, EventDelivery>
     }
 
 export type NativeQueueItem = {
@@ -625,7 +627,7 @@ export function registerNativeChatRoutes(
   function recordPendingDelivery(
     owner: string,
     connId: string,
-    clientId: string,
+    delivery: EventDelivery,
     entry: Omit<PendingEntry, 'deliveries'>,
   ): void {
     let entries = pendingByOwner.get(owner)
@@ -635,10 +637,10 @@ export function registerNativeChatRoutes(
     }
     const existing = entries.get(entry.eventId)
     if (existing && existing.kind === entry.kind) {
-      existing.deliveries.set(connId, clientId)
+      existing.deliveries.set(connId, delivery)
       return
     }
-    const deliveries = new Map<string, string>([[connId, clientId]])
+    const deliveries = new Map([[connId, delivery]])
     entries.set(entry.eventId, { ...entry, deliveries } as PendingEntry)
   }
 
@@ -692,7 +694,7 @@ export function registerNativeChatRoutes(
 
   async function modelDetails(client: DshNativeClient, sessionId: string, signal: AbortSignal) {
     const [models, projections] = await Promise.all([
-      client.call<DshNativeModelCatalog>('session/modelCatalog', undefined, signal),
+      readDshNativeModelCatalog(client, signal),
       client.call<{ values?: { modelSelection?: { next?: DshNativeModelSelection | null } } } | null>('session/projections', { sessionId }, signal),
     ])
     const next = projections?.values?.modelSelection?.next
@@ -736,7 +738,7 @@ export function registerNativeChatRoutes(
       if (!selection.success) return reply.code(400).send({ error: invalidModel, message: '请选择有效的模型。' })
       const { provider, model, reasoningEffort: requestedEffort } = selection.data
       const signal = AbortSignal.timeout(15_000)
-      const catalog = await client.call<DshNativeModelCatalog>('session/modelCatalog', undefined, signal)
+      const catalog = await readDshNativeModelCatalog(client, signal)
       const entry = catalog.groups.find(group => group.id === provider)?.models.find(item => item.id === model)
       if (!entry) return reply.code(400).send({ error: invalidModel, message: '该模型不在专用 DSH 的可用目录中，请刷新后重试。' })
       if (typeof requestedEffort === 'string' && !entry.reasoning?.efforts?.some(({ id }) => id === requestedEffort)) {
@@ -986,19 +988,21 @@ export function registerNativeChatRoutes(
           return reply.code(409).send({ error: 'pending_interaction_not_found', message: '这条待办的选项已变化，请刷新后再试。' })
         }
       }
-      let lastError: unknown
       if (liveValid) {
-        const clientIds = [...entry.deliveries.values()]
-        for (const clientId of clientIds) {
+        for (const [connId, delivery] of [...entry.deliveries]) {
+          if (entry.deliveries.get(connId) !== delivery) continue
           try {
-            await target.client.callDirect('$events/result', {
-              clientId,
+            // DSH only accepts the result from the Peer that owns the event stream.
+            await delivery.client.callDirect('$events/result', {
+              clientId: delivery.clientId,
               eventId,
               outcome,
             }, AbortSignal.timeout(12_000))
+            // DSH sends cancellation only to the other deliveries after settlement.
+            for (const pending of [...entry.deliveries.values()]) pending.resolve()
             return reply.code(202).send({ accepted: true })
-          } catch (err) {
-            lastError = err
+          } catch {
+            // Try another delivery or the continued-question API.
           }
         }
       }
@@ -1018,7 +1022,6 @@ export function registerNativeChatRoutes(
       if (!liveValid) {
         return reply.code(409).send({ error: 'pending_interaction_not_found', message: '该请求已失效或已处理，请刷新重试。' })
       }
-      if (lastError) return unavailable(reply)
       return unavailable(reply)
     } catch {
       return unavailable(reply)
@@ -1192,6 +1195,15 @@ export function registerNativeChatRoutes(
       }
     }
 
+    const resolveInteraction = (eventId: string) => {
+      const kind = pendingByOwner.get(owner)?.get(eventId)?.kind
+      removePendingDelivery(owner, connId, eventId)
+      resolveQuestion(eventId)
+      if (activeWaterfallQuestion?.eventId === eventId) activeWaterfallQuestion = undefined
+      if (bufferedApproval?.eventId === eventId) bufferedApproval = undefined
+      if (sawSnapshot && kind === 'approval') emit({ type: 'approval/resolved', eventId })
+    }
+
     const emitPartial = () => {
       if (!partial?.text.trim()) return emit({ type: 'transient', message: null })
       emit({
@@ -1335,12 +1347,14 @@ export function registerNativeChatRoutes(
               return
             }
             if (value.type === 'waterfall' && value.agentId === sessionId && typeof value.eventId === 'string' && eventsClientId) {
+              const eventId = value.eventId
+              const delivery = { clientId: eventsClientId, client, resolve: () => resolveInteraction(eventId) }
               const reqPayload = object(value.request)
               if (value.event === 'user-questions/request') {
                 const question = visibleQuestion(owner, projectNativeQuestion(value.eventId, reqPayload), true)
                 if (!question) return
                 activeWaterfallQuestion = question
-                recordPendingDelivery(owner, connId, eventsClientId, {
+                recordPendingDelivery(owner, connId, delivery, {
                   kind: 'question',
                   eventId: value.eventId,
                   sessionId,
@@ -1350,7 +1364,7 @@ export function registerNativeChatRoutes(
               } else if (value.event === 'approval/request') {
                 const approval = projectNativeApproval(value.eventId, reqPayload)
                 if (!approval) return
-                recordPendingDelivery(owner, connId, eventsClientId, {
+                recordPendingDelivery(owner, connId, delivery, {
                   kind: 'approval',
                   eventId: value.eventId,
                   sessionId,
@@ -1362,15 +1376,7 @@ export function registerNativeChatRoutes(
               return
             }
             if (value.type === 'cancel' && typeof value.eventId === 'string') {
-              const existing = pendingByOwner.get(owner)?.get(value.eventId)
-              const resolvedKind = existing?.kind
-              removePendingDelivery(owner, connId, value.eventId)
-              resolveQuestion(value.eventId)
-              if (activeWaterfallQuestion?.eventId === value.eventId) activeWaterfallQuestion = undefined
-              if (bufferedApproval?.eventId === value.eventId) bufferedApproval = undefined
-              if (sawSnapshot && resolvedKind === 'approval') {
-                emit({ type: 'approval/resolved', eventId: value.eventId })
-              }
+              resolveInteraction(value.eventId)
             }
             return
           }

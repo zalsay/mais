@@ -2168,6 +2168,10 @@ export const useHubStore = defineStore('hub', () => {
     if (epoch === hubConnectEpoch && !homeRedirectNotice.value) applyNodeList(list)
   }
 
+  async function notifyAcpPluginUpdate() {
+    return client.notifyAcpPluginUpdate()
+  }
+
   function resetServerSessionLoads(serverId?: string): void {
     if (serverId !== undefined) {
       sessionListRequests.get(serverId)?.controller.abort()
@@ -3523,6 +3527,7 @@ export const useHubStore = defineStore('hub', () => {
     deleteHubUser,
     changeOwnPassword,
     refreshNodes,
+    notifyAcpPluginUpdate,
     loadServerSessions,
     openSession,
     ensureSessionPreviews,

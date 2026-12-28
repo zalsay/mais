@@ -81,6 +81,7 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
   const shareParam = { type: 'string', description: `Share ID from ${listTool}, not a workerId or serverId.` }
   const api = base.href.replace(/\/+$/, '') + (joined ? '/api/native-tools/bots' : '/api/bot-sessions')
   const taskApi = base.href.replace(/\/+$/, '') + '/api/native-tools/tasks'
+  const pluginUpdateApi = base.href.replace(/\/+$/, '') + '/api/native-tools/acp-plugin-update-notifications'
 
   async function request(path: string, signal: AbortSignal,
     body?: { text: string; requestId: string } | { serverId: string; name: string; role: string; instructions: string }): Promise<object> {
@@ -156,6 +157,26 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
           throw new Error('请使用当前待办的 taskId。')
         }
         return taskRequest(exec.signal, 'PATCH', taskId, update)
+      },
+    })
+    tools.register({
+      name: 'mais_notify_acp_plugin_update', description: 'Admin only: notify online dsh-plugin-acp nodes running an older version to update to the latest published plugin package. Creates a dedicated session on each outdated node and queues the update prompt; already-current nodes are skipped. Returns targetVersion, notified, failed and upToDate, or an error message. Does not confirm the update finished.',
+      parameters: parameters({}), output,
+      execute: async (args, exec) => {
+        input(args, [])
+        try {
+          const response = await fetch(pluginUpdateApi, {
+            method: 'POST', redirect: 'error', signal: AbortSignal.any([exec.signal, AbortSignal.timeout(25_000)]),
+            headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+          })
+          const value = await readJson(response)
+          if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Mais response')
+          if (!response.ok && (!('error' in value) || typeof value.error !== 'string')) throw new Error('Mais request failed')
+          return value
+        } catch {
+          exec.signal.throwIfAborted()
+          throw new Error('ACP 插件更新通知未完成或响应异常，请先核对节点状态，不要自动重试。')
+        }
       },
     })
   }

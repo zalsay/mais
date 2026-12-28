@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { NodeStatus } from '@dsh-hub/protocol'
 import { useHubStore } from '../stores/hubStore.js'
 import type { HubSessionView, SessionStatusCategory } from '../types.js'
-import { isWorkspaceVisibleSession, type SessionTitleGroup } from '../utils/sessionGroups.js'
+import { isWorkspaceVisibleSession, orderServerIdsByNodes, type SessionTitleGroup } from '../utils/sessionGroups.js'
 import BotIcon from './BotIcon.vue'
 import StatusDot from './StatusDot.vue'
 import { effectiveBotColor, nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
@@ -322,7 +322,8 @@ const serverGroups = computed<ServerSessionGroup[]>(() => {
 
   const nodeMap = new Map(store.nodes.map(n => [n.serverId, n]))
   const result: ServerSessionGroup[] = []
-  for (const [serverId, titleGroups] of byServer.entries()) {
+  for (const serverId of orderServerIdsByNodes(byServer.keys(), store.nodes.map(n => n.serverId))) {
+    const titleGroups = byServer.get(serverId)!
     const node = nodeMap.get(serverId)
     const sessions = titleGroups.flatMap(group => group.sessions)
     const load = store.serverSessionLoads.get(serverId)

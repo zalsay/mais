@@ -30,6 +30,18 @@ export interface DshNativeModelCatalog {
   readonly groups: readonly { readonly id: string; readonly name: string; readonly models: readonly { readonly id: string; readonly name: string; readonly description?: string; readonly reasoning?: DshNativeModelReasoning }[] }[]
 }
 
+export async function readDshNativeModelCatalog(client: DshNativeClient, signal: AbortSignal): Promise<DshNativeModelCatalog> {
+  try {
+    return await client.call<DshNativeModelCatalog>('models/catalog', undefined, signal)
+  } catch (error) {
+    try {
+      return await client.call<DshNativeModelCatalog>('session/modelCatalog', undefined, signal)
+    } catch {
+      throw error
+    }
+  }
+}
+
 interface RpcEnvelope<T> {
   readonly rpcId: string
   readonly result: { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: { readonly code?: string; readonly message?: string } }

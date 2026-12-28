@@ -297,6 +297,15 @@ export class HubClient {
     return data.nodes
   }
 
+  async notifyAcpPluginUpdate(): Promise<{
+    targetVersion: string
+    notified: Array<{ serverId: string; sessionId: string; status: 'started' }>
+    failed: Array<{ serverId: string; status: 'failed'; reason: string }>
+    upToDate: number
+  }> {
+    return this.requestJson('/api/nodes/acp-plugin-update-notifications', { method: 'POST' })
+  }
+
   async addForwardNode(payload: {
     serverId: string
     displayName?: string

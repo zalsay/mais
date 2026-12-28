@@ -88,6 +88,7 @@ const draftText = ref('')
 const isMultiline = ref(false)
 const composerEl = ref<HTMLTextAreaElement | null>(null)
 const scrollContainerEl = ref<HTMLElement | null>(null)
+const showScrollToBottom = ref(false)
 const plusMenuOpen = ref(false)
 const fileInputEl = ref<HTMLInputElement | null>(null)
 const imageInputEl = ref<HTMLInputElement | null>(null)
@@ -600,14 +601,29 @@ async function loadMainHistory(): Promise<void> {
     if (await store.nativeChat.loadOlder()) {
       await nextTick()
       if (scrollContainerEl.value === pane) pane.scrollTop = pane.scrollHeight - previous
+      updateScrollState()
     }
   } finally { pagingMainHistory = false }
 }
 
-function scrollToBottom(): void {
-  if (scrollContainerEl.value) {
-    scrollContainerEl.value.scrollTop = scrollContainerEl.value.scrollHeight
+function updateScrollState(): void {
+  const pane = scrollContainerEl.value
+  if (!pane) {
+    showScrollToBottom.value = false
+    return
   }
+  showScrollToBottom.value = pane.scrollHeight - pane.scrollTop - pane.clientHeight > 24
+}
+
+function scrollToBottom(behavior: ScrollBehavior = 'auto'): void {
+  const pane = scrollContainerEl.value
+  if (!pane) return
+  if (behavior === 'smooth') {
+    pane.scrollTo({ top: pane.scrollHeight, behavior })
+  } else {
+    pane.scrollTop = pane.scrollHeight
+  }
+  updateScrollState()
 }
 
 watch(
@@ -1204,6 +1220,10 @@ onMounted(() => {
     window.addEventListener('resize', closeSideMenu)
   }
   document.addEventListener('pointerdown', handleOutsidePointerDown, true)
+  void nextTick(() => {
+    scrollToBottom()
+    updateScrollState()
+  })
 })
 
 const replicaRef = ref<HTMLElement | null>(null)
@@ -1648,7 +1668,17 @@ onBeforeUnmount(() => {
 
       <!-- Both native and legacy main Bot use the same transcript and composer. -->
       <div v-else class="dsb-chat">
-        <div ref="scrollContainerEl" class="dsb-scroll mobile-scroll-hidden">
+        <button
+          v-if="isMobileViewport && showScrollToBottom"
+          type="button"
+          class="dsb-scroll-bottom"
+          aria-label="滚动到底部"
+          title="滚动到底部"
+          @click="scrollToBottom('smooth')"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined">keyboard_arrow_down</span>
+        </button>
+        <div ref="scrollContainerEl" class="dsb-scroll mobile-scroll-hidden" @scroll="updateScrollState">
           <div class="dsb-column">
             <div class="dsb-flow">
               <div v-if="openingTimeLabel" class="bt-time-sep">{{ openingTimeLabel }}</div>
@@ -3691,6 +3721,7 @@ onBeforeUnmount(() => {
 }
 
 .dsb-chat {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -4831,6 +4862,39 @@ onBeforeUnmount(() => {
 
   .dsb-scroll {
     padding: calc(62px + env(safe-area-inset-top, 0px)) 14px 16px;
+  }
+
+  .dsb-scroll-bottom {
+    position: absolute;
+    top: calc(58px + env(safe-area-inset-top, 0px));
+    left: 50%;
+    z-index: 12;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    border: 1px solid var(--bt-line-2);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bt-card) 92%, transparent);
+    box-shadow: 0 5px 18px rgba(0, 0, 0, 0.28);
+    color: var(--bt-ink-2);
+    transform: translateX(-50%);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    cursor: pointer;
+    transition: color 120ms ease, border-color 120ms ease, transform 120ms ease;
+  }
+
+  .dsb-scroll-bottom:hover,
+  .dsb-scroll-bottom:focus-visible {
+    border-color: color-mix(in srgb, var(--bt-accent) 55%, transparent);
+    color: var(--bt-accent);
+    transform: translateX(-50%) scale(1.04);
+  }
+
+  .dsb-scroll-bottom:active {
+    transform: translateX(-50%) scale(0.96);
   }
 
   .dsb-composer-root {

@@ -24,6 +24,8 @@ const customizingId = ref<string | null>(null)
 const confirmRemoveId = ref<string | null>(null)
 const busyId = ref<string | null>(null)
 const errorMsg = ref('')
+const updateNotice = ref('')
+const updateBusy = ref(false)
 
 const onlineCount = computed(() => store.nodes.filter(n => n.status === 'online').length)
 
@@ -119,6 +121,21 @@ async function confirmRemove(serverId: string): Promise<void> {
     busyId.value = null
   }
 }
+
+async function notifyAcpPluginUpdate(): Promise<void> {
+  updateBusy.value = true
+  updateNotice.value = ''
+  errorMsg.value = ''
+  try {
+    const result = await store.notifyAcpPluginUpdate()
+    const failures = result.failed.length
+    updateNotice.value = `目标版本 ${result.targetVersion}：已为 ${result.notified.length} 台旧版节点创建更新会话，${result.upToDate} 台已是当前版本，${failures} 台未能启动。`
+  } catch (error) {
+    errorMsg.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    updateBusy.value = false
+  }
+}
 </script>
 
 <template>
@@ -135,8 +152,21 @@ async function confirmRemove(serverId: string): Promise<void> {
         <span class="material-symbols-outlined">add</span>
         <span>接入服务器</span>
       </button>
+      <button
+        v-if="store.currentUser?.role === 'admin'"
+        type="button"
+        class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-studio-accent/40 bg-studio-accent-soft text-xs text-studio-accent hover:border-studio-accent transition-colors disabled:opacity-50"
+        :disabled="updateBusy"
+        @click="notifyAcpPluginUpdate"
+      >
+        <span class="material-symbols-outlined" :class="updateBusy ? 'motion-safe:animate-spin' : undefined">{{ updateBusy ? 'progress_activity' : 'system_update_alt' }}</span>
+        <span>{{ updateBusy ? '正在创建更新会话…' : '通知 ACP 插件更新' }}</span>
+      </button>
     </div>
 
+    <p v-if="updateNotice" role="status" class="text-xs text-studio-accent bg-studio-accent-soft border border-studio-accent/30 rounded-lg px-3 py-2">
+      {{ updateNotice }}
+    </p>
     <p v-if="errorMsg" class="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2">
       {{ errorMsg }}
     </p>
@@ -164,8 +194,8 @@ async function confirmRemove(serverId: string): Promise<void> {
         :key="node.serverId"
         class="rounded-2xl border border-studio-border bg-studio-panel p-4 flex flex-col gap-2.5"
       >
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div class="flex items-start gap-3 flex-1 min-w-0">
+        <div class="server-node-header flex flex-wrap items-start justify-between gap-3">
+          <div class="server-node-info flex items-start gap-3 flex-1 min-w-0">
             <div
               class="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 transition-colors"
               :class="!node.botColor ? 'bg-studio-accent-soft text-studio-accent border-studio-accent/25' : undefined"
@@ -241,7 +271,7 @@ async function confirmRemove(serverId: string): Promise<void> {
             </div>
           </div>
 
-          <div v-if="editingId !== node.serverId" class="flex items-center gap-2 flex-wrap shrink-0">
+          <div v-if="editingId !== node.serverId" class="server-node-actions flex items-center gap-2 flex-wrap shrink-0">
             <button
               v-if="store.currentUser?.role === 'admin'"
               type="button"
@@ -400,3 +430,28 @@ async function confirmRemove(serverId: string): Promise<void> {
     </div>
   </div>
 </template>
+
+<style scoped>
+@media (max-width: 767px) {
+  .server-node-header {
+    flex-direction: column;
+  }
+
+  .server-node-info,
+  .server-node-actions {
+    width: 100%;
+  }
+
+  .server-node-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.5rem;
+  }
+
+  .server-node-actions > button {
+    min-width: 0;
+    min-height: 2.5rem;
+    white-space: normal;
+  }
+}
+</style>

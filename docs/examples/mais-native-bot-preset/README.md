@@ -23,6 +23,7 @@ Hub 使用已有的 `nativeWeb.accounts` 配置绑定工具账号。每项的 `u
 - `create_bot`：先查重，再在已开启的服务器上创建有名称、角色标签和工作指令的团队助理。返回的 `shareId` 可用于派发任务，角色和指令会随每次派单传入同一个 DSH 会话。
 - `mais_read_session`：用 `shareId` 读取原会话的用户正文和模型公开回复，不返回思考或工具记录。有 `nextBeforeSeq` 时，将它作为 `beforeSeq` 读取上一页，即使当前页正文为空。单独传 `shareId + requestId` 仍是查询发送回执。
 - `mais_send_message`：仅在用户明确要求时，用 `shareId` 向原会话发送纯文本。`accepted` 表示已入队，不代表对方收到或回复；结果未确认时查询回执，不自动重发。
+- `mais_notify_acp_plugin_update`：仅限管理员账号的工具令牌调用，与管理后台「通知 ACP 插件更新」相同。遍历低于当前已发布安装包版本的 `dsh-plugin-acp` 节点，为每台待更新节点新建会话并排队更新提示词，返回 `targetVersion`、`notified`、`failed`、`upToDate`。返回 `started` 只表示更新提示已发出，不代表插件已更新完成。
 
 管理员在「我的 → 服务器管理」按服务器开启「子 Bot」，默认关闭。关闭后暂停该节点上这些助理的新派单，已加入的普通 Bot 仍使用原有授权。团队助理是目标服务器上的普通 DSH 会话，角色和任务会进入该会话历史，应选择获准处理团队内容的服务器。
 

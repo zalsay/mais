@@ -754,6 +754,10 @@ html {
 }
 
 @media (width >= 48rem) {
+  [data-mais-todo-drawer] > .mobile-bottom-sheet {
+    max-width: 800px;
+  }
+
   .sidebar-resizer {
     position: absolute;
     top: 0;

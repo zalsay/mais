@@ -52,3 +52,20 @@ export function groupSessionsByTitle(sessions: readonly HubSessionView[]): Sessi
     }
   })
 }
+
+/**
+ * Orders node buckets by the node list order rather than session recency so
+ * concurrently active nodes do not reorder the workspace sections. Server IDs
+ * missing from the node list are appended in their original order.
+ */
+export function orderServerIdsByNodes(
+  serverIds: Iterable<string>,
+  nodeServerIds: readonly string[],
+): string[] {
+  const remaining = new Set(serverIds)
+  const ordered: string[] = []
+  for (const serverId of nodeServerIds) {
+    if (remaining.delete(serverId)) ordered.push(serverId)
+  }
+  return [...ordered, ...remaining]
+}

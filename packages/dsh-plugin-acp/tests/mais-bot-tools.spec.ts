@@ -62,7 +62,7 @@ it('registers joined session, Bot creation and Todo tools with account-scoped HT
   const credential = 'account-tools-fixture-'.repeat(3)
   const { tools, execute } = mount({ mode: 'joined' }, credential)
   expect([...tools.keys()]).toEqual([
-    'mais_list_tasks', 'mais_create_task', 'mais_update_task',
+    'mais_list_tasks', 'mais_create_task', 'mais_update_task', 'mais_notify_acp_plugin_update',
     'mais_list_bots', 'create_bot', 'mais_read_session', 'mais_send_message',
   ])
   expect(tools.get('mais_send_message')?.parameters).toMatchObject({ required: ['shareId', 'text'], additionalProperties: false })
@@ -92,4 +92,30 @@ it('registers joined session, Bot creation and Todo tools with account-scoped HT
     expect(new Headers(options.headers).get('authorization')).toBe(`Bearer ${credential}`)
   }
   expect(JSON.parse(String(fetchMock.mock.calls[1]![1].body))).toEqual(assistant)
+})
+
+it('invokes ACP plugin update notifications through native-tools auth and surfaces server errors', async () => {
+  const credential = 'account-tools-fixture-'.repeat(3)
+  const { tools, execute } = mount({ mode: 'joined' }, credential)
+  expect(tools.get('mais_notify_acp_plugin_update')?.parameters).toEqual({
+    type: 'object', properties: {}, required: [], additionalProperties: false,
+  })
+  const result = { targetVersion: '0.0.10', notified: [], failed: [], upToDate: 2 }
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(Response.json(result))
+    .mockResolvedValueOnce(Response.json({ error: 'admin_required', message: '仅管理员可以通知 ACP 插件更新。' }, { status: 403 }))
+    .mockResolvedValueOnce(Response.json({ message: 'no code' }, { status: 500 }))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(execute('mais_notify_acp_plugin_update', {})).resolves.toEqual(result)
+  await expect(execute('mais_notify_acp_plugin_update', {})).resolves.toMatchObject({ error: 'admin_required' })
+  await expect(execute('mais_notify_acp_plugin_update', {})).rejects.toThrow(/不要自动重试/)
+  await expect(execute('mais_notify_acp_plugin_update', { all: true })).rejects.toThrow('无效的 Mais 工具参数。')
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  for (const [url, options] of fetchMock.mock.calls as Array<[string, RequestInit]>) {
+    expect(url).toBe('https://mais.example/dsh-hub/api/native-tools/acp-plugin-update-notifications')
+    expect(options.method).toBe('POST')
+    expect(options.redirect).toBe('error')
+    expect(options.body).toBeUndefined()
+    expect(new Headers(options.headers).get('authorization')).toBe(`Bearer ${credential}`)
+  }
 })

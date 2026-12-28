@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { HubSessionView } from '../src/types.js'
-import { groupSessionsByTitle } from '../src/utils/sessionGroups.js'
+import { groupSessionsByTitle, orderServerIdsByNodes } from '../src/utils/sessionGroups.js'
 
 function session(overrides: Partial<HubSessionView> = {}): HubSessionView {
   const id = overrides.sessionId ?? 'session-a'
@@ -60,5 +60,31 @@ describe('session title aggregation', () => {
 
     expect(grouped).toHaveLength(1)
     expect(grouped[0]?.title).toBe('鸭子固件')
+  })
+})
+
+describe('orderServerIdsByNodes', () => {
+  it('keeps node list order even as concurrent sessions alternate in updatedAt order', () => {
+    const nodes = ['node-a', 'node-b', 'node-c']
+    const tick1 = groupSessionsByTitle([
+      session({ serverId: 'node-b', sessionId: 'b1', updatedAt: 30 }),
+      session({ serverId: 'node-a', sessionId: 'a1', updatedAt: 20 }),
+      session({ serverId: 'node-c', sessionId: 'c1', updatedAt: 10 }),
+    ]).map(group => group.serverId)
+    const tick2 = groupSessionsByTitle([
+      session({ serverId: 'node-a', sessionId: 'a1', updatedAt: 40 }),
+      session({ serverId: 'node-c', sessionId: 'c1', updatedAt: 35 }),
+      session({ serverId: 'node-b', sessionId: 'b1', updatedAt: 30 }),
+    ]).map(group => group.serverId)
+
+    expect(tick1).toEqual(['node-b', 'node-a', 'node-c'])
+    expect(tick2).toEqual(['node-a', 'node-c', 'node-b'])
+    expect(orderServerIdsByNodes(tick1, nodes)).toEqual(nodes)
+    expect(orderServerIdsByNodes(tick2, nodes)).toEqual(nodes)
+  })
+
+  it('appends server IDs absent from the node list without duplicates', () => {
+    expect(orderServerIdsByNodes(['gone-b', 'node-b', 'gone-a', 'gone-b'], ['node-b', 'node-a']))
+      .toEqual(['node-b', 'gone-b', 'gone-a'])
   })
 })

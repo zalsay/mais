@@ -30,7 +30,7 @@ it('keeps the original native DSH session and sends a distinct request ID for ea
     if (envelope.method === 'session/create') {
       sessionId = String(request?.sessionId ?? 'native-main-1')
       value = { sessionId }
-    } else if (envelope.method === 'session/modelCatalog') {
+    } else if (envelope.method === 'models/catalog') {
       value = { default: { provider: 'fixture', model: catalogModel }, groups: [{ id: 'fixture', name: 'Fixture', models: [{ id: catalogModel, name: catalogModel }] }], failures: [] }
     } else if (envelope.method === 'session/projections') {
       expect(request).toMatchObject({ sessionId: 'native-main-1' })
@@ -133,7 +133,7 @@ it('keeps the original native DSH session and sends a distinct request ID for ea
     expect(sessionId).toBe('native-main-1')
     expect(requests.filter(request => request.method === 'session/prompt')).toHaveLength(2)
     expect(requests.filter(request => request.method === 'session/create')).toHaveLength(1)
-    expect(requests.find(request => request.method === 'session/modelCatalog')?.payload.args).toEqual({})
+    expect(requests.find(request => request.method === 'models/catalog')?.payload.args).toEqual({})
     expect(nativePrompts()).toMatchObject([
       { sessionId: 'native-main-1', requestId: 'turn-first', mode: 'queue' },
       { sessionId: 'native-main-1', requestId: 'turn-second', mode: 'queue' },

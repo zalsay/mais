@@ -31,11 +31,13 @@ async function startMockDsh(options?: {
   let projStreamId = ''
   let followStreamId = ''
   let activeSocket: WebSocket | undefined
+  let eventPeerCookie: string | undefined
+  let loginCount = 0
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     if (url.pathname === '/' && url.searchParams.has('token')) {
-      res.writeHead(200, { 'set-cookie': 'dsh_auth=test-cookie; Path=/; HttpOnly' })
+      res.writeHead(200, { 'set-cookie': `dsh_auth=test-cookie-${++loginCount}; Path=/; HttpOnly` })
       res.end('ok')
       return
     }
@@ -186,14 +188,15 @@ async function startMockDsh(options?: {
       const args = body.payload?.args ?? {}
       respondPayloads.push({ method: body.method, args })
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value: null } }))
-      if (activeSocket && eventsStreamId && typeof args.eventId === 'string') {
-        activeSocket.send(JSON.stringify({
-          type: 'item',
-          streamId: eventsStreamId,
-          value: { type: 'cancel', eventId: args.eventId },
+      if (req.headers.cookie !== eventPeerCookie) {
+        res.end(JSON.stringify({
+          type: 'server-response', rpcId,
+          result: { ok: false, error: { message: 'Remote event result belongs to another Peer' } },
         }))
+        return
       }
+      res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value: null } }))
+      // DSH removes the submitting Peer before broadcasting the cancellation.
       return
     }
     if (url.pathname === '/api/userQuestions/answer') {
@@ -207,13 +210,14 @@ async function startMockDsh(options?: {
   })
 
   const wss = new WebSocketServer({ server, path: '/api/remote.mux' })
-  wss.on('connection', (socket) => {
+  wss.on('connection', (socket, request) => {
     activeSocket = socket
     socket.on('message', (raw) => {
       const msg = JSON.parse(raw.toString()) as { type: string; streamId: string; endpoint: string }
       if (msg.type !== 'open') return
       if (msg.endpoint === '$events') {
         eventsStreamId = msg.streamId
+        eventPeerCookie = request.headers.cookie
         if (options?.rejectEventsEndpoint) {
           socket.send(JSON.stringify({
             type: 'error',
@@ -546,6 +550,8 @@ describe('native-chat Ask-User & Approval bridge', () => {
       type: 'question/resolved',
       eventId: 'evt-q-1',
     })
+    const afterResponse = await fetch(`${hubUrl}/api/mais-bot/chat`)
+    expect(await afterResponse.json()).not.toHaveProperty('pendingQuestion')
   })
 
   it('forwards live approval/request and question/requested while ignoring other sessions', async () => {
@@ -994,7 +1000,7 @@ it('keeps default edits separate and switches the signed-in owner’s bound sess
     const { rpcId, method, payload: { args } } = JSON.parse(Buffer.concat(chunks).toString())
     calls.push(method)
     let value: object
-    if (method === 'session/modelCatalog') value = { default: stored, groups: ['first', 'second'].map(id => ({
+    if (method === 'models/catalog') value = { default: stored, groups: ['first', 'second'].map(id => ({
       id, name: id, models: [
         { id: 'shared-model', name: 'Shared', reasoning: { defaultEffort: 'high', efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }] } },
         { id: 'plain-model', name: 'Plain' },
