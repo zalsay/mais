@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { resolveEffectiveBaseUrl } from '../api/hubClient.js'
+import type { ApiKeyInfo } from '@dsh-hub/protocol'
+import { HubApiError, resolveEffectiveBaseUrl } from '../api/hubClient.js'
 import { useHubStore } from '../stores/hubStore.js'
 
 const emit = defineEmits<{
@@ -12,8 +13,11 @@ const tab = ref<'reverse' | 'forward'>('reverse')
 
 const newNodeName = ref('')
 const newNodeTags = ref('')
-const issuedResult = ref<{ apiKey: string; nodeId: string; name: string } | null>(null)
+const issuedResult = ref<{ id: string; apiKey: string; nodeId: string; name: string } | null>(null)
 const copiedField = ref<'apiKey' | 'hubUrl' | null>(null)
+const copyingKeyId = ref<string | null>(null)
+const copiedKeyId = ref<string | null>(null)
+const rotatingKeyId = ref<string | null>(null)
 const keyBusy = ref(false)
 const keyError = ref('')
 
@@ -54,6 +58,7 @@ async function handleCreateApiKey(): Promise<void> {
       tags: tags.length > 0 ? tags : undefined,
     })
     issuedResult.value = {
+      id: res.info.id,
       apiKey: res.apiKey,
       nodeId: res.info.nodeId,
       name: res.info.name,
@@ -72,6 +77,7 @@ async function handleDeleteApiKey(id: string): Promise<void> {
   keyError.value = ''
   try {
     await store.deleteApiKey(id)
+    if (issuedResult.value?.id === id) issuedResult.value = null
   } catch (err) {
     keyError.value = err instanceof Error ? err.message : String(err)
   }
@@ -93,6 +99,53 @@ async function copyText(value: string, field: 'apiKey' | 'hubUrl'): Promise<void
     copiedField.value = field
   } catch {
     copiedField.value = null
+  }
+}
+
+async function copyIssuedKey(key: ApiKeyInfo): Promise<void> {
+  if (copyingKeyId.value) return
+  const { id } = key
+  copyingKeyId.value = id
+  copiedKeyId.value = null
+  keyError.value = ''
+  try {
+    const clipboard = navigator.clipboard
+    if (!clipboard) throw new Error('Clipboard unavailable')
+    const localKey = !key.canCopy && issuedResult.value?.id === id ? issuedResult.value.apiKey : undefined
+    if (localKey) {
+      await clipboard.writeText(localKey)
+    } else if (typeof ClipboardItem === 'function' && clipboard.write) {
+      // Start the clipboard write during the click, before Safari loses user activation.
+      const content = store.getApiKeyForCopy(id).then(key => new Blob([key], { type: 'text/plain' }))
+      const write = async () => clipboard.write([new ClipboardItem({ 'text/plain': content })])
+      await Promise.all([content, write()])
+    } else {
+      await clipboard.writeText(await store.getApiKeyForCopy(id))
+    }
+    copiedKeyId.value = id
+  } catch (error) {
+    keyError.value = error instanceof HubApiError ? error.message : '无法写入剪贴板，请检查浏览器权限后重试。'
+  } finally {
+    copyingKeyId.value = null
+  }
+}
+
+async function regenerateKey(key: ApiKeyInfo): Promise<void> {
+  if (rotatingKeyId.value || copyingKeyId.value) return
+  if (!window.confirm(`为「${key.displayName || key.name}」重新生成 Key？Node ID 保留，旧 Key 将无法注册，节点下次注册时需要使用新 Key。`)) return
+  rotatingKeyId.value = key.id
+  copiedKeyId.value = null
+  keyError.value = ''
+  if (issuedResult.value?.id === key.id) issuedResult.value = null
+  try {
+    const { apiKey, info } = await store.rotateApiKey(key.id, key.prefix)
+    issuedResult.value = { id: info.id, apiKey, nodeId: info.nodeId, name: info.name }
+    copiedField.value = null
+  } catch (error) {
+    await store.fetchApiKeys().catch(() => undefined)
+    keyError.value = error instanceof HubApiError ? error.message : '未能确认重新生成结果，请刷新凭证列表。'
+  } finally {
+    rotatingKeyId.value = null
   }
 }
 
@@ -205,13 +258,33 @@ async function submitForward(): Promise<void> {
                 {{ new Date(k.lastUsedAt).toLocaleString() }}
               </span>
             </div>
-            <button
-              type="button"
-              class="text-[11px] text-rose-300 hover:underline shrink-0"
-              @click="handleDeleteApiKey(k.id)"
-            >
-              撤销
-            </button>
+            <div class="flex shrink-0 items-center gap-2 whitespace-nowrap">
+              <button
+                type="button"
+                class="rounded border border-studio-border px-2 py-1 text-[11px] text-studio-accent hover:bg-studio-accent-soft disabled:opacity-50"
+                :disabled="(!k.canCopy && issuedResult?.id !== k.id) || copyingKeyId !== null || rotatingKeyId !== null"
+                :title="k.canCopy || issuedResult?.id === k.id ? '复制完整 Key' : '重新生成后即可复制新 Key'"
+                @click="copyIssuedKey(k)"
+              >
+                {{ copyingKeyId === k.id ? '复制中…' : copiedKeyId === k.id ? '已复制' : '复制 Key' }}
+              </button>
+              <button
+                type="button"
+                class="text-[11px] text-studio-accent hover:underline disabled:opacity-50"
+                :disabled="rotatingKeyId !== null || copyingKeyId !== null"
+                @click="regenerateKey(k)"
+              >
+                {{ rotatingKeyId === k.id ? '生成中…' : '重新生成' }}
+              </button>
+              <button
+                type="button"
+                class="text-[11px] text-rose-300 hover:underline"
+                :disabled="rotatingKeyId !== null"
+                @click="handleDeleteApiKey(k.id)"
+              >
+                撤销
+              </button>
+            </div>
           </div>
         </div>
       </div>

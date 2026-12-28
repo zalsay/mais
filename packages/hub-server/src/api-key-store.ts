@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
@@ -18,6 +18,7 @@ export interface StoredApiKeyRecord {
   readonly tags?: readonly string[]
   readonly prefix: string
   readonly sha256: string
+  readonly encryptedKey?: string
   readonly createdAt: string
   lastUsedAt?: string
   readonly createdBy?: string
@@ -40,6 +41,7 @@ interface RawYamlApiKeyRow {
   prefix?: unknown
   sha256?: unknown
   key?: unknown
+  encryptedKey?: unknown
   createdAt?: unknown
   lastUsedAt?: unknown
   createdBy?: unknown
@@ -49,7 +51,7 @@ interface RawYamlApiKeysDoc {
   apiKeys?: unknown
 }
 
-function toPublicApiKey(record: StoredApiKeyRecord): ApiKeyInfo {
+function toPublicApiKey(record: StoredApiKeyRecord, copyEnabled: boolean): ApiKeyInfo {
   return {
     id: record.id,
     name: record.name,
@@ -57,6 +59,7 @@ function toPublicApiKey(record: StoredApiKeyRecord): ApiKeyInfo {
     displayName: record.displayName,
     ...(record.tags?.length ? { tags: [...record.tags] } : {}),
     prefix: record.prefix,
+    ...(copyEnabled && record.encryptedKey ? { canCopy: true } : {}),
     createdAt: record.createdAt,
     ...(record.lastUsedAt ? { lastUsedAt: record.lastUsedAt } : {}),
     ...(record.createdBy ? { createdBy: record.createdBy } : {}),
@@ -81,9 +84,15 @@ export class ApiKeyStore {
   readonly filePath: string | undefined
   private keys = new Map<string, StoredApiKeyRecord>()
   private loadedSignature: string | undefined
+  private readonly copyKey?: Buffer
 
-  constructor(filePath?: string) {
+  constructor(filePath?: string, copyKeyFile?: string) {
     this.filePath = filePath?.trim() || undefined
+    if (copyKeyFile) {
+      const hex = readFileSync(copyKeyFile, 'utf8').trim()
+      if (!/^[0-9a-f]{64}$/i.test(hex)) throw new Error('Invalid API key copy encryption key file')
+      this.copyKey = Buffer.from(hex, 'hex')
+    }
   }
 
   get enabled(): boolean {
@@ -146,6 +155,7 @@ export class ApiKeyStore {
         ...(tags?.length ? { tags } : {}),
         prefix,
         sha256,
+        encryptedKey: typeof row.encryptedKey === 'string' ? row.encryptedKey : undefined,
         createdAt: typeof row.createdAt === 'string' ? row.createdAt : now,
         lastUsedAt: typeof row.lastUsedAt === 'string' ? row.lastUsedAt : undefined,
         createdBy: typeof row.createdBy === 'string' ? row.createdBy : undefined,
@@ -169,12 +179,13 @@ export class ApiKeyStore {
         ...(k.tags?.length ? { tags: [...k.tags] } : {}),
         prefix: k.prefix,
         sha256: k.sha256,
+        ...(k.encryptedKey ? { encryptedKey: k.encryptedKey } : {}),
         createdAt: k.createdAt,
         ...(k.lastUsedAt ? { lastUsedAt: k.lastUsedAt } : {}),
         ...(k.createdBy ? { createdBy: k.createdBy } : {}),
       })),
     }
-    const content = `# Mais node registration API keys (stored as SHA-256 digests)\n${YAML.stringify(doc)}`
+    const content = `# Mais node registration API keys (SHA-256 digests and optional encrypted copies)\n${YAML.stringify(doc)}`
     const tmpPath = `${this.filePath}.${process.pid}.tmp`
     writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 })
     renameSync(tmpPath, this.filePath)
@@ -188,7 +199,32 @@ export class ApiKeyStore {
 
   listKeys(): ApiKeyInfo[] {
     this.ensureLoaded()
-    return [...this.keys.values()].map(toPublicApiKey)
+    return [...this.keys.values()].map(key => toPublicApiKey(key, this.copyKey !== undefined))
+  }
+
+  getKeyForCopy(id: string): string | undefined {
+    this.ensureLoaded()
+    const record = this.keys.get(id)
+    if (!this.copyKey || !record?.encryptedKey) return undefined
+
+    const [nonce, tag, ciphertext] = record.encryptedKey.split('.')
+    if (!nonce || !tag || !ciphertext) throw new Error('Invalid encrypted API key')
+    const decipher = createDecipheriv('aes-256-gcm', this.copyKey, Buffer.from(nonce, 'base64url'), { authTagLength: 16 })
+    decipher.setAAD(Buffer.from(JSON.stringify([record.id, record.sha256])))
+    decipher.setAuthTag(Buffer.from(tag, 'base64url'))
+    return Buffer.concat([decipher.update(Buffer.from(ciphertext, 'base64url')), decipher.final()]).toString('utf8')
+  }
+
+  private keyMaterial(id: string, rawKey: string): Pick<StoredApiKeyRecord, 'prefix' | 'sha256' | 'encryptedKey'> {
+    const prefix = formatApiKeyPrefix(rawKey)
+    const sha256 = sha256Hex(rawKey)
+    if (!this.copyKey) return { prefix, sha256 }
+    const nonce = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', this.copyKey, nonce, { authTagLength: 16 })
+    cipher.setAAD(Buffer.from(JSON.stringify([id, sha256])))
+    const ciphertext = Buffer.concat([cipher.update(rawKey, 'utf8'), cipher.final()])
+    const encryptedKey = [nonce, cipher.getAuthTag(), ciphertext].map(part => part.toString('base64url')).join('.')
+    return { prefix, sha256, encryptedKey }
   }
 
   createKey(params: {
@@ -227,17 +263,41 @@ export class ApiKeyStore {
       nodeId,
       displayName,
       ...(tags?.length ? { tags } : {}),
-      prefix: formatApiKeyPrefix(rawKey),
-      sha256: sha256Hex(rawKey),
+      ...this.keyMaterial(id, rawKey),
       createdAt: new Date().toISOString(),
       createdBy: params.createdBy?.trim() || undefined,
     }
     this.keys.set(id, record)
-    this.save()
+    try {
+      this.save()
+    } catch (error) {
+      this.keys.delete(id)
+      throw error
+    }
     return {
       apiKey: rawKey,
-      info: toPublicApiKey(record),
+      info: toPublicApiKey(record, this.copyKey !== undefined),
     }
+  }
+
+  rotateKey(id: string, expectedPrefix: string):
+    | { status: 'not_found' | 'conflict' }
+    | { status: 'rotated'; apiKey: string; info: ApiKeyInfo } {
+    this.ensureLoaded()
+    const current = this.keys.get(id)
+    if (!current) return { status: 'not_found' }
+    if (current.prefix !== expectedPrefix) return { status: 'conflict' }
+    let apiKey = generateApiKeySecret()
+    while (formatApiKeyPrefix(apiKey) === current.prefix) apiKey = generateApiKeySecret()
+    const record = { ...current, ...this.keyMaterial(id, apiKey), lastUsedAt: undefined }
+    this.keys.set(id, record)
+    try {
+      this.save()
+    } catch (error) {
+      this.keys.set(id, current)
+      throw error
+    }
+    return { status: 'rotated', apiKey, info: toPublicApiKey(record, this.copyKey !== undefined) }
   }
 
   deleteKey(id: string): boolean {

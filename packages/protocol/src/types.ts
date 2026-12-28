@@ -108,6 +108,7 @@ export interface ApiKeyInfo {
   readonly displayName: string
   readonly tags?: readonly string[]
   readonly prefix: string
+  readonly canCopy?: boolean
   readonly createdAt: string
   readonly lastUsedAt?: string
   readonly createdBy?: string

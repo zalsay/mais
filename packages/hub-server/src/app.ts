@@ -279,7 +279,7 @@ export async function buildHubApp(
   const coordination = config.coordinator ? await createCoordinator(config.coordinator, registry, nativeWeb) : undefined
   const coordinator = coordination?.coordinator
   const userStore = new UserStore(config.usersFile)
-  const apiKeyStore = new ApiKeyStore(config.apiKeysFile)
+  const apiKeyStore = new ApiKeyStore(config.apiKeysFile, config.apiKeyCopyKeyFile)
   const sessionManager = new AuthSessionManager(undefined, config.authSessionsFile)
   const verifiedWsKeyMap = new WeakMap<FastifyRequest, VerifiedApiKeyPrincipal>()
   const verifiedTrustedSocketMap = new WeakMap<FastifyRequest, PersistedTrustedNodeRecord>()
@@ -754,6 +754,7 @@ export async function buildHubApp(
   })
 
   app.post('/api/api-keys', async (request, reply) => {
+    void reply.header('cache-control', 'no-store')
     const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
     if (!auth.ok) return
     if (!apiKeyStore.enabled) {
@@ -779,6 +780,41 @@ export async function buildHubApp(
         message: error instanceof Error ? error.message : String(error),
       })
     }
+  })
+
+  function authorizeApiKeyManagement(request: FastifyRequest, reply: FastifyReply): boolean {
+    void reply.header('cache-control', 'no-store')
+    if (request.headers['sec-fetch-site'] === 'cross-site') {
+      void reply.code(403).send({ error: 'cross_site_request' })
+      return false
+    }
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return false
+    const admin = auth.session && userStore.getUser(auth.session.username)
+    if (auth.session?.role !== 'admin' || admin?.role !== 'admin' || admin.createdAt !== auth.session.userCreatedAt) {
+      void reply.code(403).send({ error: 'admin_required', message: '请使用管理员账号管理 Key。' })
+      return false
+    }
+    return true
+  }
+
+  app.post<{ Params: { id: string } }>('/api/api-keys/:id/copy', async (request, reply) => {
+    if (!authorizeApiKeyManagement(request, reply)) return
+    const apiKey = apiKeyStore.getKeyForCopy(request.params.id)
+    if (!apiKey) return reply.code(404).send({ error: 'api_key_copy_unavailable', message: '此凭证没有可复制的原始 Key。' })
+    return { apiKey }
+  })
+
+  app.post<{ Params: { id: string } }>('/api/api-keys/:id/rotate', async (request, reply) => {
+    if (!authorizeApiKeyManagement(request, reply)) return
+    const parsed = z.strictObject({ expectedPrefix: z.string().min(1).max(128) }).safeParse(request.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' })
+    const result = apiKeyStore.rotateKey(request.params.id, parsed.data.expectedPrefix)
+    if (result.status === 'rotated') return { apiKey: result.apiKey, info: result.info }
+    if (result.status === 'conflict') {
+      return reply.code(409).send({ error: 'api_key_changed', message: '此凭证已被重新生成，列表更新后可复制新 Key。' })
+    }
+    return reply.code(404).send({ error: 'api_key_not_found', message: '此凭证已不存在。' })
   })
 
   app.delete<{ Params: { id: string } }>('/api/api-keys/:id', async (request, reply) => {

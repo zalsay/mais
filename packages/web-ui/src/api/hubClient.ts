@@ -352,6 +352,23 @@ export class HubClient {
     })
   }
 
+  async getApiKeyForCopy(id: string): Promise<string> {
+    const { apiKey } = await this.requestJson<{ apiKey: string }>(`/api/api-keys/${encodeURIComponent(id)}/copy`, {
+      method: 'POST',
+      cache: 'no-store',
+    })
+    return apiKey
+  }
+
+  async rotateApiKey(id: string, expectedPrefix: string): Promise<{ apiKey: string; info: ApiKeyInfo }> {
+    return this.requestJson(`/api/api-keys/${encodeURIComponent(id)}/rotate`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedPrefix }),
+    })
+  }
+
   async deleteApiKey(id: string): Promise<void> {
     await this.requestJson(`/api/api-keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',

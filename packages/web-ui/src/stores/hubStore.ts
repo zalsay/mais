@@ -3035,6 +3035,12 @@ export const useHubStore = defineStore('hub', () => {
     apiKeys.value = apiKeys.value.filter(k => k.id !== id)
   }
 
+  async function rotateApiKey(id: string, expectedPrefix: string): Promise<{ apiKey: string; info: ApiKeyInfo }> {
+    const rotated = await client.rotateApiKey(id, expectedPrefix)
+    apiKeys.value = apiKeys.value.map(key => key.id === id ? rotated.info : key)
+    return rotated
+  }
+
   async function revokeNodeTrust(serverId: string): Promise<void> {
     await client.revokeNodeTrust(serverId)
     await refreshNodes()
@@ -3549,6 +3555,8 @@ export const useHubStore = defineStore('hub', () => {
     removeServer,
     fetchApiKeys,
     createApiKey,
+    getApiKeyForCopy: (id: string) => client.getApiKeyForCopy(id),
+    rotateApiKey,
     deleteApiKey,
     revokeNodeTrust,
     setMaisBotSessionMembership,

@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ApiKeyStore, resolveHubConfig, startHubServer } from '@dsh-hub/hub-server'
+import { ApiKeyStore, resolveHubConfig, startHubServer, UserStore } from '@dsh-hub/hub-server'
 import { NODE_HEADERS, type NodeRegisterResponse } from '@dsh-hub/protocol'
 
 describe('@dsh-hub/hub-server ApiKeyStore & trusted connections', () => {
@@ -47,6 +48,91 @@ describe('@dsh-hub/hub-server ApiKeyStore & trusted connections', () => {
 
     expect(reloaded.deleteKey(info.id)).toBe(true)
     expect(reloaded.verifyKey(apiKey)).toBeUndefined()
+  })
+
+  it('lets only a current administrator copy encrypted keys and preserves legacy registrations', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mais-api-key-copy-'))
+    tempDirs.push(dir)
+    const apiKeysFile = join(dir, 'api-keys.yaml')
+    const apiKeyCopyKeyFile = join(dir, 'copy.key')
+    const usersFile = join(dir, 'users.yaml')
+    writeFileSync(apiKeyCopyKeyFile, randomBytes(32).toString('hex'), { mode: 0o600 })
+    const old = new ApiKeyStore(apiKeysFile).createKey({ name: 'legacy' })
+    const users = new UserStore(usersFile)
+    users.createUser({ username: 'admin', password: 'test-password', role: 'admin' })
+    users.createUser({ username: 'member', password: 'test-password', role: 'user' })
+    const hub = await startHubServer(resolveHubConfig({ port: 0, apiKeysFile, apiKeyCopyKeyFile, usersFile }))
+    cleanups.push(() => hub.close())
+
+    async function login(username: string) {
+      const result = await fetch(hub.url + '/api/auth/login', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username, password: 'test-password' }),
+      })
+      expect(result.status).toBe(200)
+      const cookie = result.headers.get('set-cookie')!.split(';')[0]!
+      await result.body?.cancel()
+      return cookie
+    }
+    const admin = await login('admin')
+    const member = await login('member')
+    const issued = await fetch(hub.url + '/api/api-keys', {
+      method: 'POST', headers: { cookie: admin, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'copyable' }),
+    })
+    expect(issued.status).toBe(200)
+    const { apiKey, info } = await issued.json() as { apiKey: string; info: { id: string; canCopy?: boolean } }
+    expect(info.canCopy).toBe(true)
+    expect(readFileSync(apiKeysFile, 'utf8')).not.toContain(apiKey)
+    const reloaded = new ApiKeyStore(apiKeysFile, apiKeyCopyKeyFile)
+    expect(reloaded.getKeyForCopy(info.id)).toBe(apiKey)
+    expect(reloaded.verifyKey(old.apiKey)?.id).toBe(old.info.id)
+
+    const copy = (id: string, headers?: Record<string, string>) =>
+      fetch(`${hub.url}/api/api-keys/${id}/copy`, { method: 'POST', headers })
+    expect((await copy(info.id)).status).toBe(401)
+    expect((await copy(info.id, { cookie: member })).status).toBe(403)
+    expect((await copy(info.id, { cookie: admin, 'sec-fetch-site': 'cross-site' })).status).toBe(403)
+    expect((await copy(old.info.id, { cookie: admin })).status).toBe(404)
+    const copied = await copy(info.id, { cookie: admin })
+    expect(copied.headers.get('cache-control')).toBe('no-store')
+    expect(await copied.json()).toEqual({ apiKey })
+    const list = await fetch(hub.url + '/api/api-keys', { headers: { cookie: admin } })
+    const body = await list.text()
+    expect(body).not.toContain(apiKey)
+    expect(body).not.toContain('encryptedKey')
+    expect(JSON.parse(body).keys.find((key: { id: string }) => key.id === old.info.id)).not.toHaveProperty('canCopy')
+
+    const rotate = (cookie: string, expectedPrefix: string) =>
+      fetch(`${hub.url}/api/api-keys/${old.info.id}/rotate`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ expectedPrefix }),
+      })
+    const register = (key: string) => fetch(hub.url + '/v1/nodes/register', {
+      method: 'POST', headers: { [NODE_HEADERS.apiKey]: key },
+    })
+    const initialRegistration = await register(old.apiKey)
+    expect(initialRegistration.status).toBe(200)
+    const trust = await initialRegistration.json() as NodeRegisterResponse
+    expect((await rotate(member, old.info.prefix)).status).toBe(403)
+    const rotated = await rotate(admin, old.info.prefix)
+    expect(rotated.status).toBe(200)
+    expect(rotated.headers.get('cache-control')).toBe('no-store')
+    const updated = await rotated.json()
+    expect(updated.info).toMatchObject({ id: old.info.id, nodeId: old.info.nodeId, name: old.info.name, canCopy: true })
+    expect(updated.apiKey).not.toBe(old.apiKey)
+    expect((await rotate(admin, old.info.prefix)).status).toBe(409)
+    expect(await (await copy(old.info.id, { cookie: admin })).json()).toEqual({ apiKey: updated.apiKey })
+    expect((await register(old.apiKey)).status).toBe(401)
+    expect(hub.registry.authenticateTrustedSocket({ trustId: trust.trustId, connectionToken: trust.connectionToken })?.serverId)
+      .toBe(old.info.nodeId)
+    const registration = await register(updated.apiKey)
+    expect(registration.status).toBe(200)
+    expect(await registration.json()).toMatchObject({ serverId: old.info.nodeId, apiKeyId: old.info.id })
+
+    await fetch(`${hub.url}/api/api-keys/${info.id}`, { method: 'DELETE', headers: { cookie: admin } })
+    expect((await copy(info.id, { cookie: admin })).status).toBe(404)
   })
 
   it('requires valid API key to register, persists trusted connection across restarts, and supports revoking trust', async () => {

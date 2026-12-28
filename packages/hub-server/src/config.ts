@@ -120,6 +120,7 @@ export interface HubServerConfig {
   readonly authSessionsFile?: string
   /** Optional YAML file path for persistent node registration API keys (`api-keys.yaml`). */
   readonly apiKeysFile?: string
+  readonly apiKeyCopyKeyFile?: string
   readonly webhookConnectors: readonly MaisWebhookConnectorConfig[]
 }
 
@@ -148,6 +149,7 @@ export interface RawHubConfigFile {
   usersFile?: string
   authSessionsFile?: string
   apiKeysFile?: string
+  apiKeyCopyKeyFile?: string
   webhookConnectors?: MaisWebhookConnectorConfig[]
 }
 
@@ -199,6 +201,7 @@ export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
     usersFile,
     authSessionsFile,
     apiKeysFile: raw.apiKeysFile,
+    apiKeyCopyKeyFile: raw.apiKeyCopyKeyFile?.trim() || undefined,
     webhookConnectors: raw.webhookConnectors ?? [],
   }
 }
