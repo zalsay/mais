@@ -24,9 +24,11 @@ Hub 使用已有的 `nativeWeb.accounts` 配置绑定工具账号。每项的 `u
 - `mais_read_session`：用 `shareId` 读取原会话的用户正文和模型公开回复，不返回思考或工具记录。有 `nextBeforeSeq` 时，将它作为 `beforeSeq` 读取上一页，即使当前页正文为空。单独传 `shareId + requestId` 仍是查询发送回执。
 - `mais_send_message`：仅在用户明确要求时，用 `shareId` 向原会话发送纯文本。`accepted` 表示已入队，不代表对方收到或回复；结果未确认时查询回执，不自动重发。
 - `mais_notify_acp_plugin_update`：仅限管理员账号的工具令牌调用，与管理后台「通知 ACP 插件更新」相同。遍历低于当前已发布安装包版本的 `dsh-plugin-acp` 节点，为每台待更新节点新建会话并排队更新提示词，返回 `targetVersion`、`notified`、`failed`、`upToDate`。返回 `started` 只表示更新提示已发出，不代表插件已更新完成。
+- `mais_list_recent_bots`：列出当前账号「最近」栏的 Bot/会话（默认 8 条，`limit` 1–50），返回标题、最近消息摘要、`online` 与 `joined` 状态；已加入 Mais Bot 的项带 `shareId`，可直接用 `mais_read_session` 读取正文。
+- `mais_list_all_sessions`：列出所有在线节点的会话（默认按更新时间倒序、只含顶层会话，`limit` 默认 60、最大 200），支持可选 `serverId` 筛选单节点与 `includeSubagents` 包含子代理；返回 `total`/`returned`/`sessions` 及 `offlineServers`、`errors`。已加入项同样附带 `shareId`。
 
 管理员在「我的 → 服务器管理」按服务器开启「子 Bot」，默认关闭。关闭后暂停该节点上这些助理的新派单，已加入的普通 Bot 仍使用原有授权。团队助理是目标服务器上的普通 DSH 会话，角色和任务会进入该会话历史，应选择获准处理团队内容的服务器。
 
-会话工具使用 `/api/native-tools/bots`。外部 Bot 的 `shared` 模式沿用原授权。
+会话工具使用 `/api/native-tools/bots`，最近 Bot 和全部节点会话列表分别使用 `/api/native-tools/recent-bots` 与 `/api/native-tools/all-sessions`（均校验当前账号绑定的工具令牌）。外部 Bot 的 `shared` 模式沿用原授权，不会获得这两个列表工具。
 
 待办工具 `mais_list_tasks`、`mais_create_task`、`mais_update_task` 使用 `/api/native-tools/tasks`，复用 `coordinator.stateFile` 的任务表，要求任务板已启用。App 用个人 Cookie 读取 `/api/mais-bot/todos`，并在当前主会话中处理回复及 Ask User。更新 Hub、原生 Bot 工具插件和专用 preset 的用户说明后，待办才能投入使用。
