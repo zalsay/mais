@@ -2156,3 +2156,14 @@ describe('DSH queue steer optimistic UI', () => {
     }
   })
 })
+
+it('uses auto-fill for the recent Bot card grid so a single card keeps the standard column width', async () => {
+  const source = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/AgentCardsCanvas.vue'), 'utf8')
+  const start = source.indexOf('aria-label="最近进入对话的 Bot"')
+  const gridStart = source.indexOf('ref="recentGridEl"', start)
+  expect(start).toBeGreaterThan(-1)
+  expect(gridStart).toBeGreaterThan(start)
+  const tag = source.slice(gridStart, source.indexOf('>', gridStart))
+  expect(tag).toContain('md:grid-cols-[repeat(auto-fill,minmax(min(100%,15.5rem),1fr))]')
+  expect(tag).not.toContain('auto-fit')
+})

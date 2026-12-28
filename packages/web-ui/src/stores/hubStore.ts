@@ -686,6 +686,9 @@ export const useHubStore = defineStore('hub', () => {
     { status: 'loading' | 'loaded' } | { status: 'error'; message: string }
   >())
   const sessionListRequests = new Map<string, { controller: AbortController; promise: Promise<void> }>()
+  let allSessionsRequest: { controller: AbortController; promise: Promise<void> } | undefined
+  let allSessionsRefreshTimer: ReturnType<typeof setTimeout> | undefined
+  let lastAllSessionsLoadedAt = 0
   const sessionsMap = ref<Map<string, HubSessionView>>(new Map())
   const coordinatorMessages = ref<CoordinatorMessage[]>([])
   const coordinatorRemoteMessages = ref<CoordinatorMessage[]>([])
@@ -2196,14 +2199,64 @@ export const useHubStore = defineStore('hub', () => {
       serverSessionLoads.value.delete(serverId)
       return
     }
+    allSessionsRequest?.controller.abort()
+    allSessionsRequest = undefined
+    if (allSessionsRefreshTimer !== undefined) clearTimeout(allSessionsRefreshTimer)
+    allSessionsRefreshTimer = undefined
+    lastAllSessionsLoadedAt = 0
     for (const { controller } of sessionListRequests.values()) controller.abort()
     sessionListRequests.clear()
     serverSessionLoads.value.clear()
   }
 
-  function loadServerSessions(serverId: string, refresh = false): Promise<void> {
+  function loadAllServerSessions(force = false): Promise<void> {
+    if (!hubConnected.value || homeRedirectNotice.value) return Promise.resolve()
+    if (allSessionsRequest) return allSessionsRequest.promise
+    if (!force && lastAllSessionsLoadedAt > 0 && Date.now() - lastAllSessionsLoadedAt < 10_000) return Promise.resolve()
+
+    const controller = new AbortController()
+    const onlineIds = nodes.value.filter(node => node.status === 'online').map(node => node.serverId)
+    for (const id of onlineIds) serverSessionLoads.value.set(id, { status: 'loading' })
+    const promise = client.fetchSessions(undefined, controller.signal).then(({ items, errors }) => {
+      if (controller.signal.aborted) return
+      lastAllSessionsLoadedAt = Date.now()
+      const knownServers = new Set(nodes.value.map(node => node.serverId))
+      for (const session of items) {
+        if (knownServers.has(session.serverId)) upsertSessionFromSummary(session)
+      }
+      const errorMessages = new Map(errors.map(error => [error.serverId, error.message]))
+      for (const id of onlineIds) {
+        const message = errorMessages.get(id)
+        serverSessionLoads.value.set(id, message !== undefined ? { status: 'error', message } : { status: 'loaded' })
+      }
+    }).catch(error => {
+      if (controller.signal.aborted) return
+      const message = error instanceof Error ? error.message : String(error)
+      for (const id of onlineIds) {
+        if (serverSessionLoads.value.get(id)?.status === 'loading') serverSessionLoads.value.set(id, { status: 'error', message })
+      }
+    }).finally(() => {
+      if (allSessionsRequest?.controller === controller) allSessionsRequest = undefined
+    })
+    allSessionsRequest = { controller, promise }
+    return promise
+  }
+
+  function scheduleAllSessionsRefresh(delayMs = 500): void {
+    if (allSessionsRefreshTimer !== undefined) clearTimeout(allSessionsRefreshTimer)
+    allSessionsRefreshTimer = setTimeout(() => {
+      allSessionsRefreshTimer = undefined
+      void loadAllServerSessions(true)
+    }, delayMs)
+  }
+
+  async function loadServerSessions(serverId: string, refresh = false): Promise<void> {
     const pending = sessionListRequests.get(serverId)
     if (pending) return pending.promise
+    if (allSessionsRequest && !refresh) {
+      await allSessionsRequest.promise
+      if (serverSessionLoads.value.get(serverId)?.status === 'loaded') return
+    }
     if (!nodes.value.some(node => node.serverId === serverId && node.status === 'online')
       || (!refresh && serverSessionLoads.value.get(serverId)?.status === 'loaded')) return Promise.resolve()
 
@@ -3592,6 +3645,8 @@ export const useHubStore = defineStore('hub', () => {
     refreshNodes,
     notifyAcpPluginUpdate,
     loadServerSessions,
+    loadAllServerSessions,
+    scheduleAllSessionsRefresh,
     openSession,
     ensureSessionPreviews,
     previewLoadingKeys,
