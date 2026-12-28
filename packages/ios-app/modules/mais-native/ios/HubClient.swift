@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import ImageIO
+import UIKit
 
 struct HubFailure: LocalizedError {
   let status: Int
@@ -63,7 +64,16 @@ struct HubClient {
     return URLSession(configuration: config, delegate: RedirectDelegate(), delegateQueue: nil)
   }()
 
-  static let defaultAddress = "https://mais.meetlife.com.cn"
+  private static let streamingNetwork: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.httpShouldSetCookies = false
+    config.httpCookieStorage = nil
+    config.timeoutIntervalForRequest = 3_600
+    config.timeoutIntervalForResource = 86_400
+    return URLSession(configuration: config, delegate: RedirectDelegate(), delegateQueue: nil)
+  }()
+
+  static let defaultAddress = "https://i.meetlife.com.cn:3000/mais-api/"
   let baseURL: URL
   var cookie: String?
 
@@ -147,6 +157,12 @@ struct HubClient {
     _ attachment: MessageAttachment, nodeSession: NodeSession?
   ) async throws -> Data {
     if let data = attachment.imageData { return data }
+    if let base64 = attachment.base64Data {
+      return try await Task.detached(priority: .userInitiated) {
+        guard let decoded = Data(base64Encoded: base64) else { throw URLError(.cannotDecodeContentData) }
+        return decoded
+      }.value
+    }
 
     let imageRequest: URLRequest
     if let nodeSession, attachment.nodeReference != nil || attachment.nodePath != nil {
@@ -166,9 +182,12 @@ struct HubClient {
       imageRequest = try request("nodes/\(Self.segment(nodeSession.serverId))/media", query: query)
     } else if let preview = attachment.previewUrl {
       if preview.hasPrefix("data:image/"), let comma = preview.firstIndex(of: ","),
-         preview[..<comma].hasSuffix(";base64"),
-         let data = Data(base64Encoded: String(preview[preview.index(after: comma)...])) {
-        return data
+         preview[..<comma].hasSuffix(";base64") {
+        let encoded = String(preview[preview.index(after: comma)...])
+        return try await Task.detached(priority: .userInitiated) {
+          guard let data = Data(base64Encoded: encoded) else { throw URLError(.cannotDecodeContentData) }
+          return data
+        }.value
       }
       guard let source = URLComponents(string: preview) else { throw URLError(.badURL) }
       if nodeSession == nil, source.scheme == nil, source.host == nil,
@@ -200,6 +219,49 @@ struct HubClient {
     return data
   }
 
+  static func decodeThumbnail(from data: Data, maxPixelSize: Int) -> UIImage? {
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceShouldCacheImmediately: true,
+      kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelSize)
+    ]
+    if let source = CGImageSourceCreateWithData(data as CFData, nil),
+       let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+      return UIImage(cgImage: cgImage)
+    }
+    return UIImage(data: data)
+  }
+
+  func decodedImage(
+    _ attachment: MessageAttachment, nodeSession: NodeSession?, maxPixelSize: Int
+  ) async throws -> UIImage {
+    let cacheKey: String? = attachment.imageKey.map { imageKey in
+      [
+        cookie ?? "",
+        nodeSession?.serverId ?? "",
+        nodeSession?.sessionId ?? "",
+        imageKey,
+        String(maxPixelSize)
+      ].joined(separator: "|")
+    }
+    if let cacheKey, let cached = DecodedImageCache.shared.image(forKey: cacheKey) {
+      return cached
+    }
+    let data = try await image(attachment, nodeSession: nodeSession)
+    try Task.checkCancellation()
+    let decoded = try await Task.detached(priority: .userInitiated) {
+      guard let image = Self.decodeThumbnail(from: data, maxPixelSize: maxPixelSize) else {
+        throw URLError(.cannotDecodeContentData)
+      }
+      return image
+    }.value
+    if let cacheKey {
+      DecodedImageCache.shared.store(decoded, forKey: cacheKey)
+    }
+    return decoded
+  }
+
   func sendNativeAttachments(requestId: String, content: [[String: Any]]) async throws {
     let route: NativeRoute = try await json("mais-bot/native-web")
     guard let path = route.url, path.range(of: #"^/mais-dsh/[A-Za-z0-9_-]{8,80}/\z"#, options: .regularExpression) != nil,
@@ -229,8 +291,17 @@ struct HubClient {
   func events() async throws -> URLSession.AsyncBytes {
     var request = try request("mais-bot/chat/events")
     request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
-    let (bytes, response) = try await Self.network.bytes(for: request)
-    try check(response)
+    let (bytes, response) = try await Self.streamingNetwork.bytes(for: request)
+    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+      var errorData = Data()
+      for try await byte in bytes {
+        errorData.append(byte)
+        if errorData.count >= 4_096 { break }
+      }
+      try check(response, data: errorData)
+    } else {
+      try check(response)
+    }
     guard response.mimeType == "application/x-ndjson" else { throw URLError(.cannotParseResponse) }
     return bytes
   }
@@ -243,7 +314,33 @@ struct HubClient {
     components.scheme = "wss"
     guard let target = components.url else { throw URLError(.badURL) }
     request.url = target
-    return Self.network.webSocketTask(with: request)
+    return Self.streamingNetwork.webSocketTask(with: request)
+  }
+}
+
+private final class DecodedImageCache: @unchecked Sendable {
+  static let shared = DecodedImageCache()
+
+  private let cache = NSCache<NSString, UIImage>()
+
+  private init() {
+    cache.countLimit = 80
+    cache.totalCostLimit = 32 * 1_024 * 1_024
+  }
+
+  func image(forKey key: String) -> UIImage? {
+    cache.object(forKey: key as NSString)
+  }
+
+  func store(_ image: UIImage, forKey key: String) {
+    let cost: Int
+    if let cgImage = image.cgImage {
+      cost = cgImage.bytesPerRow * cgImage.height
+    } else {
+      let size = image.size
+      cost = max(1, Int(size.width * size.height * 4))
+    }
+    cache.setObject(image, forKey: key as NSString, cost: cost)
   }
 }
 
@@ -252,6 +349,9 @@ private actor HistoryImageCache {
 
   let directory: URL
   private let byteLimit = 64 * 1_024 * 1_024
+  private let pruneThreshold = 2 * 1_024 * 1_024
+  private var bytesSincePrune = 0
+  private var prunedOnce = false
   private let files = FileManager.default
 
   init(directory: URL) { self.directory = directory }
@@ -289,7 +389,12 @@ private actor HistoryImageCache {
       try data.write(to: file, options: [.atomic, .completeFileProtection])
       // Use the file timestamp as the expiry so the cache needs no separate index.
       try files.setAttributes([.modificationDate: expiry], ofItemAtPath: file.path)
-      prune()
+      bytesSincePrune += data.count
+      if !prunedOnce || bytesSincePrune >= pruneThreshold {
+        prune()
+        prunedOnce = true
+        bytesSincePrune = 0
+      }
     } catch {
       try? files.removeItem(at: file)
     }

@@ -1,16 +1,33 @@
 import SwiftUI
 
 struct WorkspaceView: View {
+  private enum WorkspaceTab: String, CaseIterable {
+    case maisBot = "Mais Bot"
+    case nodes = "节点"
+  }
+
   private struct SessionDestination: Hashable {
     let node: HubNode
     let session: NodeSession
     let title: String
   }
 
+  private struct Snapshot {
+    let nodeByID: [String: HubNode]
+    let joinedByID: [String: JoinedBotSession]
+    let sessionByKey: [String: NodeSession]
+    let visibleJoined: [JoinedBotSession]
+    let visibleRecent: [RecentBotRecord]
+    let onlineCount: Int
+    let maisBotCount: Int
+  }
+
   let client: HubClient
   let active: Bool
   let expire: () -> Void
 
+  @State private var selectedTab: WorkspaceTab = .maisBot
+  @State private var botsLoaded = false
   @State private var nodes: [HubNode] = []
   @State private var expanded: Set<String> = []
   @State private var sessions: [String: [NodeSession]] = [:]
@@ -29,73 +46,75 @@ struct WorkspaceView: View {
 
   private var api: NodeClient { NodeClient(client: client) }
 
-  private var joinedBots: [String: JoinedBotSession] {
-    Dictionary(joinedBotList.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-  }
-
-  private var visibleJoinedBots: [JoinedBotSession] {
+  private func makeSnapshot() -> Snapshot {
     let nodeByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    return joinedBotList.sorted { lhs, rhs in
+    let joinedByID = Dictionary(joinedBotList.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    var sessionByKey: [String: NodeSession] = [:]
+    for (serverId, list) in sessions {
+      for session in list {
+        sessionByKey["\(serverId)::\(session.sessionId)"] = session
+      }
+    }
+    let visibleJoined = joinedBotList.sorted { lhs, rhs in
       let lhsOnline = nodeByID[lhs.serverId]?.online ?? lhs.online
       let rhsOnline = nodeByID[rhs.serverId]?.online ?? rhs.online
       if lhsOnline != rhsOnline { return lhsOnline && !rhsOnline }
       if lhs.canSend != rhs.canSend { return lhs.canSend && !rhs.canSend }
       return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
     }
-  }
-
-  private var visibleRecentBots: [RecentBotRecord] {
-    let nodeIDs = Set(nodes.map(\.id))
-    return recentBots.filter { record in
-      if loaded && !nodes.isEmpty && !nodeIDs.contains(record.serverId) { return false }
-      if let loadedSessions = sessions[record.serverId],
-         !loadedSessions.contains(where: { $0.sessionId == record.sessionId }),
-         joinedBots[record.id] == nil {
+    let visibleRecent = recentBots.filter { record in
+      if loaded && !nodes.isEmpty && nodeByID[record.serverId] == nil { return false }
+      if sessions[record.serverId] != nil,
+         sessionByKey[record.id] == nil,
+         joinedByID[record.id] == nil {
         return false
       }
       return true
     }
+    let onlineCount = nodes.reduce(0) { $0 + ($1.online ? 1 : 0) }
+    var uniqueIDs = Set<String>()
+    uniqueIDs.reserveCapacity(visibleRecent.count + visibleJoined.count)
+    for item in visibleRecent { uniqueIDs.insert(item.id) }
+    for item in visibleJoined { uniqueIDs.insert(item.id) }
+    return Snapshot(
+      nodeByID: nodeByID,
+      joinedByID: joinedByID,
+      sessionByKey: sessionByKey,
+      visibleJoined: visibleJoined,
+      visibleRecent: visibleRecent,
+      onlineCount: onlineCount,
+      maisBotCount: uniqueIDs.count
+    )
   }
 
   var body: some View {
-    ScrollView {
-      LazyVStack(alignment: .leading, spacing: 14) {
-        if !visibleRecentBots.isEmpty {
-          recentSection
-        }
-        if !visibleJoinedBots.isEmpty {
-          joinedSection
-        }
-        if !nodes.isEmpty {
-          HStack {
-            Text("节点").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-            Spacer()
-            MaisStatus(title: "\(nodes.filter(\.online).count) / \(nodes.count) 在线", color: MaisTheme.cyan)
+    let snapshot = makeSnapshot()
+    VStack(spacing: 0) {
+      tabBar(snapshot: snapshot)
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 14) {
+          if let notice {
+            VStack(alignment: .leading, spacing: 10) {
+              Text(notice).font(.footnote).foregroundStyle(MaisTheme.muted)
+              Button("重新连接") { retry += 1 }.font(.footnote.weight(.semibold))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .maisPanel()
           }
-          .padding(.bottom, 2)
-        }
-        if let notice {
-          VStack(alignment: .leading, spacing: 10) {
-            Text(notice).font(.footnote).foregroundStyle(MaisTheme.muted)
-            Button("重新连接") { retry += 1 }.font(.footnote.weight(.semibold))
+          switch selectedTab {
+          case .maisBot:
+            maisBotContent(snapshot: snapshot)
+          case .nodes:
+            nodesContent(snapshot: snapshot)
           }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(14)
-          .maisPanel()
         }
-        if nodes.isEmpty && notice == nil {
-          Group {
-            if loaded { Text("没有已连接的节点").font(.callout).foregroundStyle(MaisTheme.muted) }
-            else { ProgressView() }
-          }
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 32)
-        }
-        ForEach(nodes) { node in nodeCard(node) }
+        .frame(maxWidth: 560)
+        .padding(.horizontal, 18)
+        .padding(.top, 6)
+        .padding(.bottom, 18)
+        .frame(maxWidth: .infinity)
       }
-      .frame(maxWidth: 560)
-      .padding(18)
-      .frame(maxWidth: .infinity)
     }
     .background(MaisTheme.canvas)
     .toolbar(.hidden, for: .navigationBar)
@@ -113,11 +132,17 @@ struct WorkspaceView: View {
       }
     )) {
       if let destination = openDestination {
+        let key = "\(destination.node.serverId)::\(destination.session.sessionId)"
         ChatScreen(
           title: destination.title,
           client: client,
           target: .node(destination.node, destination.session),
           active: active,
+          initialJoined: joinedBotList.contains { $0.id == key },
+          onMembershipChanged: { _ in Task { await loadJoinedBots() } },
+          onRemovedFromRecent: {
+            handleRemovedFromRecent(serverId: destination.node.serverId, sessionId: destination.session.sessionId)
+          },
           expire: expire
         )
       }
@@ -127,15 +152,128 @@ struct WorkspaceView: View {
       async let recentRefresh: Void = loadRecentBots()
       async let joinedRefresh: Void = loadJoinedBots()
       _ = await (recentRefresh, joinedRefresh)
+      botsLoaded = true
       for node in nodes where node.online && expanded.contains(node.id) { await load(node) }
     }
-    .task(id: active ? retry : nil) {
-      if active { await follow() }
+    .task(id: active && openDestination == nil ? retry : nil) {
+      if active && openDestination == nil { await follow() }
     }
   }
 
-  private var recentSection: some View {
-    let items = visibleRecentBots
+  private func tabBar(snapshot: Snapshot) -> some View {
+    HStack(spacing: 4) {
+      ForEach(WorkspaceTab.allCases, id: \.self) { tab in
+        let selected = selectedTab == tab
+        Button {
+          selectedTab = tab
+        } label: {
+          HStack(spacing: 6) {
+            Image(systemName: tab == .maisBot ? "sparkles" : "server.rack")
+              .font(.system(size: 13, weight: .medium))
+            Text(tab.rawValue)
+              .font(.subheadline.weight(selected ? .semibold : .medium))
+              .lineLimit(1)
+            if tab == .maisBot && snapshot.maisBotCount > 0 {
+              Text("\(snapshot.maisBotCount)")
+                .font(.caption2.monospacedDigit().weight(.medium))
+                .foregroundStyle(selected ? MaisTheme.lavender : MaisTheme.muted)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background((selected ? MaisTheme.accent.opacity(0.28) : MaisTheme.inset), in: Capsule())
+            } else if tab == .nodes && !nodes.isEmpty {
+              Text("\(snapshot.onlineCount)/\(nodes.count)")
+                .font(.caption2.monospacedDigit().weight(.medium))
+                .foregroundStyle(selected ? MaisTheme.cyan : MaisTheme.muted)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background((selected ? MaisTheme.cyan.opacity(0.16) : MaisTheme.inset), in: Capsule())
+            }
+          }
+          .foregroundStyle(selected ? MaisTheme.lavender : MaisTheme.muted)
+          .frame(maxWidth: .infinity, minHeight: 38)
+          .background(selected ? MaisTheme.accent.opacity(0.26) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+      }
+    }
+    .padding(4)
+    .maisPanel(radius: 14, fill: MaisTheme.chrome)
+    .frame(maxWidth: 560)
+    .padding(.horizontal, 18)
+    .padding(.top, 12)
+    .padding(.bottom, 8)
+    .frame(maxWidth: .infinity)
+  }
+
+  @ViewBuilder
+  private func maisBotContent(snapshot: Snapshot) -> some View {
+    if !snapshot.visibleRecent.isEmpty {
+      recentSection(snapshot: snapshot)
+    }
+    if !snapshot.visibleJoined.isEmpty {
+      joinedSection(snapshot: snapshot)
+    }
+    if snapshot.visibleRecent.isEmpty && snapshot.visibleJoined.isEmpty && notice == nil {
+      if !botsLoaded && !loaded {
+        ProgressView()
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 32)
+      } else {
+        VStack(spacing: 12) {
+          Image(systemName: "sparkles")
+            .font(.system(size: 28, weight: .light))
+            .foregroundStyle(MaisTheme.lavender)
+            .accessibilityHidden(true)
+          Text("暂无最近或已加入的 Bot")
+            .font(.subheadline.weight(.semibold))
+          Text("前往「节点」进入对话或加入 Mais Bot 后会显示在这里")
+            .font(.footnote)
+            .foregroundStyle(MaisTheme.muted)
+            .multilineTextAlignment(.center)
+          Button {
+            selectedTab = .nodes
+          } label: {
+            Text("查看节点")
+              .font(.footnote.weight(.semibold))
+              .padding(.horizontal, 18)
+              .frame(minHeight: 36)
+          }
+          .buttonStyle(MaisPrimaryButtonStyle())
+          .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+        .padding(.horizontal, 18)
+        .maisPanel()
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func nodesContent(snapshot: Snapshot) -> some View {
+    if !nodes.isEmpty {
+      HStack {
+        Text("节点").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+        Spacer()
+        MaisStatus(title: "\(snapshot.onlineCount) / \(nodes.count) 在线", color: MaisTheme.cyan)
+      }
+      .padding(.bottom, 2)
+    }
+    if nodes.isEmpty && notice == nil {
+      Group {
+        if loaded { Text("没有已连接的节点").font(.callout).foregroundStyle(MaisTheme.muted) }
+        else { ProgressView() }
+      }
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 32)
+    }
+    ForEach(nodes) { node in nodeCard(node, snapshot: snapshot) }
+  }
+
+  private func recentSection(snapshot: Snapshot) -> some View {
+    let items = snapshot.visibleRecent
     return VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 8) {
         Button {
@@ -178,7 +316,7 @@ struct WorkspaceView: View {
       if recentExpanded {
         VStack(alignment: .leading, spacing: 6) {
           ForEach(items) { record in
-            recentRow(record)
+            recentRow(record, snapshot: snapshot)
           }
         }
         .padding(.horizontal, 10)
@@ -188,14 +326,14 @@ struct WorkspaceView: View {
     .maisPanel()
   }
 
-  private func recentRow(_ record: RecentBotRecord) -> some View {
-    let node = nodes.first(where: { $0.id == record.serverId })
-    let liveSession = sessions[record.serverId]?.first(where: { $0.sessionId == record.sessionId })
-    let title = displayTitle(for: record)
+  private func recentRow(_ record: RecentBotRecord, snapshot: Snapshot) -> some View {
+    let node = snapshot.nodeByID[record.serverId]
+    let liveSession = snapshot.sessionByKey[record.id]
+    let title = displayTitle(for: record, snapshot: snapshot)
     let subtitle = recentSubtitle(for: record, node: node)
-    let isOnline = node?.online ?? joinedBots[record.id]?.online ?? false
+    let isOnline = node?.online ?? snapshot.joinedByID[record.id]?.online ?? false
     return Button {
-      openRecent(record)
+      openRecent(record, snapshot: snapshot)
     } label: {
       HStack(spacing: 9) {
         Image(systemName: "text.bubble")
@@ -232,8 +370,8 @@ struct WorkspaceView: View {
     }
   }
 
-  private var joinedSection: some View {
-    let items = visibleJoinedBots
+  private func joinedSection(snapshot: Snapshot) -> some View {
+    let items = snapshot.visibleJoined
     return VStack(alignment: .leading, spacing: 0) {
       Button {
         joinedExpanded.toggle()
@@ -266,7 +404,7 @@ struct WorkspaceView: View {
       if joinedExpanded {
         VStack(alignment: .leading, spacing: 6) {
           ForEach(items) { bot in
-            joinedRow(bot)
+            joinedRow(bot, snapshot: snapshot)
           }
         }
         .padding(.horizontal, 10)
@@ -276,16 +414,16 @@ struct WorkspaceView: View {
     .maisPanel()
   }
 
-  private func joinedRow(_ bot: JoinedBotSession) -> some View {
-    let node = nodes.first(where: { $0.id == bot.serverId })
-    let liveSession = sessions[bot.serverId]?.first(where: { $0.sessionId == bot.sessionId })
+  private func joinedRow(_ bot: JoinedBotSession, snapshot: Snapshot) -> some View {
+    let node = snapshot.nodeByID[bot.serverId]
+    let liveSession = snapshot.sessionByKey[bot.id]
     let isOnline = node?.online ?? bot.online
     let serverName = node?.displayName ?? bot.serverId
     let subtitle = isOnline
       ? (bot.canSend ? serverName : "\(serverName) · 只读")
       : "\(serverName) · 已离线"
     return Button {
-      openJoined(bot)
+      openJoined(bot, snapshot: snapshot)
     } label: {
       HStack(spacing: 9) {
         Image(systemName: "text.bubble")
@@ -317,13 +455,13 @@ struct WorkspaceView: View {
     .buttonStyle(.plain)
   }
 
-  private func openJoined(_ bot: JoinedBotSession) {
-    let node = nodes.first(where: { $0.id == bot.serverId })
+  private func openJoined(_ bot: JoinedBotSession, snapshot: Snapshot) {
+    let node = snapshot.nodeByID[bot.serverId]
       ?? HubNode(serverId: bot.serverId, displayName: bot.serverId, status: "offline", dshCapabilities: nil)
-    let session = sessions[bot.serverId]?.first(where: { $0.sessionId == bot.sessionId })
-      ?? NodeSession(serverId: bot.serverId, sessionId: bot.sessionId, running: false,
-                     title: bot.label, origin: nil, parentSessionId: nil, cwd: nil)
     let prior = recentBots.first(where: { $0.id == bot.id })
+    let session = snapshot.sessionByKey[bot.id]
+      ?? NodeSession(serverId: bot.serverId, sessionId: bot.sessionId, running: false,
+                     title: bot.label, origin: nil, parentSessionId: nil, cwd: prior?.cwd)
     let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
     let record = RecentBotRecord(
       serverId: bot.serverId,
@@ -342,11 +480,11 @@ struct WorkspaceView: View {
     openDestination = SessionDestination(node: node, session: session, title: bot.displayName)
   }
 
-  private func displayTitle(for record: RecentBotRecord) -> String {
-    if let joined = joinedBots[record.id] {
+  private func displayTitle(for record: RecentBotRecord, snapshot: Snapshot) -> String {
+    if let joined = snapshot.joinedByID[record.id] {
       return joined.displayName
     }
-    if let live = sessions[record.serverId]?.first(where: { $0.sessionId == record.sessionId }),
+    if let live = snapshot.sessionByKey[record.id],
        let liveTitle = live.title?.trimmingCharacters(in: .whitespacesAndNewlines),
        !liveTitle.isEmpty {
       return liveTitle
@@ -365,7 +503,7 @@ struct WorkspaceView: View {
     return server
   }
 
-  private func nodeCard(_ node: HubNode) -> some View {
+  private func nodeCard(_ node: HubNode, snapshot: Snapshot) -> some View {
     let isExpanded = expanded.contains(node.id)
     let connecting = node.status == "connecting"
     return VStack(alignment: .leading, spacing: 0) {
@@ -396,7 +534,7 @@ struct WorkspaceView: View {
 
       if isExpanded {
         VStack(alignment: .leading, spacing: 6) {
-          sessionRows(node)
+          sessionRows(node, snapshot: snapshot)
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 10)
@@ -409,7 +547,7 @@ struct WorkspaceView: View {
   }
 
   @ViewBuilder
-  private func sessionRows(_ node: HubNode) -> some View {
+  private func sessionRows(_ node: HubNode, snapshot: Snapshot) -> some View {
     if !node.online {
       Text("节点离线").font(.footnote).foregroundStyle(MaisTheme.muted).padding(10)
     } else if let error = errors[node.id] {
@@ -419,7 +557,7 @@ struct WorkspaceView: View {
       if items.isEmpty { Text("暂无会话").font(.footnote).foregroundStyle(MaisTheme.muted).padding(10) }
       ForEach(items) { session in
         Button {
-          openSession(node: node, session: session)
+          openSession(node: node, session: session, snapshot: snapshot)
         } label: {
           HStack(spacing: 9) {
             Image(systemName: "text.bubble")
@@ -447,7 +585,7 @@ struct WorkspaceView: View {
     }
   }
 
-  private func openSession(node: HubNode, session: NodeSession) {
+  private func openSession(node: HubNode, session: NodeSession, snapshot: Snapshot) {
     let key = "\(node.serverId)::\(session.sessionId)"
     let prior = recentBots.first(where: { $0.id == key })
     let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -455,7 +593,7 @@ struct WorkspaceView: View {
       serverId: node.serverId,
       sessionId: session.sessionId,
       openedAt: nowMs,
-      title: session.title ?? joinedBots[key]?.label ?? prior?.title,
+      title: session.title ?? snapshot.joinedByID[key]?.label ?? prior?.title,
       serverName: node.displayName,
       modelLabel: prior?.modelLabel,
       cwd: session.cwd ?? prior?.cwd,
@@ -465,16 +603,16 @@ struct WorkspaceView: View {
       updatedAt: prior?.updatedAt ?? nowMs
     )
     recordRecentOptimistically(record)
-    let title = joinedBots[key]?.displayName ?? session.label
+    let title = snapshot.joinedByID[key]?.displayName ?? session.label
     openDestination = SessionDestination(node: node, session: session, title: title)
   }
 
-  private func openRecent(_ record: RecentBotRecord) {
-    let node = nodes.first(where: { $0.id == record.serverId })
+  private func openRecent(_ record: RecentBotRecord, snapshot: Snapshot) {
+    let node = snapshot.nodeByID[record.serverId]
       ?? HubNode(serverId: record.serverId, displayName: record.serverName ?? record.serverId, status: "offline", dshCapabilities: nil)
-    let session = sessions[record.serverId]?.first(where: { $0.sessionId == record.sessionId })
+    let session = snapshot.sessionByKey[record.id]
       ?? NodeSession(serverId: record.serverId, sessionId: record.sessionId, running: false,
-                     title: record.title ?? joinedBots[record.id]?.label, origin: nil, parentSessionId: nil, cwd: record.cwd)
+                     title: record.title ?? snapshot.joinedByID[record.id]?.label, origin: nil, parentSessionId: nil, cwd: record.cwd)
     let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
     let updated = RecentBotRecord(
       serverId: record.serverId,
@@ -490,7 +628,7 @@ struct WorkspaceView: View {
       updatedAt: record.updatedAt ?? nowMs
     )
     recordRecentOptimistically(updated)
-    openDestination = SessionDestination(node: node, session: session, title: displayTitle(for: record))
+    openDestination = SessionDestination(node: node, session: session, title: displayTitle(for: record, snapshot: snapshot))
   }
 
   private func recordRecentOptimistically(_ record: RecentBotRecord) {
@@ -501,6 +639,12 @@ struct WorkspaceView: View {
       .prefix(8)
       .map { $0 }
     Task { await syncSaveRecent(record, epoch: epoch) }
+  }
+
+  private func handleRemovedFromRecent(serverId: String, sessionId: String) {
+    let key = "\(serverId)::\(sessionId)"
+    recentMutationEpoch += 1
+    recentBots.removeAll { $0.id == key }
   }
 
   private func removeRecent(_ record: RecentBotRecord) {
@@ -563,29 +707,43 @@ struct WorkspaceView: View {
   }
 
   private func follow() async {
-    await loadNodes()
-    async let recentRefresh: Void = loadRecentBots()
-    async let joinedRefresh: Void = loadJoinedBots()
-    _ = await (recentRefresh, joinedRefresh)
-    guard !Task.isCancelled, notice == nil else { return }
-    do {
-      let socket = try client.socket()
-      socket.resume()
-      defer { socket.cancel(with: .goingAway, reason: nil) }
-      try await withTaskCancellationHandler {
-        while !Task.isCancelled {
-          let message = try await socket.receive()
-          try Task.checkCancellation()
-          guard let frame = try HubDownlink(message) else { continue }
-          await apply(frame)
-        }
-      } onCancel: {
-        socket.cancel(with: .goingAway, reason: nil)
-      }
-    } catch {
-      guard !Task.isCancelled else { return }
+    var backoffSeconds = 1
+    while !Task.isCancelled {
       await loadNodes()
-      if notice == nil { report(error) }
+      async let recentRefresh: Void = loadRecentBots()
+      async let joinedRefresh: Void = loadJoinedBots()
+      _ = await (recentRefresh, joinedRefresh)
+      botsLoaded = true
+      guard !Task.isCancelled, notice == nil else { return }
+      do {
+        let socket = try client.socket()
+        socket.resume()
+        defer { socket.cancel(with: .goingAway, reason: nil) }
+        backoffSeconds = 1
+        try await withTaskCancellationHandler {
+          while !Task.isCancelled {
+            let message = try await socket.receive()
+            try Task.checkCancellation()
+            guard let frame = try await Task.detached(priority: .userInitiated, operation: {
+              try HubDownlink.parse(message)
+            }).value else { continue }
+            await apply(frame)
+          }
+        } onCancel: {
+          socket.cancel(with: .goingAway, reason: nil)
+        }
+      } catch {
+        guard !Task.isCancelled else { return }
+        if error is URLError {
+          let delay = backoffSeconds
+          backoffSeconds = min(backoffSeconds * 2, 15)
+          try? await Task.sleep(for: .seconds(delay))
+          continue
+        }
+        await loadNodes()
+        if notice == nil { report(error) }
+        return
+      }
     }
   }
 

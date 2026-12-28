@@ -1,6 +1,6 @@
 # Mais iOS
 
-Mais uses SwiftUI for account, main Bot chat, workspace sessions and interaction cards. The Expo entry mounts the local `MaisNative` module. The default Hub is `https://mais.meetlife.com.cn`.
+Mais uses SwiftUI for account, main Bot chat, workspace sessions and interaction cards. The Expo entry mounts the local `MaisNative` module. The default Hub is `https://i.meetlife.com.cn:3000/mais-api/`.
 
 ## Local build
 

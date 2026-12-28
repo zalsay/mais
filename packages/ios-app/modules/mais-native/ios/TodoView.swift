@@ -84,10 +84,12 @@ struct TodoView: View {
     }
     .background(MaisTheme.canvas)
     .refreshable { await load() }
-    .task(id: active) {
-      while active && !Task.isCancelled {
-        await load()
-        try? await Task.sleep(for: .seconds(10))
+    .task(id: active && selected == nil) {
+      var delaySeconds = 20
+      while active && selected == nil && !Task.isCancelled {
+        let ok = await load()
+        delaySeconds = ok ? 20 : min(delaySeconds * 2, 60)
+        try? await Task.sleep(for: .seconds(delaySeconds))
       }
     }
     .sheet(item: $selected, onDismiss: { Task { await load() } }) { task in
@@ -130,7 +132,8 @@ struct TodoView: View {
     .contentShape(Rectangle())
   }
 
-  private func load() async {
+  @discardableResult
+  private func load() async -> Bool {
     do {
       let response: TodoList = try await client.json("mais-bot/todos")
       try Task.checkCancellation()
@@ -141,11 +144,13 @@ struct TodoView: View {
       }
       loaded = true
       error = nil
+      return true
     } catch {
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled else { return false }
       if (error as? HubFailure)?.status == 401 { expire() }
       else if (error as? HubFailure)?.status == 404 { self.error = "当前 Hub 版本尚未启用待办。" }
       else { self.error = error.localizedDescription }
+      return false
     }
   }
 }
@@ -268,11 +273,11 @@ private struct TodoDrawer: View {
       let bytes = try await client.events()
       defer { bytes.task.cancel() }
       let deadline = Date().addingTimeInterval(45)
+      let decoder = JSONDecoder()
       for try await line in bytes.lines {
         try Task.checkCancellation()
         if line.isEmpty { continue }
         let data = Data(line.utf8)
-        let decoder = JSONDecoder()
         let event = try decoder.decode(BotEvent.self, from: data)
         if event.type == "snapshot" {
           let card = try decoder.decode(BotPage.self, from: data).pendingQuestion

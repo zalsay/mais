@@ -86,6 +86,21 @@ struct NodeClient {
     return result.sessions
   }
 
+  func sessionAccess(serverId: String, sessionId: String) async throws -> MaisBotSessionAccess {
+    try await client.json(
+      "mais-bot/session-access",
+      query: [
+        URLQueryItem(name: "serverId", value: serverId),
+        URLQueryItem(name: "sessionId", value: sessionId)
+      ]
+    )
+  }
+
+  func setSessionMembership(serverId: String, sessionId: String, joined: Bool) async throws -> MaisBotSessionAccess {
+    let path = joined ? "mais-bot/session-access" : "mais-bot/session-access/revoke"
+    return try await client.json(path, body: ["serverId": serverId, "sessionId": sessionId])
+  }
+
   func history(_ session: NodeSession, before: Int? = nil) async throws -> NodeHistory {
     var payload: [String: Any] = ["maxMessages": 50]
     if let before { payload["beforeSeq"] = before }

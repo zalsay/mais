@@ -6,15 +6,30 @@ import UniformTypeIdentifiers
 
 struct ChatScreen: View {
   private struct ScrollUpdate: Equatable {
+    let messageCount: Int
     let lastRowID: String?
+    let lastMessageLength: Int?
     let streamingLength: Int?
     let thinking: Bool
+    let hasApproval: Bool
+    let hasQuestion: Bool
+  }
+
+  private struct ActionNotice: Equatable {
+    let id = UUID()
+    let text: String
+    let isError: Bool
   }
 
   let title: String
   let active: Bool
   private let isSelected: Bool
   private let collapsesHeader: Bool
+  private let client: HubClient
+  private let expire: () -> Void
+  private let nodeSession: NodeSession?
+  private let onMembershipChanged: ((Bool) -> Void)?
+  private let onRemovedFromRecent: (() -> Void)?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @StateObject private var chat: ChatStore
   @State private var followsLatest = true
@@ -22,21 +37,41 @@ struct ChatScreen: View {
   @State private var timelineIsScrolling = false
   @State private var headerCollapsed = false
   @FocusState private var composerFocused: Bool
-  @State private var photoPickerVisible = false
-  @State private var filePickerVisible = false
-  @State private var selectedPhoto: PhotosPickerItem?
-  @State private var importingPhoto = false
-  @State private var attachmentError: String?
+  @State private var scrollSettleTask: Task<Void, Never>?
+  @State private var isJoinedMaisBot: Bool
+  @State private var isInRecentList = true
+  @State private var menuActionBusy = false
+  @State private var actionNotice: ActionNotice?
 
-  init(title: String, client: HubClient, target: ChatStore.Target, active: Bool, isSelected: Bool = true, expire: @escaping () -> Void) {
+  init(
+    title: String,
+    client: HubClient,
+    target: ChatStore.Target,
+    active: Bool,
+    isSelected: Bool = true,
+    initialJoined: Bool = false,
+    onMembershipChanged: ((Bool) -> Void)? = nil,
+    onRemovedFromRecent: (() -> Void)? = nil,
+    expire: @escaping () -> Void
+  ) {
     self.title = title
     self.active = active
     self.isSelected = isSelected
+    self.client = client
+    self.expire = expire
+    self.onMembershipChanged = onMembershipChanged
+    self.onRemovedFromRecent = onRemovedFromRecent
+    if case .node(_, let session) = target {
+      nodeSession = session
+    } else {
+      nodeSession = nil
+    }
     if #available(iOS 18, *), case .bot = target {
       collapsesHeader = true
     } else {
       collapsesHeader = false
     }
+    _isJoinedMaisBot = State(initialValue: initialJoined)
     _chat = StateObject(wrappedValue: ChatStore(client: client, target: target, expire: expire))
   }
 
@@ -59,8 +94,45 @@ struct ChatScreen: View {
         .padding(.horizontal, 16)
         .padding(.top, 8)
       }
+      if let notice = actionNotice {
+        HStack(alignment: .center, spacing: 8) {
+          Text(notice.text)
+            .font(.footnote)
+            .foregroundStyle(notice.isError ? MaisTheme.error : MaisTheme.green)
+          Spacer()
+          Button {
+            actionNotice = nil
+          } label: {
+            Image(systemName: "xmark")
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(MaisTheme.muted)
+              .padding(4)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("关闭提示")
+        }
+        .padding(12)
+        .maisPanel()
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+      }
       timeline
-      if !chat.unassigned { composer }
+      if !chat.unassigned {
+        ChatComposer(
+          canSend: chat.canSend,
+          canStop: chat.canStop,
+          running: chat.running,
+          stopping: chat.stopping,
+          sending: chat.sending,
+          supportsNonTextFiles: chat.supportsNonTextFiles,
+          focused: $composerFocused,
+          onSend: { text, attachments in
+            followsLatest = true
+            return await chat.send(text: text, attachments: attachments)
+          },
+          onStop: { await chat.stop() }
+        )
+      }
     }
     .overlay(alignment: .top) {
       if collapsesHeader {
@@ -85,6 +157,31 @@ struct ChatScreen: View {
         ToolbarItem(placement: .principal) {
           chatHeader
         }
+        if let nodeSession {
+          ToolbarItem(placement: .navigationBarTrailing) {
+            sessionActionMenu(for: nodeSession)
+          }
+        }
+      }
+    }
+    .task(id: nodeSession?.id) {
+      guard let session = nodeSession else { return }
+      do {
+        let access = try await NodeClient(client: client).sessionAccess(
+          serverId: session.serverId,
+          sessionId: session.sessionId
+        )
+        try Task.checkCancellation()
+        isJoinedMaisBot = access.isJoined
+      } catch {
+        if (error as? HubFailure)?.status == 401 { expire() }
+      }
+    }
+    .task(id: actionNotice?.id) {
+      guard let notice = actionNotice, !notice.isError else { return }
+      try? await Task.sleep(for: .milliseconds(2500))
+      if !Task.isCancelled && actionNotice?.id == notice.id {
+        actionNotice = nil
       }
     }
     .onChange(of: active) { isActive in
@@ -93,15 +190,12 @@ struct ChatScreen: View {
     .onChange(of: isSelected) { isSelected in
       if isSelected { headerCollapsed = false }
     }
-    .photosPicker(isPresented: $photoPickerVisible, selection: $selectedPhoto, matching: .images)
-    .onChange(of: selectedPhoto) { item in
-      guard let item else { return }
-      importingPhoto = true
-      Task { await importPhoto(item) }
-    }
-    .fileImporter(isPresented: $filePickerVisible, allowedContentTypes: [.data], onCompletion: importFile)
     .task(id: active ? chat.retryID : nil) {
       if active { await chat.follow() }
+    }
+    .onDisappear {
+      scrollSettleTask?.cancel()
+      scrollSettleTask = nil
     }
   }
 
@@ -122,6 +216,91 @@ struct ChatScreen: View {
     .accessibilityElement(children: .combine)
   }
 
+  private func sessionActionMenu(for session: NodeSession) -> some View {
+    Menu {
+      Button {
+        Task { await toggleMembership(for: session) }
+      } label: {
+        Label(
+          isJoinedMaisBot ? "从 Mais Bot 移除" : "加入到 Mais Bot",
+          systemImage: isJoinedMaisBot ? "minus.circle" : "plus.circle"
+        )
+      }
+      .disabled(menuActionBusy)
+
+      if isInRecentList {
+        Button(role: .destructive) {
+          Task { await removeFromRecent(session) }
+        } label: {
+          Label("从最近移除", systemImage: "xmark.circle")
+        }
+        .disabled(menuActionBusy)
+      }
+    } label: {
+      Group {
+        if menuActionBusy {
+          ProgressView().tint(MaisTheme.lavender)
+        } else {
+          Image(systemName: "line.3.horizontal")
+            .font(.system(size: 17, weight: .medium))
+            .foregroundStyle(MaisTheme.ink)
+        }
+      }
+      .frame(width: 34, height: 34)
+      .contentShape(Rectangle())
+    }
+    .accessibilityLabel("更多操作")
+    .disabled(menuActionBusy)
+  }
+
+  private func showActionNotice(_ text: String, isError: Bool = false) {
+    actionNotice = ActionNotice(text: text, isError: isError)
+  }
+
+  private func toggleMembership(for session: NodeSession) async {
+    guard !menuActionBusy else { return }
+    menuActionBusy = true
+    defer { menuActionBusy = false }
+    let targetJoined = !isJoinedMaisBot
+    do {
+      let access = try await NodeClient(client: client).setSessionMembership(
+        serverId: session.serverId,
+        sessionId: session.sessionId,
+        joined: targetJoined
+      )
+      isJoinedMaisBot = access.isJoined
+      onMembershipChanged?(access.isJoined)
+      showActionNotice(access.isJoined ? "已加入到 Mais Bot" : "已从 Mais Bot 移除")
+    } catch {
+      if (error as? HubFailure)?.status == 401 {
+        expire()
+      } else {
+        showActionNotice(error.localizedDescription, isError: true)
+      }
+    }
+  }
+
+  private func removeFromRecent(_ session: NodeSession) async {
+    guard !menuActionBusy else { return }
+    menuActionBusy = true
+    defer { menuActionBusy = false }
+    do {
+      _ = try await NodeClient(client: client).removeRecentBot(
+        serverId: session.serverId,
+        sessionId: session.sessionId
+      )
+      isInRecentList = false
+      onRemovedFromRecent?()
+      showActionNotice("已从最近移除")
+    } catch {
+      if (error as? HubFailure)?.status == 401 {
+        expire()
+      } else {
+        showActionNotice(error.localizedDescription, isError: true)
+      }
+    }
+  }
+
   private var connectionTitle: String {
     if chat.connected { return chat.running ? "生成中" : "在线" }
     return chat.connecting ? "连接中" : "未连接"
@@ -136,61 +315,69 @@ struct ChatScreen: View {
     let messages = chat.visibleMessages
     let thinkingLabel = chat.thinkingLabel
     let isEmpty = messages.isEmpty && chat.transient == nil && chat.approval == nil && chat.question == nil
-    let scrollUpdate = ScrollUpdate(lastRowID: messages.last?.rowID,
+    let scrollUpdate = ScrollUpdate(messageCount: messages.count,
+                                    lastRowID: messages.last?.rowID,
+                                    lastMessageLength: messages.last?.text.count,
                                     streamingLength: chat.transient?.text.count,
-                                    thinking: thinkingLabel != nil)
+                                    thinking: thinkingLabel != nil,
+                                    hasApproval: chat.approval != nil,
+                                    hasQuestion: chat.question != nil)
     return ScrollViewReader { proxy in
       trackTimelineScroll(ScrollView {
-        LazyVStack(alignment: .leading, spacing: 19) {
-          if chat.earliest != nil {
-            Button {
-              let anchor = chat.messages.first?.rowID
-              Task {
-                await chat.loadOlder()
-                if let anchor {
-                  followsLatest = false
-                  proxy.scrollTo(anchor, anchor: .top)
+        VStack(alignment: .leading, spacing: 0) {
+          VStack(alignment: .leading, spacing: 19) {
+            if chat.earliest != nil {
+              Button {
+                let anchor = chat.messages.first?.rowID
+                Task {
+                  await chat.loadOlder()
+                  if let anchor {
+                    followsLatest = false
+                    proxy.scrollTo(anchor, anchor: .top)
+                  }
                 }
+              } label: {
+                if chat.loadingOlder { ProgressView() }
+                else { Label("加载更早消息", systemImage: "chevron.up").padding(.horizontal, 12).padding(.vertical, 7) }
               }
-            } label: {
-              if chat.loadingOlder { ProgressView() }
-              else { Label("加载更早消息", systemImage: "chevron.up").padding(.horizontal, 12).padding(.vertical, 7) }
+              .maisSolidCapsule()
+              .frame(maxWidth: .infinity)
+              .font(.footnote)
+              .disabled(chat.loadingOlder)
             }
-            .maisGlassCapsule()
-            .frame(maxWidth: .infinity)
-            .font(.footnote)
-            .disabled(chat.loadingOlder)
-          }
-          if isEmpty && chat.connected {
-            VStack(spacing: 12) {
-              MaisAgentMark(size: 46)
-              Text("发送一条消息开始对话")
-                .font(.callout)
-                .foregroundStyle(MaisTheme.muted)
+            if isEmpty && chat.connected {
+              VStack(spacing: 12) {
+                MaisAgentMark(size: 46)
+                Text("发送一条消息开始对话")
+                  .font(.callout)
+                  .foregroundStyle(MaisTheme.muted)
+              }
+              .frame(maxWidth: .infinity)
+              .padding(.vertical, 32)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 32)
-          }
-          ForEach(messages, id: \.rowID) { message in
-            MessageBubble(message: message, unconfirmed: chat.isUnconfirmed(message.id), loadImage: chat.image)
-          }
-          if let message = chat.transient {
-            MessageBubble(message: message, streaming: true, loadImage: chat.image)
-          }
-          if let label = thinkingLabel {
-            ThinkingPill(label: label)
-              .padding(.leading, 36)
-          }
-          if let approval = chat.approval {
-            approvalCard(approval)
-          }
-          if let question = chat.question {
-            QuestionCard(question: question, disabled: chat.responding || !chat.connected || !chat.canAnswerQuestion) { answers in
-              Task { await chat.answer(question, answers: answers) }
+            ForEach(messages, id: \.rowID) { message in
+              MessageBubble(message: message, unconfirmed: chat.isUnconfirmed(message.id), loadImage: chat.decodedImage)
+                .equatable()
             }
-            .id(question.id)
+            if let message = chat.transient {
+              MessageBubble(message: message, streaming: true, loadImage: chat.decodedImage)
+                .equatable()
+            }
+            if let label = thinkingLabel {
+              ThinkingPill(label: label, active: active && isSelected)
+                .padding(.leading, 36)
+            }
+            if let approval = chat.approval {
+              approvalCard(approval)
+            }
+            if let question = chat.question {
+              QuestionCard(question: question, disabled: chat.responding || !chat.connected || !chat.canAnswerQuestion) { answers in
+                Task { await chat.answer(question, answers: answers) }
+              }
+              .id(question.id)
+            }
           }
-          Color.clear.frame(height: 19).id("chat-bottom")
+          Color.clear.frame(height: 12).id("chat-bottom")
             .onAppear {
               if #unavailable(iOS 18) {
                 followsLatest = true
@@ -213,7 +400,15 @@ struct ChatScreen: View {
       .simultaneousGesture(TapGesture().onEnded { _ in composerFocused = false })
       .refreshable { chat.retry() }
       .onChange(of: scrollUpdate) { _ in
-        if followsLatest && !timelineIsScrolling { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+        guard followsLatest && !timelineIsScrolling else { return }
+        proxy.scrollTo("chat-bottom", anchor: .bottom)
+        scrollSettleTask?.cancel()
+        scrollSettleTask = Task { @MainActor in
+          await Task.yield()
+          if !Task.isCancelled && followsLatest && !timelineIsScrolling {
+            proxy.scrollTo("chat-bottom", anchor: .bottom)
+          }
+        }
       }
       .overlay {
         if isEmpty && !chat.connected && chat.notice == nil {
@@ -234,7 +429,7 @@ struct ChatScreen: View {
           } label: {
             Group {
               if thinkingLabel != nil {
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || !active || !isSelected)) { context in
                   ThinkingDots(elapsed: reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate,
                                pulsesOpacity: false)
                 }
@@ -285,137 +480,6 @@ struct ChatScreen: View {
     geometry.visibleRect.maxY >= geometry.contentSize.height + geometry.contentInsets.bottom - 24
   }
 
-  private var composer: some View {
-    let showsStop = chat.canStop || chat.running || chat.stopping
-    return VStack(alignment: .leading, spacing: 8) {
-      if let attachmentError {
-        Text(attachmentError).font(.footnote).foregroundStyle(MaisTheme.error)
-      }
-      if !chat.draftAttachments.isEmpty {
-        ScrollView(.horizontal) {
-          HStack(spacing: 8) {
-            ForEach(chat.draftAttachments) { attachment in
-              HStack(spacing: 7) {
-                if attachment.isImage, let preview = UIImage(data: attachment.data) {
-                  Image(uiImage: preview).resizable().scaledToFill()
-                    .frame(width: 25, height: 25).clipShape(RoundedRectangle(cornerRadius: 5))
-                } else {
-                  Image(systemName: "doc").foregroundStyle(MaisTheme.lavender)
-                }
-                Text(attachment.name).lineLimit(1).frame(maxWidth: 135)
-                Button {
-                  chat.removeAttachment(attachment.id)
-                  attachmentError = nil
-                } label: {
-                  Image(systemName: "xmark.circle.fill").padding(5)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("移除\(attachment.name)")
-                .disabled(chat.sending)
-              }
-              .font(.caption)
-              .padding(6)
-              .maisPanel(radius: 10)
-            }
-          }
-        }
-        .scrollIndicators(.hidden)
-      }
-      HStack(alignment: .bottom, spacing: 6) {
-        Menu {
-          Button("照片图库", systemImage: "photo") {
-            composerFocused = false
-            photoPickerVisible = true
-          }
-          Button("浏览文件", systemImage: "folder") {
-            composerFocused = false
-            filePickerVisible = true
-          }
-        } label: {
-          if importingPhoto { ProgressView().frame(width: 44, height: 44) }
-          else {
-            Image(systemName: "plus.circle")
-              .font(.system(size: 22))
-              .foregroundStyle(MaisTheme.muted)
-              .frame(width: 44, height: 44)
-          }
-        }
-        .accessibilityLabel("添加图片或文件")
-        .disabled(chat.sending || importingPhoto)
-
-        TextField("输入消息", text: $chat.draft, prompt: Text("输入消息").foregroundColor(MaisTheme.muted), axis: .vertical)
-          .focused($composerFocused)
-          .font(.subheadline)
-          .lineLimit(1...5)
-          .padding(.vertical, 12)
-          .frame(minHeight: 44)
-        Button {
-          if !showsStop { followsLatest = true }
-          Task {
-            attachmentError = nil
-            if showsStop { await chat.stop() } else { await chat.send() }
-          }
-        } label: {
-          Image(systemName: showsStop ? (chat.stopping ? "hourglass" : "stop.fill") : "arrow.up")
-            .font(.system(size: 17, weight: .semibold))
-            .frame(width: 44, height: 44)
-        }
-        .buttonStyle(MaisPrimaryButtonStyle())
-        .accessibilityLabel(showsStop ? (chat.stopping ? "正在停止" : "停止生成") : "发送")
-        .disabled(showsStop ? !chat.canStop : !chat.canSend || !chat.hasDraft || importingPhoto)
-      }
-      .padding(5)
-      .maisGlassCapsule()
-    }
-    .padding(.horizontal, 16)
-    .padding(.top, 5)
-    .padding(.bottom, 5)
-  }
-
-  private func importPhoto(_ item: PhotosPickerItem) async {
-    defer {
-      importingPhoto = false
-      selectedPhoto = nil
-    }
-    do {
-      guard let data = try await item.loadTransferable(type: Data.self),
-            let source = CGImageSourceCreateWithData(data as CFData, nil),
-            let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-              kCGImageSourceCreateThumbnailFromImageAlways: true,
-              kCGImageSourceCreateThumbnailWithTransform: true,
-              kCGImageSourceThumbnailMaxPixelSize: 1_600
-            ] as CFDictionary),
-            let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.82) else {
-        attachmentError = "无法读取这张照片。"
-        return
-      }
-      try chat.addAttachment(DraftAttachment(name: "照片.jpg", mimeType: "image/jpeg", data: jpeg))
-      attachmentError = nil
-    } catch {
-      attachmentError = error.localizedDescription
-    }
-  }
-
-  private func importFile(_ selection: Result<URL, Error>) {
-    do {
-      let url = try selection.get()
-      let accessing = url.startAccessingSecurityScopedResource()
-      defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-      let info = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
-      guard (info.fileSize ?? 0) <= DraftAttachment.maxBytes else {
-        attachmentError = "单条消息的附件总大小不能超过 5 MB。"
-        return
-      }
-      let data = try Data(contentsOf: url)
-      try chat.addAttachment(DraftAttachment(name: url.lastPathComponent,
-                                             mimeType: info.contentType?.preferredMIMEType ?? "application/octet-stream",
-                                             data: data))
-      attachmentError = nil
-    } catch {
-      attachmentError = error.localizedDescription
-    }
-  }
-
   private func approvalCard(_ approval: Approval) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       Label("权限审批", systemImage: "lock.shield").font(.headline).foregroundStyle(MaisTheme.cyan)
@@ -426,7 +490,7 @@ struct ChatScreen: View {
           Task { await chat.answer(approval, allow: false) }
         } label: {
           Text("拒绝").foregroundStyle(MaisTheme.error)
-            .padding(.horizontal, 13).frame(minHeight: 42).maisGlassCapsule()
+            .padding(.horizontal, 13).frame(minHeight: 42).maisSolidCapsule()
         }
         .buttonStyle(.plain)
         Button {
@@ -445,11 +509,216 @@ struct ChatScreen: View {
   }
 }
 
-private struct MessageBubble: View {
+private struct ChatComposer: View {
+  let canSend: Bool
+  let canStop: Bool
+  let running: Bool
+  let stopping: Bool
+  let sending: Bool
+  let supportsNonTextFiles: Bool
+  let focused: FocusState<Bool>.Binding
+  let onSend: (String, [DraftAttachment]) async -> Bool
+  let onStop: () async -> Void
+
+  @State private var draft = ""
+  @State private var draftAttachments: [DraftAttachment] = []
+  @State private var photoPickerVisible = false
+  @State private var filePickerVisible = false
+  @State private var selectedPhoto: PhotosPickerItem?
+  @State private var importingPhoto = false
+  @State private var attachmentError: String?
+
+  private var hasDraft: Bool {
+    !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftAttachments.isEmpty
+  }
+
+  var body: some View {
+    let showsStop = canStop || running || stopping
+    VStack(alignment: .leading, spacing: 8) {
+      if let attachmentError {
+        Text(attachmentError).font(.footnote).foregroundStyle(MaisTheme.error)
+      }
+      if !draftAttachments.isEmpty {
+        ScrollView(.horizontal) {
+          HStack(spacing: 8) {
+            ForEach(draftAttachments) { attachment in
+              HStack(spacing: 7) {
+                if let preview = attachment.thumbnail {
+                  Image(uiImage: preview).resizable().scaledToFill()
+                    .frame(width: 25, height: 25).clipShape(RoundedRectangle(cornerRadius: 5))
+                } else {
+                  Image(systemName: "doc").foregroundStyle(MaisTheme.lavender)
+                }
+                Text(attachment.name).lineLimit(1).frame(maxWidth: 135)
+                Button {
+                  draftAttachments.removeAll { $0.id == attachment.id }
+                  attachmentError = nil
+                } label: {
+                  Image(systemName: "xmark.circle.fill").padding(5)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("移除\(attachment.name)")
+                .disabled(sending)
+              }
+              .font(.caption)
+              .padding(6)
+              .maisPanel(radius: 10)
+            }
+          }
+        }
+        .scrollIndicators(.hidden)
+      }
+      HStack(alignment: .bottom, spacing: 6) {
+        Menu {
+          Button("照片图库", systemImage: "photo") {
+            focused.wrappedValue = false
+            photoPickerVisible = true
+          }
+          Button("浏览文件", systemImage: "folder") {
+            focused.wrappedValue = false
+            filePickerVisible = true
+          }
+        } label: {
+          if importingPhoto { ProgressView().frame(width: 44, height: 44) }
+          else {
+            Image(systemName: "plus.circle")
+              .font(.system(size: 22))
+              .foregroundStyle(MaisTheme.muted)
+              .frame(width: 44, height: 44)
+          }
+        }
+        .accessibilityLabel("添加图片或文件")
+        .disabled(sending || importingPhoto)
+
+        TextField("输入消息", text: $draft, prompt: Text("输入消息").foregroundColor(MaisTheme.muted), axis: .vertical)
+          .focused(focused)
+          .font(.subheadline)
+          .lineLimit(1...5)
+          .padding(.vertical, 12)
+          .frame(minHeight: 44)
+        Button {
+          attachmentError = nil
+          if showsStop {
+            Task { await onStop() }
+          } else {
+            let textToSend = draft
+            let attachmentsToSend = draftAttachments
+            guard canSend, hasDraft else { return }
+            draft = ""
+            draftAttachments = []
+            Task {
+              let accepted = await onSend(textToSend, attachmentsToSend)
+              if !accepted {
+                draft = draft.isEmpty ? textToSend : textToSend + "\n" + draft
+                draftAttachments = attachmentsToSend + draftAttachments
+              }
+            }
+          }
+        } label: {
+          Image(systemName: showsStop ? (stopping ? "hourglass" : "stop.fill") : "arrow.up")
+            .font(.system(size: 17, weight: .semibold))
+            .frame(width: 44, height: 44)
+        }
+        .buttonStyle(MaisPrimaryButtonStyle())
+        .accessibilityLabel(showsStop ? (stopping ? "正在停止" : "停止生成") : "发送")
+        .disabled(showsStop ? !canStop : !canSend || !hasDraft || importingPhoto)
+      }
+      .padding(5)
+      .maisGlassCapsule()
+    }
+    .padding(.horizontal, 16)
+    .padding(.top, 5)
+    .padding(.bottom, 5)
+    .photosPicker(isPresented: $photoPickerVisible, selection: $selectedPhoto, matching: .images)
+    .onChange(of: selectedPhoto) { item in
+      guard let item else { return }
+      importingPhoto = true
+      Task { await importPhoto(item) }
+    }
+    .fileImporter(isPresented: $filePickerVisible, allowedContentTypes: [.data], onCompletion: importFile)
+  }
+
+  private func validateAndAppend(_ attachment: DraftAttachment) throws {
+    let size = draftAttachments.reduce(attachment.data.count) { $0 + $1.data.count }
+    guard size <= DraftAttachment.maxBytes else {
+      throw HubFailure(status: 413, code: "attachment_too_large", message: "单条消息的附件总大小不能超过 5 MB。")
+    }
+    if !supportsNonTextFiles, !attachment.isImage, String(data: attachment.data, encoding: .utf8) == nil {
+      throw HubFailure(status: 400, code: "unsupported_file", message: "这个节点支持图片和 UTF-8 文本文件。")
+    }
+    draftAttachments.append(attachment)
+  }
+
+  private func importPhoto(_ item: PhotosPickerItem) async {
+    defer {
+      importingPhoto = false
+      selectedPhoto = nil
+    }
+    do {
+      guard let data = try await item.loadTransferable(type: Data.self) else {
+        attachmentError = "无法读取这张照片。"
+        return
+      }
+      let prepared = await Task.detached(priority: .userInitiated) { () -> (Data, UIImage?)? in
+        guard let image = HubClient.decodeThumbnail(from: data, maxPixelSize: 1_600),
+              let jpeg = image.jpegData(compressionQuality: 0.82) else {
+          return nil
+        }
+        let thumb = HubClient.decodeThumbnail(from: jpeg, maxPixelSize: 75)
+        return (jpeg, thumb)
+      }.value
+      guard let (jpeg, thumb) = prepared else {
+        attachmentError = "无法读取这张照片。"
+        return
+      }
+      try validateAndAppend(DraftAttachment(name: "照片.jpg", mimeType: "image/jpeg", data: jpeg, thumbnail: thumb))
+      attachmentError = nil
+    } catch {
+      attachmentError = error.localizedDescription
+    }
+  }
+
+  private func importFile(_ selection: Result<URL, Error>) {
+    let url: URL
+    do {
+      url = try selection.get()
+    } catch {
+      attachmentError = error.localizedDescription
+      return
+    }
+    Task {
+      do {
+        let prepared = try await Task.detached(priority: .userInitiated) { () -> DraftAttachment in
+          let accessing = url.startAccessingSecurityScopedResource()
+          defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+          let info = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
+          guard (info.fileSize ?? 0) <= DraftAttachment.maxBytes else {
+            throw HubFailure(status: 413, code: "attachment_too_large", message: "单条消息的附件总大小不能超过 5 MB。")
+          }
+          let data = try Data(contentsOf: url)
+          let mimeType = info.contentType?.preferredMIMEType ?? "application/octet-stream"
+          let isImage = DraftAttachment.imageTypes.contains(mimeType)
+          let thumb = isImage ? HubClient.decodeThumbnail(from: data, maxPixelSize: 75) : nil
+          return DraftAttachment(name: url.lastPathComponent, mimeType: mimeType, data: data, thumbnail: thumb)
+        }.value
+        try validateAndAppend(prepared)
+        attachmentError = nil
+      } catch {
+        attachmentError = error.localizedDescription
+      }
+    }
+  }
+}
+
+private struct MessageBubble: View, Equatable {
   let message: ChatMessage
   var streaming = false
   var unconfirmed = false
-  let loadImage: (MessageAttachment) async throws -> Data
+  let loadImage: (MessageAttachment, Int) async throws -> UIImage
+
+  static func == (lhs: MessageBubble, rhs: MessageBubble) -> Bool {
+    lhs.message == rhs.message && lhs.streaming == rhs.streaming && lhs.unconfirmed == rhs.unconfirmed
+  }
 
   var body: some View {
     let own = message.role == "user"
@@ -525,7 +794,7 @@ private struct MessageBubble: View {
       if own {
         if !message.text.isEmpty { Text(message.text) }
       } else {
-        ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+        ForEach(Array(MarkdownBlockCache.blocks(for: message.text).enumerated()), id: \.offset) { _, block in
           if block.code {
             VStack(alignment: .leading, spacing: 6) {
               Button {
@@ -537,36 +806,21 @@ private struct MessageBubble: View {
             }
             .padding(10)
             .maisPanel(radius: 9, fill: MaisTheme.inset)
+          } else if let attributed = block.attributed {
+            Text(attributed)
           } else {
-            let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-            Text((try? AttributedString(markdown: block.text, options: options)) ?? AttributedString(block.text))
+            Text(block.text)
           }
         }
       }
     }
   }
-
-  private var blocks: [(text: String, code: Bool)] {
-    var blocks: [(String, Bool)] = []
-    var lines: [String] = []
-    var code = false
-    for line in message.text.components(separatedBy: "\n") {
-      if line.hasPrefix("```") {
-        if !lines.isEmpty { blocks.append((lines.joined(separator: "\n"), code)) }
-        lines.removeAll()
-        code.toggle()
-      } else {
-        lines.append(line)
-      }
-    }
-    if !lines.isEmpty { blocks.append((lines.joined(separator: "\n"), code)) }
-    return blocks
-  }
 }
 
 private struct MessageImage: View {
   let attachment: MessageAttachment
-  let loadImage: (MessageAttachment) async throws -> Data
+  let loadImage: (MessageAttachment, Int) async throws -> UIImage
+  @Environment(\.displayScale) private var displayScale
   @State private var image: UIImage?
   @State private var failed = false
 
@@ -593,11 +847,11 @@ private struct MessageImage: View {
     .clipShape(RoundedRectangle(cornerRadius: 9))
     .task(id: attachment.imageKey) {
       failed = false
+      let maxPixelSize = Int(ceil(232 * max(displayScale, 2)))
       do {
-        let data = try await loadImage(attachment)
+        let decoded = try await loadImage(attachment, maxPixelSize)
         try Task.checkCancellation()
-        image = UIImage(data: data)
-        failed = image == nil
+        image = decoded
       } catch {
         if !Task.isCancelled { failed = true }
       }
@@ -626,8 +880,10 @@ private struct ThinkingDots: View {
 
 private struct ThinkingPill: View {
   let label: String
+  var active = true
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var start = Date()
+  @State private var isVisible = false
 
   private let orbitColors: [Gradient.Stop] = [
     .init(color: .white.opacity(0.08), location: 0),
@@ -640,7 +896,7 @@ private struct ThinkingPill: View {
   ]
 
   var body: some View {
-    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
+    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || !active || !isVisible)) { context in
       let elapsed = reduceMotion ? 0 : max(0, context.date.timeIntervalSince(start))
       let angle = Angle.degrees(elapsed.truncatingRemainder(dividingBy: 3.2) * 360 / 3.2)
       let orbit = AngularGradient(stops: orbitColors, center: .center, angle: angle)
@@ -655,8 +911,10 @@ private struct ThinkingPill: View {
       .background(.linearGradient(colors: [MaisTheme.inset, MaisTheme.chrome], startPoint: .top, endPoint: .bottom), in: Capsule())
       .padding(1.5)
       .background(orbit, in: Capsule())
-      .background { Capsule().fill(orbit).blur(radius: 7).opacity(0.42) }
+      .shadow(color: MaisTheme.accent.opacity(0.42), radius: 6)
     }
+    .onAppear { isVisible = true }
+    .onDisappear { isVisible = false }
     .accessibilityElement(children: .combine)
   }
 }
@@ -742,6 +1000,7 @@ private extension View {
     if #available(iOS 18, *) {
       defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.bottom, for: .alignment)
+        .defaultScrollAnchor(.bottom, for: .sizeChanges)
     } else if #available(iOS 17, *) {
       defaultScrollAnchor(.bottom)
     } else { self }

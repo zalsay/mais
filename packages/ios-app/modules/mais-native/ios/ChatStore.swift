@@ -18,7 +18,12 @@ final class ChatStore: ObservableObject {
     var pending: [PendingMessage] = []
   }
 
-  @Published private var transcript = Transcript()
+  @Published private var transcript = Transcript() {
+    didSet {
+      visibleMessages = transcript.confirmed + transcript.pending.map(\.message)
+    }
+  }
+  @Published private(set) var visibleMessages: [ChatMessage] = []
   @Published private(set) var transient: ChatMessage?
   @Published private(set) var approval: Approval?
   @Published private(set) var question: Question?
@@ -33,13 +38,14 @@ final class ChatStore: ObservableObject {
   @Published private(set) var notice: String?
   @Published private(set) var retryID = 0
   @Published private(set) var unassigned = false
-  @Published var draft = ""
-  @Published private(set) var draftAttachments: [DraftAttachment] = []
 
   private let client: HubClient
   private let target: Target
   private let expire: () -> Void
   private var nodeHistory: [Int: NodeEvent] = [:]
+  private var nodeTimeline = NodeEvent.TimelineState()
+  private var maxNodeSeq = Int.min
+  private var nodeFlushTask: Task<Void, Never>?
   private var acpText = ""
   private var streamID = UUID()
   private var stateVersion = 0
@@ -55,10 +61,12 @@ final class ChatStore: ObservableObject {
   }
 
   var canSend: Bool { connected && !running && !sending && !waitingForTurn && approval == nil && question == nil }
-  var hasDraft: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftAttachments.isEmpty }
   var canStop: Bool { connected && (running || waitingForTurn) && !stopping }
+  var supportsNonTextFiles: Bool {
+    if case .node(let node, _) = target { return node.dshCapabilities != nil }
+    return true
+  }
   var messages: [ChatMessage] { transcript.confirmed }
-  var visibleMessages: [ChatMessage] { transcript.confirmed + transcript.pending.map(\.message) }
   var thinkingLabel: String? {
     guard connected, approval == nil, question == nil else { return nil }
     if stopping { return "已请求停止" }
@@ -71,13 +79,13 @@ final class ChatStore: ObservableObject {
     transcript.pending.contains { $0.message.id == id && $0.unconfirmed }
   }
 
-  func image(_ attachment: MessageAttachment) async throws -> Data {
+  func decodedImage(_ attachment: MessageAttachment, maxPixelSize: Int) async throws -> UIImage {
     let session: NodeSession?
     switch target {
     case .bot: session = nil
     case .node(_, let targetSession): session = targetSession
     }
-    return try await client.image(attachment, nodeSession: session)
+    return try await client.decodedImage(attachment, nodeSession: session, maxPixelSize: maxPixelSize)
   }
   var canAnswerQuestion: Bool {
     guard let question else { return false }
@@ -99,11 +107,14 @@ final class ChatStore: ObservableObject {
     connecting = true
     connected = false
     defer {
+      nodeFlushTask?.cancel()
+      nodeFlushTask = nil
       if streamID == id {
         connecting = false
         connected = false
       }
     }
+    var backoffSeconds = 1
     while !Task.isCancelled {
       do {
         switch target {
@@ -113,7 +124,10 @@ final class ChatStore: ObservableObject {
         throw URLError(.networkConnectionLost)
       } catch {
         guard !Task.isCancelled, streamID == id else { return }
+        nodeFlushTask?.cancel()
+        nodeFlushTask = nil
         let wasConnected = connected
+        if wasConnected { backoffSeconds = 1 }
         connected = false
         connecting = false
         transient = nil
@@ -124,7 +138,9 @@ final class ChatStore: ObservableObject {
         }
         if wasConnected && error is URLError {
           notice = "连接中断，正在重新连接…"
-          try? await Task.sleep(for: .seconds(2))
+          let delay = backoffSeconds
+          backoffSeconds = min(backoffSeconds * 2, 15)
+          try? await Task.sleep(for: .seconds(delay))
           continue
         }
         report(error)
@@ -141,9 +157,6 @@ final class ChatStore: ObservableObject {
   }
 
   private func followBot() async throws {
-    let page = try await botPage()
-    try Task.checkCancellation()
-    applyBot(page)
     let bytes = try await client.events()
     let decoder = JSONDecoder()
     for try await line in bytes.lines {
@@ -242,7 +255,9 @@ final class ChatStore: ObservableObject {
       while !Task.isCancelled {
         let message = try await socket.receive()
         try Task.checkCancellation()
-        guard let event = try HubDownlink(message), event.serverId == node.serverId else { continue }
+        guard let event = try await Task.detached(priority: .userInitiated, operation: {
+          try HubDownlink.parse(message)
+        }).value, event.serverId == node.serverId else { continue }
         if event.type == "hub/node-removed" || (
           event.type == "hub/node-status" && (event.body["node"] as? [String: Any])?["status"] as? String == "offline"
         ) {
@@ -266,19 +281,30 @@ final class ChatStore: ObservableObject {
     case "host/session-removed":
       throw HubFailure(status: 404, code: "session_not_found", message: "该会话已不存在。")
     case "session/event":
-      guard let raw: NodeEvent = HubDownlink.decode(event.body["event"]) else { return }
+      guard let raw = event.predecodedNodeEvent ?? HubDownlink.decode(event.body["event"]) else { return }
       nodeHistory[raw.seq] = raw
+      if raw.seq > maxNodeSeq {
+        maxNodeSeq = raw.seq
+        nodeTimeline.append(raw)
+      } else {
+        rebuildNodeTimeline()
+      }
       if raw.type == "turn/start" { updateRunning(true) }
       if raw.type == "turn/end" {
         updateRunning(false)
         if !acpText.isEmpty {
           let page = try await client.history(session)
           try Task.checkCancellation()
-          mergeNode(page)
           acpText = ""
+          mergeNode(page)
+          return
         }
       }
-      renderNode()
+      if raw.type == "assistant/chunk" {
+        scheduleNodeFlush()
+      } else {
+        flushNodeNow()
+      }
     case "approval/requested":
       if var card: Approval = HubDownlink.decode(event.body) {
         card.rpcId = event.rpcId
@@ -306,7 +332,7 @@ final class ChatStore: ObservableObject {
          let content = update["content"] as? [String: Any], content["type"] as? String == "text",
          let text = content["text"] as? String, !text.isEmpty {
         acpText += text
-        renderNode()
+        scheduleNodeFlush()
       }
     }
   }
@@ -327,16 +353,38 @@ final class ChatStore: ObservableObject {
     if let cursor = page.events.first?.event.seq, cursor <= (previousOldest ?? cursor) {
       earliest = page.hasMore ? cursor : nil
     }
+    rebuildNodeTimeline()
+    flushNodeNow()
+  }
+
+  private func rebuildNodeTimeline() {
+    let sorted = nodeHistory.values.sorted { $0.seq < $1.seq }
+    maxNodeSeq = sorted.last?.seq ?? Int.min
+    nodeTimeline = NodeEvent.timeline(sorted)
+  }
+
+  private func scheduleNodeFlush() {
+    guard nodeFlushTask == nil else { return }
+    nodeFlushTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(33))
+      guard let self, !Task.isCancelled else { return }
+      self.nodeFlushTask = nil
+      self.renderNode()
+    }
+  }
+
+  private func flushNodeNow() {
+    nodeFlushTask?.cancel()
+    nodeFlushTask = nil
     renderNode()
   }
 
   private func renderNode() {
-    let timeline = NodeEvent.timeline(nodeHistory.values.sorted { $0.seq < $1.seq })
     var pending = transcript.pending
-    var confirmed = timeline.messages.map { reconcile($0, pending: &pending) }
+    var confirmed = nodeTimeline.messages.map { reconcile($0, pending: &pending) }
     var streaming: ChatMessage?
     if !acpText.isEmpty {
-      if timeline.openReply, let last = confirmed.last, last.role == "assistant" {
+      if nodeTimeline.openReply, let last = confirmed.last, last.role == "assistant" {
         var reply = confirmed.removeLast()
         reply.text += acpText
         streaming = reply
@@ -411,36 +459,17 @@ final class ChatStore: ObservableObject {
     } catch { report(error) }
   }
 
-  func addAttachment(_ attachment: DraftAttachment) throws {
-    let size = draftAttachments.reduce(attachment.data.count) { $0 + $1.data.count }
-    guard size <= DraftAttachment.maxBytes else {
-      throw HubFailure(status: 413, code: "attachment_too_large", message: "单条消息的附件总大小不能超过 5 MB。")
-    }
-    if case .node(let node, _) = target, node.dshCapabilities == nil, !attachment.isImage,
-       String(data: attachment.data, encoding: .utf8) == nil {
-      throw HubFailure(status: 400, code: "unsupported_file", message: "这个节点支持图片和 UTF-8 文本文件。")
-    }
-    draftAttachments.append(attachment)
-  }
-
-  func removeAttachment(_ id: UUID) {
-    draftAttachments.removeAll { $0.id == id }
-  }
-
-  func send() async {
-    let originalDraft = draft
-    let text = originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard canSend, hasDraft else { return }
+  func send(text rawDraft: String, attachments: [DraftAttachment]) async -> Bool {
+    let text = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasContent = !text.isEmpty || !attachments.isEmpty
+    guard canSend, hasContent else { return false }
     sending = true
     notice = nil
     let version = stateVersion
     let id = UUID().uuidString
-    let attachments = draftAttachments
     let message = ChatMessage(id: id, seq: 0, role: "user", text: text, requestId: id,
                               time: Date().timeIntervalSince1970 * 1_000, attachments: attachments.map(\.messageAttachment))
     transcript.pending.append(PendingMessage(message: message, afterSequence: messages.last?.seq ?? 0))
-    draft = ""
-    draftAttachments = []
     var content = attachments.map(\.block)
     if !text.isEmpty { content.append(["type": "text", "text": text]) }
     defer { sending = false }
@@ -458,16 +487,17 @@ final class ChatStore: ObservableObject {
         try await NodeClient(client: client).prompt(session, content: content, requestId: id)
       }
       if stateVersion == version { waitingForTurn = true }
+      return true
     } catch {
-      guard let index = transcript.pending.firstIndex(where: { $0.message.id == id }) else { return }
+      guard let index = transcript.pending.firstIndex(where: { $0.message.id == id }) else { return true }
       if (error as? HubFailure)?.code == "native_prompt_unconfirmed" || error is URLError {
         transcript.pending[index].unconfirmed = true
         notice = "发送结果未确认，请先查看会话。"
+        return true
       } else {
         transcript.pending.remove(at: index)
-        draft = draft.isEmpty ? originalDraft : originalDraft + "\n" + draft
-        draftAttachments = attachments
         report(error)
+        return false
       }
     }
   }

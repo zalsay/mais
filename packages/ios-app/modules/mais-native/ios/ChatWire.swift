@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 struct DraftAttachment: Identifiable {
   static let maxBytes = 5 * 1_024 * 1_024
@@ -8,6 +9,14 @@ struct DraftAttachment: Identifiable {
   let name: String
   let mimeType: String
   let data: Data
+  let thumbnail: UIImage?
+
+  init(name: String, mimeType: String, data: Data, thumbnail: UIImage? = nil) {
+    self.name = name
+    self.mimeType = mimeType
+    self.data = data
+    self.thumbnail = thumbnail
+  }
 
   var isImage: Bool { Self.imageTypes.contains(mimeType) }
 
@@ -23,8 +32,8 @@ struct DraftAttachment: Identifiable {
   }
 }
 
-struct MessageAttachment: Decodable {
-  struct Reference: Decodable {
+struct MessageAttachment: Decodable, Equatable {
+  struct Reference: Decodable, Equatable {
     let attachmentId: String
     let mediaType: String
     let bytes: Int
@@ -37,6 +46,7 @@ struct MessageAttachment: Decodable {
   let name: String
   var previewUrl: String? = nil
   var imageData: Data? = nil
+  var base64Data: String? = nil
   var nodeReference: Reference? = nil
   var nodePath: String? = nil
 
@@ -44,10 +54,12 @@ struct MessageAttachment: Decodable {
 
   var isImage: Bool { kind == "image" }
 
-  var imageKey: String? { previewUrl ?? nodeReference?.attachmentId ?? nodePath }
+  var imageKey: String? {
+    previewUrl ?? nodeReference?.attachmentId ?? nodePath ?? base64Data.map { "b64:\($0.count):\($0.prefix(24))" }
+  }
 }
 
-struct ChatMessage: Decodable, Identifiable {
+struct ChatMessage: Decodable, Identifiable, Equatable {
   let id: String
   let seq: Int
   let role: String
@@ -70,6 +82,59 @@ struct ChatMessage: Decodable, Identifiable {
     self.requestId = requestId
     self.time = time
     self.attachments = attachments
+  }
+}
+
+struct ParsedMarkdownBlock: Equatable {
+  let text: String
+  let code: Bool
+  let attributed: AttributedString?
+}
+
+enum MarkdownBlockCache {
+  private final class Box: NSObject {
+    let blocks: [ParsedMarkdownBlock]
+    init(_ blocks: [ParsedMarkdownBlock]) { self.blocks = blocks }
+  }
+
+  private static let cache: NSCache<NSString, Box> = {
+    let cache = NSCache<NSString, Box>()
+    cache.countLimit = 250
+    return cache
+  }()
+
+  private static let markdownOptions = AttributedString.MarkdownParsingOptions(
+    interpretedSyntax: .inlineOnlyPreservingWhitespace
+  )
+
+  static func blocks(for text: String) -> [ParsedMarkdownBlock] {
+    let key = text as NSString
+    if let cached = cache.object(forKey: key) {
+      return cached.blocks
+    }
+    var result: [ParsedMarkdownBlock] = []
+    var lines: [String] = []
+    var isCode = false
+
+    func flush() {
+      guard !lines.isEmpty else { return }
+      let chunk = lines.joined(separator: "\n")
+      lines.removeAll(keepingCapacity: true)
+      let attributed = isCode ? nil : (try? AttributedString(markdown: chunk, options: markdownOptions))
+      result.append(ParsedMarkdownBlock(text: chunk, code: isCode, attributed: attributed))
+    }
+
+    for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+      if line.hasPrefix("```") {
+        flush()
+        isCode.toggle()
+      } else {
+        lines.append(String(line))
+      }
+    }
+    flush()
+    cache.setObject(Box(result), forKey: key)
+    return result
   }
 }
 
@@ -234,6 +299,14 @@ struct JoinedBotSession: Decodable, Identifiable, Hashable {
   }
 }
 
+struct MaisBotSessionAccess: Decodable {
+  let shareId: String?
+  let canSend: Bool
+  let source: String?
+
+  var isJoined: Bool { shareId != nil }
+}
+
 struct NodeHistory: Decodable {
   struct Entry: Decodable {
     let event: NodeEvent
@@ -260,7 +333,7 @@ struct NodeEvent: Decodable {
       switch type {
       case "image":
         MessageAttachment(kind: type, name: name ?? attachment?.name ?? "图片",
-                          previewUrl: url, imageData: data.flatMap { Data(base64Encoded: $0) },
+                          previewUrl: url, base64Data: data,
                           nodeReference: attachment, nodePath: path)
       case "file": MessageAttachment(kind: type, name: name ?? attachment?.name ?? "文件")
       default: nil
@@ -303,12 +376,14 @@ struct NodeEvent: Decodable {
     }
   }
 
-  static func timeline(_ events: [NodeEvent]) -> (messages: [ChatMessage], openReply: Bool) {
+  struct TimelineState {
     var messages: [ChatMessage] = []
     var active: Int?
     var identified: [String: Int] = [:]
 
-    for event in events {
+    var openReply: Bool { active != nil }
+
+    mutating func append(_ event: NodeEvent) {
       switch event.type {
       case "turn/start", "turn/end":
         active = nil
@@ -316,7 +391,7 @@ struct NodeEvent: Decodable {
       case "user/message":
         active = nil
         identified.removeAll()
-        guard event.data.source?.kind == "user", event.data.fromResource != true else { continue }
+        guard event.data.source?.kind == "user", event.data.fromResource != true else { return }
         let content = event.data.content ?? []
         let text = content.map(\.publicText).joined()
         let attachments = content.compactMap(\.messageAttachment)
@@ -325,7 +400,7 @@ struct NodeEvent: Decodable {
                                       text: text, requestId: event.data.source?.rpcId, time: event.time, attachments: attachments))
         }
       case "assistant/chunk", "assistant/message":
-        guard event.data.fromResource != true else { continue }
+        guard event.data.fromResource != true else { return }
         let delta = event.type == "assistant/chunk"
         let text: String
         let attachments: [MessageAttachment]
@@ -337,12 +412,12 @@ struct NodeEvent: Decodable {
           default: text = ""
           }
         } else {
-          guard event.data.source?.kind == "model" || event.data.source == nil else { continue }
+          guard event.data.source?.kind == "model" || event.data.source == nil else { return }
           let content = event.data.message?.content ?? []
           text = content.map(\.publicText).joined()
           attachments = content.compactMap(\.messageAttachment)
         }
-        guard !text.isEmpty || !attachments.isEmpty else { continue }
+        guard !text.isEmpty || !attachments.isEmpty else { return }
         let messageId = event.data.messageId
         let index = messageId.map { identified[$0] } ?? active
         if let index {
@@ -360,18 +435,44 @@ struct NodeEvent: Decodable {
         break
       }
     }
-    return (messages, active != nil)
+  }
+
+  static func timeline(_ events: [NodeEvent]) -> TimelineState {
+    var state = TimelineState()
+    for event in events {
+      state.append(event)
+    }
+    return state
   }
 }
 
 struct HubDownlink {
+  private struct SessionEventEnvelope: Decodable {
+    struct Frame: Decodable {
+      let type: String?
+      let sessionId: String?
+      let event: NodeEvent?
+    }
+
+    let serverId: String
+    let channel: String
+    let rpcId: String?
+    let frame: Frame?
+  }
+
   let serverId: String
   let channel: String
   let rpcId: String?
+  let sessionId: String?
+  let type: String?
+  let predecodedNodeEvent: NodeEvent?
   let body: [String: Any]
 
-  var sessionId: String? { body["sessionId"] as? String }
-  var type: String? { body["type"] as? String }
+  private static let decoder = JSONDecoder()
+
+  static func parse(_ message: URLSessionWebSocketTask.Message) throws -> HubDownlink? {
+    try HubDownlink(message)
+  }
 
   init?(_ message: URLSessionWebSocketTask.Message) throws {
     let bytes: Data
@@ -380,6 +481,20 @@ struct HubDownlink {
     case .string(let string): bytes = Data(string.utf8)
     @unknown default: return nil
     }
+    if let fast = try? Self.decoder.decode(SessionEventEnvelope.self, from: bytes),
+       fast.channel != "acp",
+       let frame = fast.frame,
+       frame.type == "session/event",
+       let nodeEvent = frame.event {
+      self.serverId = fast.serverId
+      self.channel = fast.channel
+      self.rpcId = fast.rpcId
+      self.sessionId = frame.sessionId
+      self.type = frame.type
+      self.predecodedNodeEvent = nodeEvent
+      self.body = [:]
+      return
+    }
     guard let json = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
           let serverId = json["serverId"] as? String,
           let channel = json["channel"] as? String,
@@ -387,12 +502,15 @@ struct HubDownlink {
     self.serverId = serverId
     self.channel = channel
     self.rpcId = json["rpcId"] as? String
+    self.sessionId = body["sessionId"] as? String
+    self.type = body["type"] as? String
+    self.predecodedNodeEvent = nil
     self.body = body
   }
 
   static func decode<Value: Decodable>(_ value: Any?) -> Value? {
     guard let value, JSONSerialization.isValidJSONObject(value),
           let bytes = try? JSONSerialization.data(withJSONObject: value) else { return nil }
-    return try? JSONDecoder().decode(Value.self, from: bytes)
+    return try? decoder.decode(Value.self, from: bytes)
   }
 }

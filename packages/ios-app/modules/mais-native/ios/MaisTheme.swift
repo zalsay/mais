@@ -105,6 +105,11 @@ extension View {
     .overlay { Capsule().strokeBorder(MaisTheme.outline.opacity(0.8)).allowsHitTesting(false) }
   }
 
+  func maisSolidCapsule(fill: Color = MaisTheme.chrome) -> some View {
+    background(fill, in: Capsule())
+      .overlay { Capsule().strokeBorder(MaisTheme.outline.opacity(0.8)).allowsHitTesting(false) }
+  }
+
   func maisNavigationBar() -> some View {
     toolbarBackground(MaisTheme.chrome.opacity(0.94), for: .navigationBar)
       .toolbarBackground(.visible, for: .navigationBar)

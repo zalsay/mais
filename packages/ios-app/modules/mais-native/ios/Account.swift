@@ -135,6 +135,11 @@ struct LoginView: View {
     hubURL.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
+  private var isDefaultHubURL: Bool {
+    trimmedHubURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+      == HubClient.defaultAddress.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+  }
+
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 28) {
@@ -154,7 +159,7 @@ struct LoginView: View {
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-              if trimmedHubURL != HubClient.defaultAddress {
+              if !isDefaultHubURL {
                 Button("默认") {
                   hubURL = HubClient.defaultAddress
                 }
