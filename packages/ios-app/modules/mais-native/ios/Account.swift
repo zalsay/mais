@@ -140,52 +140,99 @@ struct LoginView: View {
       == HubClient.defaultAddress.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
   }
 
+  private var canSubmit: Bool {
+    !account.busy
+      && !trimmedHubURL.isEmpty
+      && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && !password.isEmpty
+  }
+
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 28) {
-        VStack(alignment: .leading, spacing: 16) {
-          MaisAgentMark(size: 60)
-          Text("Mais")
-            .font(.largeTitle.bold())
-            .tracking(-0.6)
-            .accessibilityAddTraits(.isHeader)
-        }
-
+      VStack(spacing: 28) {
         VStack(spacing: 12) {
-          field(icon: "globe") {
-            HStack(spacing: 8) {
-              TextField("Hub 地址（https://…）", text: $hubURL)
+          MaisAgentMark(size: 64)
+            .shadow(color: MaisTheme.accent.opacity(0.32), radius: 22, y: 8)
+          Text("Mais")
+            .font(.system(size: 30, weight: .bold))
+            .tracking(-0.6)
+            .foregroundStyle(MaisTheme.ink)
+            .accessibilityAddTraits(.isHeader)
+          Text("连接到你的 Mais Hub")
+            .font(.system(size: 14.5))
+            .foregroundStyle(MaisTheme.ink2)
+        }
+        .padding(.top, 36)
+
+        VStack(spacing: 16) {
+          VStack(spacing: 0) {
+            formRow(icon: "globe") {
+              HStack(spacing: 8) {
+                TextField(
+                  "Hub 地址（https://…）",
+                  text: $hubURL,
+                  prompt: Text("Hub 地址（https://…）").foregroundColor(MaisTheme.ink3)
+                )
                 .textContentType(.URL)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-              if !isDefaultHubURL {
-                Button("默认") {
-                  hubURL = HubClient.defaultAddress
+                if !isDefaultHubURL {
+                  Button("默认") {
+                    hubURL = HubClient.defaultAddress
+                  }
+                  .font(.system(size: 12, weight: .semibold))
+                  .foregroundStyle(MaisTheme.lavender)
+                  .padding(.horizontal, 9)
+                  .padding(.vertical, 4)
+                  .background(MaisTheme.accentTint, in: Capsule())
+                  .buttonStyle(.plain)
+                  .accessibilityLabel("恢复默认 Hub 地址")
                 }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(MaisTheme.lavender)
-                .buttonStyle(.plain)
-                .accessibilityLabel("恢复默认 Hub 地址")
               }
             }
-          }
-          field(icon: "person") {
-            TextField("账号", text: $username)
+
+            MaisHairline().padding(.leading, 46)
+
+            formRow(icon: "person") {
+              TextField(
+                "账号",
+                text: $username,
+                prompt: Text("账号").foregroundColor(MaisTheme.ink3)
+              )
               .textContentType(.username)
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
-          }
-          field(icon: "lock") {
-            SecureField("密码", text: $password)
+            }
+
+            MaisHairline().padding(.leading, 46)
+
+            formRow(icon: "lock") {
+              SecureField(
+                "密码",
+                text: $password,
+                prompt: Text("密码").foregroundColor(MaisTheme.ink3)
+              )
               .textContentType(.password)
+            }
           }
+          .maisCard(radius: 18)
+
           if let notice = account.notice {
-            Text(notice)
-              .font(.footnote)
-              .foregroundStyle(MaisTheme.error)
-              .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+              Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 13.5))
+                .foregroundStyle(MaisTheme.error)
+              Text(notice)
+                .font(.system(size: 13))
+                .foregroundStyle(MaisTheme.error)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(MaisTheme.errorTint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
           }
+
           Button {
             Task {
               await account.login(
@@ -198,35 +245,30 @@ struct LoginView: View {
           } label: {
             Group {
               if account.busy { ProgressView().tint(.white) }
-              else { Text("登录").font(.body.weight(.semibold)) }
+              else { Text("登录") }
             }
-            .frame(maxWidth: .infinity, minHeight: 50)
           }
-          .buttonStyle(MaisPrimaryButtonStyle())
-          .disabled(
-            account.busy
-            || trimmedHubURL.isEmpty
-            || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || password.isEmpty
-          )
-          .padding(.top, 6)
+          .buttonStyle(MaisButtonStyle(kind: .primary, size: .large, fill: true))
+          .disabled(!canSubmit)
         }
-
       }
       .frame(maxWidth: 420)
-      .padding(.horizontal, 24)
-      .padding(.top, 52)
-      .padding(.bottom, 24)
+      .padding(.horizontal, 22)
+      .padding(.vertical, 28)
       .frame(maxWidth: .infinity, alignment: .center)
     }
     .onChange(of: account.hubAddress) { updated in
       hubURL = updated
     }
     .background {
-      ZStack(alignment: .topLeading) {
-        MaisTheme.canvas
-        RadialGradient(colors: [MaisTheme.accent.opacity(0.3), .clear],
-                       center: .topLeading, startRadius: 10, endRadius: 330)
+      ZStack(alignment: .top) {
+        MaisTheme.desk
+        RadialGradient(
+          colors: [MaisTheme.accent.opacity(0.24), .clear],
+          center: .top,
+          startRadius: 16,
+          endRadius: 340
+        )
       }
       .ignoresSafeArea()
     }
@@ -234,18 +276,18 @@ struct LoginView: View {
     .toolbar(.hidden, for: .navigationBar)
   }
 
-  private func field<Content: View>(icon: String, @ViewBuilder content: () -> Content) -> some View {
+  private func formRow<Content: View>(icon: String, @ViewBuilder content: () -> Content) -> some View {
     HStack(spacing: 12) {
       Image(systemName: icon)
+        .font(.system(size: 15, weight: .medium))
         .foregroundStyle(MaisTheme.lavender)
         .frame(width: 22)
         .accessibilityHidden(true)
       content()
-        .font(.body)
+        .font(.system(size: 15.5))
         .foregroundStyle(MaisTheme.ink)
     }
-    .padding(.horizontal, 15)
-    .frame(minHeight: 50)
-    .maisPanel()
+    .padding(.horizontal, 14)
+    .frame(minHeight: 52)
   }
 }

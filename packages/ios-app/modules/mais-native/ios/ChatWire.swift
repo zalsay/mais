@@ -89,6 +89,7 @@ struct ParsedMarkdownBlock: Equatable {
   let text: String
   let code: Bool
   let attributed: AttributedString?
+  var language: String? = nil
 }
 
 enum MarkdownBlockCache {
@@ -115,19 +116,27 @@ enum MarkdownBlockCache {
     var result: [ParsedMarkdownBlock] = []
     var lines: [String] = []
     var isCode = false
+    var currentLanguage: String?
 
     func flush() {
       guard !lines.isEmpty else { return }
       let chunk = lines.joined(separator: "\n")
       lines.removeAll(keepingCapacity: true)
       let attributed = isCode ? nil : (try? AttributedString(markdown: chunk, options: markdownOptions))
-      result.append(ParsedMarkdownBlock(text: chunk, code: isCode, attributed: attributed))
+      result.append(ParsedMarkdownBlock(text: chunk, code: isCode, attributed: attributed, language: isCode ? currentLanguage : nil))
     }
 
     for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
       if line.hasPrefix("```") {
         flush()
-        isCode.toggle()
+        if isCode {
+          isCode = false
+          currentLanguage = nil
+        } else {
+          isCode = true
+          let lang = line.dropFirst(3).trimmingCharacters(in: .whitespacesAndNewlines)
+          currentLanguage = lang.isEmpty ? nil : lang
+        }
       } else {
         lines.append(String(line))
       }

@@ -1,7 +1,7 @@
 import SwiftUI
 
-private struct MaisTodo: Decodable, Identifiable {
-  enum Confirmation: String, Decodable {
+struct MaisTodo: Decodable, Identifiable, Equatable {
+  enum Confirmation: String, Decodable, Equatable {
     case text
     case askUser = "ask_user"
   }
@@ -21,127 +21,42 @@ private struct TodoList: Decodable {
   let tasks: [MaisTodo]
 }
 
-struct TodoView: View {
-  let client: HubClient
-  let active: Bool
-  let expire: () -> Void
+@MainActor
+final class TodoStore: ObservableObject {
+  @Published private(set) var tasks: [MaisTodo] = []
+  @Published private(set) var loaded = false
+  @Published private(set) var error: String?
+  @Published var submitted: [String: Double] = [:]
 
-  @State private var tasks: [MaisTodo] = []
-  @State private var loaded = false
-  @State private var error: String?
-  @State private var selected: MaisTodo?
-  @State private var submitted: [String: Double] = [:]
+  private let client: HubClient
+  private let expire: () -> Void
 
-  var body: some View {
-    ScrollView {
-      LazyVStack(alignment: .leading, spacing: 16) {
-        HStack(alignment: .bottom) {
-          Text("待办").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-          Spacer()
-          if !tasks.isEmpty {
-            MaisStatus(title: "\(tasks.count) 项待确认", color: MaisTheme.cyan)
-          }
-        }
-        .padding(.bottom, 3)
-
-        if let error {
-          VStack(alignment: .leading, spacing: 8) {
-            Text(error).foregroundStyle(MaisTheme.muted)
-            Button("重试") { Task { await load() } }
-          }
-          .font(.callout)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(16)
-          .maisPanel()
-        } else if tasks.isEmpty {
-          VStack(spacing: 12) {
-            if loaded {
-              Image(systemName: "checkmark.circle")
-                .font(.title)
-                .foregroundStyle(MaisTheme.lavender)
-                .accessibilityHidden(true)
-              Text("暂无待确认事项").font(.callout).foregroundStyle(MaisTheme.muted)
-            } else {
-              ProgressView()
-            }
-          }
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 40)
-        }
-
-        ForEach(tasks) { task in
-          Button {
-            selected = task
-          } label: {
-            taskCard(task)
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .frame(maxWidth: 560)
-      .padding(20)
-      .frame(maxWidth: .infinity)
-    }
-    .background(MaisTheme.canvas)
-    .refreshable { await load() }
-    .task(id: active && selected == nil) {
-      var delaySeconds = 20
-      while active && selected == nil && !Task.isCancelled {
-        let ok = await load()
-        delaySeconds = ok ? 20 : min(delaySeconds * 2, 60)
-        try? await Task.sleep(for: .seconds(delaySeconds))
-      }
-    }
-    .sheet(item: $selected, onDismiss: { Task { await load() } }) { task in
-      TodoDrawer(task: task, client: client, alreadySubmitted: submitted[task.id] == task.updatedAt, expire: expire) {
-        submitted[task.id] = task.updatedAt
-        selected = nil
-      }
-      .presentationDragIndicator(.visible)
-    }
+  init(client: HubClient, expire: @escaping () -> Void) {
+    self.client = client
+    self.expire = expire
   }
 
-  private func taskCard(_ task: MaisTodo) -> some View {
-    VStack(alignment: .leading, spacing: 12) {
-      HStack(spacing: 10) {
-        Image(systemName: task.symbol)
-          .font(.subheadline.weight(.medium))
-          .foregroundStyle(MaisTheme.lavender)
-          .frame(width: 36, height: 36)
-          .background(MaisTheme.accent.opacity(0.22), in: RoundedRectangle(cornerRadius: 10))
-          .accessibilityHidden(true)
-        MaisStatus(title: submitted[task.id] == task.updatedAt ? "等待 Bot 更新" : task.actionLabel, color: MaisTheme.lavender)
-        Spacer(minLength: 0)
-        Image(systemName: "chevron.up")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(MaisTheme.muted)
-          .accessibilityHidden(true)
-      }
-      Text(task.title)
-        .font(.headline)
-        .multilineTextAlignment(.leading)
-        .foregroundStyle(MaisTheme.ink)
-      if !task.details.isEmpty {
-        Text(task.details).font(.subheadline).foregroundStyle(MaisTheme.muted)
-          .multilineTextAlignment(.leading).lineLimit(3)
-      }
+  func markSubmitted(_ task: MaisTodo) {
+    submitted[task.id] = task.updatedAt
+  }
+
+  func poll(active: Bool, paused: Bool) async {
+    guard active && !paused else { return }
+    var delaySeconds = 20
+    while active && !paused && !Task.isCancelled {
+      let ok = await load()
+      delaySeconds = ok ? 20 : min(delaySeconds * 2, 60)
+      try? await Task.sleep(for: .seconds(delaySeconds))
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(16)
-    .maisPanel(fill: MaisTheme.card)
-    .contentShape(Rectangle())
   }
 
   @discardableResult
-  private func load() async -> Bool {
+  func load() async -> Bool {
     do {
       let response: TodoList = try await client.json("mais-bot/todos")
       try Task.checkCancellation()
       tasks = response.tasks
       submitted = submitted.filter { id, version in tasks.contains { $0.id == id && $0.updatedAt == version } }
-      if let selected, !tasks.contains(where: { $0.id == selected.id }) {
-        self.selected = nil
-      }
       loaded = true
       error = nil
       return true
@@ -152,6 +67,267 @@ struct TodoView: View {
       else { self.error = error.localizedDescription }
       return false
     }
+  }
+}
+
+struct TodoView: View {
+  private enum TodoFilter: CaseIterable {
+    case all
+    case choices
+    case text
+
+    var title: String {
+      switch self {
+      case .all: "全部"
+      case .choices: "选择选项"
+      case .text: "文字确认"
+      }
+    }
+  }
+
+  @ObservedObject var store: TodoStore
+  let client: HubClient
+  let active: Bool
+  let expire: () -> Void
+
+  @State private var filter: TodoFilter = .all
+  @State private var selected: MaisTodo?
+
+  private var filteredTasks: [MaisTodo] {
+    switch filter {
+    case .all: store.tasks
+    case .choices: store.tasks.filter { $0.confirmation == .askUser }
+    case .text: store.tasks.filter { $0.confirmation == .text }
+    }
+  }
+
+  private func count(for filter: TodoFilter) -> Int {
+    switch filter {
+    case .all: store.tasks.count
+    case .choices: store.tasks.filter { $0.confirmation == .askUser }.count
+    case .text: store.tasks.filter { $0.confirmation == .text }.count
+    }
+  }
+
+  var body: some View {
+    let items = filteredTasks
+    ScrollView {
+      VStack(alignment: .leading, spacing: 0) {
+        header
+          .padding(.horizontal, 18)
+          .padding(.top, 18)
+          .padding(.bottom, 14)
+
+        filterBar
+          .padding(.bottom, 16)
+
+        if let error = store.error {
+          HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+              .foregroundStyle(MaisTheme.amber)
+            Text(error)
+              .font(.system(size: 13.5))
+              .foregroundStyle(MaisTheme.ink2)
+            Spacer(minLength: 8)
+            Button("重试") { Task { await store.load() } }
+              .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
+          }
+          .padding(14)
+          .maisCard(radius: 14)
+          .padding(.horizontal, 18)
+          .padding(.bottom, 12)
+        } else if store.tasks.isEmpty {
+          emptyState(title: "暂无待确认事项", subtitle: "需要你决定或回复的事项会汇总在这里")
+        } else {
+          HStack(spacing: 7) {
+            Circle()
+              .fill(MaisTheme.lavender)
+              .frame(width: 6, height: 6)
+            Text("需要确认")
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundStyle(MaisTheme.ink2)
+            Text("\(items.count)")
+              .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+              .foregroundStyle(MaisTheme.ink3)
+            Spacer()
+          }
+          .padding(.horizontal, 18)
+          .padding(.bottom, 6)
+
+          if items.isEmpty {
+            emptyState(title: "此筛选下暂无待办", subtitle: "切换到「全部」查看其他待确认事项")
+          } else {
+            VStack(alignment: .leading, spacing: 0) {
+              ForEach(Array(items.enumerated()), id: \.element.id) { index, task in
+                if index > 0 {
+                  MaisHairline().padding(.leading, 64)
+                }
+                Button {
+                  selected = task
+                } label: {
+                  taskRow(task)
+                }
+                .buttonStyle(TodoRowPressStyle())
+              }
+            }
+          }
+        }
+      }
+      .frame(maxWidth: 580)
+      .padding(.bottom, 100)
+      .frame(maxWidth: .infinity)
+    }
+    .background(MaisTheme.canvas)
+    .refreshable { await store.load() }
+    .onChange(of: store.tasks) { updated in
+      if let current = selected, !updated.contains(where: { $0.id == current.id }) {
+        selected = nil
+      }
+    }
+    .sheet(item: $selected, onDismiss: { Task { await store.load() } }) { task in
+      TodoDrawer(
+        task: task,
+        client: client,
+        alreadySubmitted: store.submitted[task.id] == task.updatedAt,
+        expire: expire
+      ) {
+        store.markSubmitted(task)
+        selected = nil
+      }
+      .presentationDragIndicator(.visible)
+    }
+  }
+
+  private var header: some View {
+    HStack(alignment: .center, spacing: 10) {
+      Text("待办")
+        .font(.system(size: 28, weight: .bold))
+        .tracking(-0.5)
+        .foregroundStyle(MaisTheme.ink)
+        .accessibilityAddTraits(.isHeader)
+      Spacer()
+      if !store.tasks.isEmpty {
+        MaisPill(
+          title: "\(store.tasks.count) 项待确认",
+          color: MaisTheme.lavender,
+          tint: MaisTheme.accentTint
+        )
+      }
+    }
+  }
+
+  private var filterBar: some View {
+    ScrollView(.horizontal, showsIndicators: false) {
+      HStack(spacing: 8) {
+        ForEach(TodoFilter.allCases, id: \.self) { option in
+          MaisFilterChip(
+            title: option.title,
+            count: option == .all && store.tasks.isEmpty ? nil : count(for: option),
+            selected: filter == option
+          ) {
+            filter = option
+          }
+        }
+      }
+      .padding(.horizontal, 18)
+    }
+  }
+
+  @ViewBuilder
+  private func emptyState(title: String, subtitle: String) -> some View {
+    VStack(spacing: 12) {
+      if store.loaded {
+        MaisIconTile(
+          size: 48,
+          radius: 14,
+          symbol: "checkmark.circle",
+          tint: MaisTheme.lavender,
+          fill: MaisTheme.accentTint
+        )
+        Text(title)
+          .font(.system(size: 16, weight: .semibold))
+          .foregroundStyle(MaisTheme.ink)
+        Text(subtitle)
+          .font(.system(size: 13.5))
+          .foregroundStyle(MaisTheme.ink3)
+          .multilineTextAlignment(.center)
+      } else {
+        ProgressView().tint(MaisTheme.lavender)
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .padding(.vertical, 64)
+    .padding(.horizontal, 24)
+  }
+
+  private func taskRow(_ task: MaisTodo) -> some View {
+    let isSubmitted = store.submitted[task.id] == task.updatedAt
+    let tint = isSubmitted ? MaisTheme.cyan : (task.confirmation == .askUser ? MaisTheme.lavender : MaisTheme.ink2)
+    let tileFill = isSubmitted ? MaisTheme.cyanTint : MaisTheme.accentTint
+    let tileTint = isSubmitted ? MaisTheme.cyan : MaisTheme.lavender
+
+    return HStack(alignment: .top, spacing: 12) {
+      MaisIconTile(
+        size: 36,
+        radius: 10,
+        symbol: isSubmitted ? "clock" : task.symbol,
+        tint: tileTint,
+        fill: tileFill
+      )
+      .padding(.top, 2)
+
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          Text(task.title)
+            .font(.system(size: 15.5, weight: .semibold))
+            .foregroundStyle(MaisTheme.ink)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          Text(MaisRelativeTime.string(fromMs: task.updatedAt))
+            .font(.system(size: 12).monospacedDigit())
+            .foregroundStyle(MaisTheme.ink3)
+        }
+
+        if !task.details.isEmpty {
+          Text(task.details)
+            .font(.system(size: 13.5))
+            .foregroundStyle(MaisTheme.ink2)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+        }
+
+        HStack(spacing: 5) {
+          Text(isSubmitted ? "等待 Bot 更新" : task.actionLabel)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(tint)
+          if task.confirmation == .askUser && !isSubmitted {
+            Text("·")
+              .foregroundStyle(MaisTheme.ink3)
+            Text("点击选择")
+              .font(.system(size: 12))
+              .foregroundStyle(MaisTheme.ink3)
+          }
+        }
+        .padding(.top, 1)
+      }
+
+      Image(systemName: "chevron.right")
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(MaisTheme.ink3)
+        .padding(.top, 14)
+        .accessibilityHidden(true)
+    }
+    .padding(.horizontal, 18)
+    .padding(.vertical, 13)
+    .contentShape(Rectangle())
+  }
+}
+
+private struct TodoRowPressStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .background(configuration.isPressed ? Color.white.opacity(0.04) : Color.clear)
+      .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
   }
 }
 
@@ -175,23 +351,69 @@ private struct TodoDrawer: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
         HStack {
-          MaisStatus(title: task.actionLabel, color: MaisTheme.lavender)
+          MaisPill(
+            title: alreadySubmitted ? "已送出" : task.actionLabel,
+            color: alreadySubmitted ? MaisTheme.cyan : MaisTheme.lavender,
+            tint: alreadySubmitted ? MaisTheme.cyanTint : MaisTheme.accentTint,
+            icon: task.symbol
+          )
           Spacer()
           Button {
             dismiss()
           } label: {
-            Image(systemName: "xmark").frame(width: 44, height: 44).maisGlassCapsule()
+            MaisGlassCircle(size: 36) {
+              Image(systemName: "xmark")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(MaisTheme.ink2)
+            }
           }
           .buttonStyle(.plain)
           .accessibilityLabel("关闭待办")
         }
-        Text(task.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-        if !task.details.isEmpty {
-          Text(task.details).font(.subheadline).foregroundStyle(MaisTheme.muted).textSelection(.enabled)
+
+        VStack(alignment: .leading, spacing: 8) {
+          Text(task.title)
+            .font(.system(size: 22, weight: .bold))
+            .tracking(-0.3)
+            .foregroundStyle(MaisTheme.ink)
+            .accessibilityAddTraits(.isHeader)
+          if !task.details.isEmpty {
+            Text(task.details)
+              .font(.system(size: 14.5))
+              .lineSpacing(3)
+              .foregroundStyle(MaisTheme.ink2)
+              .textSelection(.enabled)
+          }
+          Text("更新于 \(MaisRelativeTime.string(fromMs: task.updatedAt))")
+            .font(.system(size: 12.5).monospacedDigit())
+            .foregroundStyle(MaisTheme.ink3)
         }
-        if let error { Text(error).font(.footnote).foregroundStyle(MaisTheme.error) }
+
+        MaisHairline()
+
+        if let error {
+          HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+              .foregroundStyle(MaisTheme.error)
+            Text(error)
+              .font(.system(size: 13))
+              .foregroundStyle(MaisTheme.error)
+          }
+          .padding(12)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(MaisTheme.errorTint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+
         if alreadySubmitted {
-          MaisStatus(title: "回复已送出，等待 Mais Bot 更新", color: MaisTheme.cyan)
+          HStack(spacing: 10) {
+            MaisDotMatrix(size: 13, color: MaisTheme.cyan, active: true)
+            Text("回复已送出，等待 Mais Bot 更新")
+              .font(.system(size: 14, weight: .medium))
+              .foregroundStyle(MaisTheme.cyan)
+          }
+          .padding(14)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .maisCard(radius: 14)
         } else if task.confirmation == .askUser {
           if let question {
             QuestionCard(question: question, disabled: sending) { answers in
@@ -205,37 +427,46 @@ private struct TodoDrawer: View {
                 Task { await respond(to: question, answers: nil) }
               }
             } label: {
-              Text("跳过").frame(maxWidth: .infinity, minHeight: 44)
+              Text("跳过")
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(MaisButtonStyle(kind: .secondary, size: .large, fill: true))
             .disabled(sending || (question.state == "open" && question.eventId == question.callId))
             if question.state == "continued" {
               Text("Bot 已结束等待。你可以补答，也可以稍后处理这条待办。")
-                .font(.footnote).foregroundStyle(MaisTheme.muted)
+                .font(.system(size: 12.5))
+                .foregroundStyle(MaisTheme.ink3)
             }
           } else if loading {
-            ProgressView("正在准备选项…").frame(maxWidth: .infinity)
+            HStack(spacing: 10) {
+              MaisDotMatrix(size: 13, color: MaisTheme.lavender, active: true)
+              Text("正在准备选项…")
+                .font(.system(size: 14))
+                .foregroundStyle(MaisTheme.ink2)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 28)
           } else {
-            Button("重新读取选项") { reloadChoices += 1 }.buttonStyle(.bordered)
+            Button("重新读取选项") { reloadChoices += 1 }
+              .buttonStyle(MaisButtonStyle(kind: .secondary, size: .regular, fill: true))
           }
         } else {
-          TextField("输入你的回复", text: $reply, axis: .vertical)
-            .lineLimit(2...5)
+          TextField("输入你的回复…", text: $reply, prompt: Text("输入你的回复…").foregroundColor(MaisTheme.ink3), axis: .vertical)
+            .font(.system(size: 15))
+            .foregroundStyle(MaisTheme.ink)
+            .lineLimit(3...6)
             .padding(14)
-            .maisPanel()
+            .maisCard(radius: 16, fill: MaisTheme.composerCard)
             .disabled(sending)
           Button {
             Task { await sendReply() }
           } label: {
             Text(sending ? "正在发送…" : "发送回复")
-              .font(.subheadline.weight(.semibold))
-              .frame(maxWidth: .infinity, minHeight: 48)
           }
-          .buttonStyle(MaisPrimaryButtonStyle())
+          .buttonStyle(MaisButtonStyle(kind: .primary, size: .large, fill: true))
           .disabled(sending || reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
       }
-      .padding(22)
+      .padding(20)
     }
     .background(MaisTheme.canvas.ignoresSafeArea())
     .presentationBackground(MaisTheme.canvas)

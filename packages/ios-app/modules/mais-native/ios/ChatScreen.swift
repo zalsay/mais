@@ -27,9 +27,11 @@ struct ChatScreen: View {
   private let collapsesHeader: Bool
   private let client: HubClient
   private let expire: () -> Void
+  private let nodeInfo: HubNode?
   private let nodeSession: NodeSession?
   private let onMembershipChanged: ((Bool) -> Void)?
   private let onRemovedFromRecent: (() -> Void)?
+  @Environment(\.dismiss) private var dismiss
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @StateObject private var chat: ChatStore
   @State private var followsLatest = true
@@ -61,9 +63,11 @@ struct ChatScreen: View {
     self.expire = expire
     self.onMembershipChanged = onMembershipChanged
     self.onRemovedFromRecent = onRemovedFromRecent
-    if case .node(_, let session) = target {
+    if case .node(let node, let session) = target {
+      nodeInfo = node
       nodeSession = session
     } else {
+      nodeInfo = nil
       nodeSession = nil
     }
     if #available(iOS 18, *), case .bot = target {
@@ -75,48 +79,51 @@ struct ChatScreen: View {
     _chat = StateObject(wrappedValue: ChatStore(client: client, target: target, expire: expire))
   }
 
+  private var contextLabel: String {
+    nodeInfo?.displayName ?? "Mais 主 Bot"
+  }
+
+  private var connectionTitle: String {
+    if chat.connected { return chat.running ? "生成中" : "在线" }
+    return chat.connecting ? "连接中" : "未连接"
+  }
+
+  private var connectionColor: Color {
+    if chat.connected { return chat.running ? MaisTheme.cyan : MaisTheme.green }
+    return MaisTheme.ink3
+  }
+
   var body: some View {
     VStack(spacing: 0) {
-      if collapsesHeader {
-        Color.clear.frame(height: headerCollapsed ? 0 : 48)
-          .accessibilityHidden(true)
+      if nodeSession != nil {
+        Color.clear.frame(height: 50).accessibilityHidden(true)
+      } else if collapsesHeader {
+        Color.clear.frame(height: headerCollapsed ? 0 : 48).accessibilityHidden(true)
+      } else {
+        Color.clear.frame(height: 48).accessibilityHidden(true)
       }
+
       if let notice = chat.notice {
-        HStack(alignment: .firstTextBaseline) {
-          Text(notice).font(.footnote)
-          Spacer()
-          if !chat.connected && !chat.connecting && !chat.unassigned {
-            Button("重试", action: chat.retry).font(.footnote.weight(.semibold))
-          }
-        }
-        .padding(12)
-        .maisPanel()
+        noticeBanner(
+          text: notice,
+          isError: true,
+          actionTitle: (!chat.connected && !chat.connecting && !chat.unassigned) ? "重试" : nil,
+          action: { chat.retry() }
+        )
         .padding(.horizontal, 16)
-        .padding(.top, 8)
+        .padding(.top, 6)
       }
+
       if let notice = actionNotice {
-        HStack(alignment: .center, spacing: 8) {
-          Text(notice.text)
-            .font(.footnote)
-            .foregroundStyle(notice.isError ? MaisTheme.error : MaisTheme.green)
-          Spacer()
-          Button {
-            actionNotice = nil
-          } label: {
-            Image(systemName: "xmark")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(MaisTheme.muted)
-              .padding(4)
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("关闭提示")
-        }
-        .padding(12)
-        .maisPanel()
+        noticeBanner(text: notice.text, isError: notice.isError, dismissAction: {
+          actionNotice = nil
+        })
         .padding(.horizontal, 16)
-        .padding(.top, 8)
+        .padding(.top, 6)
       }
+
       timeline
+
       if !chat.unassigned {
         ChatComposer(
           canSend: chat.canSend,
@@ -125,6 +132,9 @@ struct ChatScreen: View {
           stopping: chat.stopping,
           sending: chat.sending,
           supportsNonTextFiles: chat.supportsNonTextFiles,
+          contextLabel: contextLabel,
+          statusTitle: connectionTitle,
+          statusColor: connectionColor,
           focused: $composerFocused,
           onSend: { text, attachments in
             followsLatest = true
@@ -135,35 +145,37 @@ struct ChatScreen: View {
       }
     }
     .overlay(alignment: .top) {
-      if collapsesHeader {
-        chatHeader
+      if let nodeSession {
+        nodeTopBar(for: nodeSession)
+          .background(alignment: .top) {
+            MaisTopBarFade(color: MaisTheme.canvas, height: 74)
+          }
+      } else {
+        botTopBar
           .frame(height: 48)
-          .scaleEffect(headerCollapsed && !reduceMotion ? 0.45 : 1)
-          .offset(y: headerCollapsed && !reduceMotion ? -46 : 0)
-          .opacity(headerCollapsed ? 0 : 1)
-          .animation(reduceMotion ? nil : .smooth(duration: 0.5), value: headerCollapsed)
+          .background(alignment: .top) {
+            if !headerCollapsed {
+              MaisTopBarFade(color: MaisTheme.canvas, height: 68)
+            }
+          }
+          .scaleEffect(collapsesHeader && headerCollapsed && !reduceMotion ? 0.5 : 1)
+          .offset(y: collapsesHeader && headerCollapsed && !reduceMotion ? -44 : 0)
+          .opacity(collapsesHeader && headerCollapsed ? 0 : 1)
+          .animation(reduceMotion ? nil : .smooth(duration: 0.42), value: headerCollapsed)
           .allowsHitTesting(false)
-          .accessibilityHidden(headerCollapsed)
+          .accessibilityHidden(collapsesHeader && headerCollapsed)
       }
     }
-    .background(MaisTheme.canvas)
+    .background {
+      MaisTheme.canvas.ignoresSafeArea()
+      if nodeSession != nil {
+        PopGestureEnabler()
+      }
+    }
     .navigationTitle(title)
     .navigationBarTitleDisplayMode(.inline)
-    .maisNavigationBar()
-    .toolbar(collapsesHeader ? .hidden : .visible, for: .navigationBar)
+    .toolbar(.hidden, for: .navigationBar)
     .toolbar(.hidden, for: .tabBar)
-    .toolbar {
-      if !collapsesHeader {
-        ToolbarItem(placement: .principal) {
-          chatHeader
-        }
-        if let nodeSession {
-          ToolbarItem(placement: .navigationBarTrailing) {
-            sessionActionMenu(for: nodeSession)
-          }
-        }
-      }
-    }
     .task(id: nodeSession?.id) {
       guard let session = nodeSession else { return }
       do {
@@ -199,21 +211,110 @@ struct ChatScreen: View {
     }
   }
 
-  private var chatHeader: some View {
-    HStack(spacing: 9) {
-      MaisAgentMark(size: 32)
-      VStack(alignment: .leading, spacing: 2) {
+  private func nodeTopBar(for session: NodeSession) -> some View {
+    HStack(spacing: 10) {
+      Button {
+        dismiss()
+      } label: {
+        MaisGlassCircle(size: 36) {
+          Image(systemName: "chevron.left")
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(MaisTheme.ink)
+            .offset(x: -1)
+        }
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("返回")
+
+      VStack(spacing: 2) {
         Text(title)
-          .font(.subheadline.weight(.semibold))
+          .font(.system(size: 16, weight: .semibold))
+          .foregroundStyle(MaisTheme.ink)
           .lineLimit(1)
         HStack(spacing: 5) {
-          Circle().fill(connectionColor).frame(width: 5, height: 5)
-          Text(connectionTitle).font(.caption2.weight(.medium))
+          if chat.connected && chat.running {
+            MaisDotMatrix(size: 10, color: MaisTheme.cyan, active: active && isSelected)
+            Text("生成中")
+              .foregroundStyle(MaisTheme.cyan)
+          } else {
+            Circle()
+              .fill(connectionColor)
+              .frame(width: 5, height: 5)
+            Text(nodeInfo.map { "\($0.displayName) · \(connectionTitle)" } ?? connectionTitle)
+              .foregroundStyle(MaisTheme.ink2)
+          }
         }
-        .foregroundStyle(connectionColor)
+        .font(.system(size: 11.5, weight: .medium))
+        .lineLimit(1)
+      }
+      .frame(maxWidth: .infinity)
+      .accessibilityElement(children: .combine)
+
+      sessionActionMenu(for: session)
+    }
+    .padding(.horizontal, 16)
+    .frame(height: 50)
+  }
+
+  private var botTopBar: some View {
+    HStack(spacing: 8) {
+      MaisAgentMark(size: 26)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(title)
+          .font(.system(size: 15.5, weight: .semibold))
+          .foregroundStyle(MaisTheme.ink)
+          .lineLimit(1)
+        HStack(spacing: 4.5) {
+          if chat.connected && chat.running {
+            MaisDotMatrix(size: 9, color: MaisTheme.cyan, active: active && isSelected)
+          } else {
+            Circle().fill(connectionColor).frame(width: 5, height: 5)
+          }
+          Text(connectionTitle)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(chat.connected && chat.running ? MaisTheme.cyan : MaisTheme.ink2)
+        }
       }
     }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 6)
     .accessibilityElement(children: .combine)
+  }
+
+  private func noticeBanner(
+    text: String,
+    isError: Bool,
+    actionTitle: String? = nil,
+    dismissAction: (() -> Void)? = nil,
+    action: (() -> Void)? = nil
+  ) -> some View {
+    HStack(alignment: .center, spacing: 8) {
+      Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+        .font(.system(size: 13.5))
+        .foregroundStyle(isError ? MaisTheme.error : MaisTheme.green)
+      Text(text)
+        .font(.system(size: 13))
+        .foregroundStyle(isError ? MaisTheme.error : MaisTheme.ink)
+        .lineLimit(2)
+      Spacer(minLength: 4)
+      if let actionTitle, let action {
+        Button(actionTitle, action: action)
+          .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
+      }
+      if let dismissAction {
+        Button(action: dismissAction) {
+          Image(systemName: "xmark")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(MaisTheme.ink3)
+            .padding(5)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("关闭提示")
+      }
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 9)
+    .maisCard(radius: 14)
   }
 
   private func sessionActionMenu(for session: NodeSession) -> some View {
@@ -237,17 +338,15 @@ struct ChatScreen: View {
         .disabled(menuActionBusy)
       }
     } label: {
-      Group {
+      MaisGlassCircle(size: 36) {
         if menuActionBusy {
-          ProgressView().tint(MaisTheme.lavender)
+          ProgressView().controlSize(.small).tint(MaisTheme.lavender)
         } else {
           Image(systemName: "line.3.horizontal")
-            .font(.system(size: 17, weight: .medium))
+            .font(.system(size: 15, weight: .medium))
             .foregroundStyle(MaisTheme.ink)
         }
       }
-      .frame(width: 34, height: 34)
-      .contentShape(Rectangle())
     }
     .accessibilityLabel("更多操作")
     .disabled(menuActionBusy)
@@ -301,16 +400,6 @@ struct ChatScreen: View {
     }
   }
 
-  private var connectionTitle: String {
-    if chat.connected { return chat.running ? "生成中" : "在线" }
-    return chat.connecting ? "连接中" : "未连接"
-  }
-
-  private var connectionColor: Color {
-    if chat.connected { return chat.running ? MaisTheme.cyan : MaisTheme.green }
-    return MaisTheme.muted
-  }
-
   private var timeline: some View {
     let messages = chat.visibleMessages
     let thinkingLabel = chat.thinkingLabel
@@ -325,7 +414,7 @@ struct ChatScreen: View {
     return ScrollViewReader { proxy in
       trackTimelineScroll(ScrollView {
         VStack(alignment: .leading, spacing: 0) {
-          VStack(alignment: .leading, spacing: 19) {
+          VStack(alignment: .leading, spacing: 20) {
             if chat.earliest != nil {
               Button {
                 let anchor = chat.messages.first?.rowID
@@ -337,23 +426,30 @@ struct ChatScreen: View {
                   }
                 }
               } label: {
-                if chat.loadingOlder { ProgressView() }
-                else { Label("加载更早消息", systemImage: "chevron.up").padding(.horizontal, 12).padding(.vertical, 7) }
+                if chat.loadingOlder {
+                  ProgressView().controlSize(.small).tint(MaisTheme.lavender)
+                    .padding(.horizontal, 14).padding(.vertical, 7)
+                } else {
+                  Label("加载更早消息", systemImage: "chevron.up")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(MaisTheme.ink2)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                }
               }
-              .maisSolidCapsule()
+              .maisSolidCapsule(fill: MaisTheme.subtle)
               .frame(maxWidth: .infinity)
-              .font(.footnote)
               .disabled(chat.loadingOlder)
             }
             if isEmpty && chat.connected {
-              VStack(spacing: 12) {
-                MaisAgentMark(size: 46)
+              VStack(spacing: 14) {
+                MaisAgentMark(size: 52)
                 Text("发送一条消息开始对话")
-                  .font(.callout)
-                  .foregroundStyle(MaisTheme.muted)
+                  .font(.system(size: 14.5))
+                  .foregroundStyle(MaisTheme.ink3)
               }
               .frame(maxWidth: .infinity)
-              .padding(.vertical, 32)
+              .padding(.vertical, 56)
             }
             ForEach(messages, id: \.rowID) { message in
               MessageBubble(message: message, unconfirmed: chat.isUnconfirmed(message.id), loadImage: chat.decodedImage)
@@ -364,8 +460,7 @@ struct ChatScreen: View {
                 .equatable()
             }
             if let label = thinkingLabel {
-              ThinkingPill(label: label, active: active && isSelected)
-                .padding(.leading, 36)
+              MaisThinkingRow(label: label, active: active && isSelected)
             }
             if let approval = chat.approval {
               approvalCard(approval)
@@ -377,7 +472,7 @@ struct ChatScreen: View {
               .id(question.id)
             }
           }
-          Color.clear.frame(height: 12).id("chat-bottom")
+          Color.clear.frame(height: 14).id("chat-bottom")
             .onAppear {
               if #unavailable(iOS 18) {
                 followsLatest = true
@@ -392,7 +487,7 @@ struct ChatScreen: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 18)
+        .padding(.top, 12)
       })
       .defaultScrollAnchorIfAvailable()
       .scrollDismissesKeyboard(.interactively)
@@ -412,42 +507,37 @@ struct ChatScreen: View {
       }
       .overlay {
         if isEmpty && !chat.connected && chat.notice == nil {
-          ProgressView("正在加载对话…")
-            .tint(MaisTheme.lavender)
-            .foregroundStyle(MaisTheme.muted)
-            .allowsHitTesting(false)
+          VStack(spacing: 12) {
+            MaisDotMatrix(size: 18, color: MaisTheme.lavender, active: active && isSelected)
+            Text("正在加载对话…")
+              .font(.system(size: 13.5))
+              .foregroundStyle(MaisTheme.ink3)
+          }
+          .allowsHitTesting(false)
         }
       }
       .overlay(alignment: .bottom) {
         if !isEmpty && !isNearBottom && !timelineIsScrolling {
-          let borderColor = MaisTheme.outline.opacity(0.8)
           Button {
             followsLatest = true
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
               proxy.scrollTo("chat-bottom", anchor: .bottom)
             }
           } label: {
-            Group {
+            MaisGlassCircle(size: 38) {
               if thinkingLabel != nil {
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || !active || !isSelected)) { context in
-                  ThinkingDots(elapsed: reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate,
-                               pulsesOpacity: false)
-                }
+                MaisDotMatrix(size: 12, color: MaisTheme.lavender, active: active && isSelected)
               } else {
                 Image(systemName: "arrow.down")
-                  .font(.system(size: 18, weight: .medium))
+                  .font(.system(size: 15, weight: .semibold))
+                  .foregroundStyle(MaisTheme.ink)
               }
             }
-            .foregroundStyle(borderColor)
-            .frame(width: 44, height: 44)
-            .background(MaisTheme.chrome, in: Circle())
-            .overlay { Circle().strokeBorder(borderColor) }
-            .contentShape(Circle())
           }
           .buttonStyle(.plain)
           .accessibilityLabel("跳到最新消息")
           .accessibilityValue(thinkingLabel ?? "")
-          .padding(.bottom, 8)
+          .padding(.bottom, 10)
         }
       }
     }
@@ -481,31 +571,128 @@ struct ChatScreen: View {
   }
 
   private func approvalCard(_ approval: Approval) -> some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Label("权限审批", systemImage: "lock.shield").font(.headline).foregroundStyle(MaisTheme.cyan)
-      Text(approval.toolName).font(.subheadline.monospaced())
-      if let reason = approval.reason { Text(reason).font(.callout) }
-      HStack {
-        Button(role: .destructive) {
-          Task { await chat.answer(approval, allow: false) }
-        } label: {
-          Text("拒绝").foregroundStyle(MaisTheme.error)
-            .padding(.horizontal, 13).frame(minHeight: 42).maisSolidCapsule()
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 8) {
+        Image(systemName: "lock.shield")
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(MaisTheme.lavender)
+        Text("权限审批")
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(MaisTheme.ink)
+        Spacer()
+        MaisPill(title: "需要确认", color: MaisTheme.amber, tint: MaisTheme.amberTint)
+      }
+
+      Text(approval.toolName)
+        .font(.system(size: 13.5, design: .monospaced))
+        .foregroundStyle(MaisTheme.ink)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MaisTheme.codeBlock, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+          RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(MaisTheme.line, lineWidth: 0.5)
         }
-        .buttonStyle(.plain)
+
+      if let reason = approval.reason, !reason.isEmpty {
+        Text(reason)
+          .font(.system(size: 14))
+          .foregroundStyle(MaisTheme.ink2)
+          .lineSpacing(2)
+      }
+
+      MaisHairline()
+
+      VStack(spacing: 8) {
         Button {
           Task { await chat.answer(approval, allow: true) }
         } label: {
-          Text("仅允许一次").font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 13).frame(minHeight: 42)
+          Label("仅允许一次", systemImage: "checkmark")
         }
-        .buttonStyle(MaisPrimaryButtonStyle())
+        .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .card, fill: true))
+
+        Button(role: .destructive) {
+          Task { await chat.answer(approval, allow: false) }
+        } label: {
+          Label("拒绝", systemImage: "xmark")
+        }
+        .buttonStyle(MaisButtonStyle(kind: .destructive, size: .card, fill: true))
       }
       .disabled(chat.responding || !chat.connected)
     }
-    .padding()
+    .padding(16)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .maisPanel()
+    .maisCard(radius: 18)
+  }
+}
+
+private struct PopGestureEnabler: UIViewControllerRepresentable {
+  func makeCoordinator() -> Coordinator { Coordinator() }
+
+  func makeUIViewController(context: Context) -> Controller {
+    let vc = Controller()
+    vc.coordinator = context.coordinator
+    return vc
+  }
+
+  func updateUIViewController(_ uiViewController: Controller, context: Context) {
+    uiViewController.coordinator = context.coordinator
+    uiViewController.attachIfNeeded()
+  }
+
+  static func dismantleUIViewController(_ uiViewController: Controller, coordinator: Coordinator) {
+    coordinator.restore()
+  }
+
+  final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+    weak var navigationController: UINavigationController?
+    private weak var originalDelegate: UIGestureRecognizerDelegate?
+    private var attached = false
+
+    func attach(to navigationController: UINavigationController?) {
+      guard let nav = navigationController, let gesture = nav.interactivePopGestureRecognizer else { return }
+      if self.navigationController === nav && attached {
+        gesture.isEnabled = true
+        return
+      }
+      self.navigationController = nav
+      originalDelegate = gesture.delegate
+      gesture.delegate = self
+      gesture.isEnabled = true
+      attached = true
+    }
+
+    func restore() {
+      guard attached, let gesture = navigationController?.interactivePopGestureRecognizer else { return }
+      if gesture.delegate === self {
+        gesture.delegate = originalDelegate
+      }
+      attached = false
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+      guard let nav = navigationController else { return false }
+      return nav.viewControllers.count > 1
+    }
+  }
+
+  final class Controller: UIViewController {
+    weak var coordinator: Coordinator?
+
+    override func viewWillAppear(_ animated: Bool) {
+      super.viewWillAppear(animated)
+      attachIfNeeded()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+      super.viewDidAppear(animated)
+      attachIfNeeded()
+    }
+
+    func attachIfNeeded() {
+      coordinator?.attach(to: navigationController)
+    }
   }
 }
 
@@ -516,6 +703,9 @@ private struct ChatComposer: View {
   let stopping: Bool
   let sending: Bool
   let supportsNonTextFiles: Bool
+  let contextLabel: String
+  let statusTitle: String
+  let statusColor: Color
   let focused: FocusState<Bool>.Binding
   let onSend: (String, [DraftAttachment]) async -> Bool
   let onStop: () async -> Void
@@ -534,101 +724,185 @@ private struct ChatComposer: View {
 
   var body: some View {
     let showsStop = canStop || running || stopping
-    VStack(alignment: .leading, spacing: 8) {
-      if let attachmentError {
-        Text(attachmentError).font(.footnote).foregroundStyle(MaisTheme.error)
-      }
-      if !draftAttachments.isEmpty {
-        ScrollView(.horizontal) {
-          HStack(spacing: 8) {
-            ForEach(draftAttachments) { attachment in
-              HStack(spacing: 7) {
-                if let preview = attachment.thumbnail {
-                  Image(uiImage: preview).resizable().scaledToFill()
-                    .frame(width: 25, height: 25).clipShape(RoundedRectangle(cornerRadius: 5))
-                } else {
-                  Image(systemName: "doc").foregroundStyle(MaisTheme.lavender)
-                }
-                Text(attachment.name).lineLimit(1).frame(maxWidth: 135)
-                Button {
-                  draftAttachments.removeAll { $0.id == attachment.id }
-                  attachmentError = nil
-                } label: {
-                  Image(systemName: "xmark.circle.fill").padding(5)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("移除\(attachment.name)")
-                .disabled(sending)
-              }
-              .font(.caption)
-              .padding(6)
-              .maisPanel(radius: 10)
-            }
-          }
-        }
-        .scrollIndicators(.hidden)
-      }
-      HStack(alignment: .bottom, spacing: 6) {
-        Menu {
-          Button("照片图库", systemImage: "photo") {
-            focused.wrappedValue = false
-            photoPickerVisible = true
-          }
-          Button("浏览文件", systemImage: "folder") {
-            focused.wrappedValue = false
-            filePickerVisible = true
-          }
-        } label: {
-          if importingPhoto { ProgressView().frame(width: 44, height: 44) }
-          else {
-            Image(systemName: "plus.circle")
-              .font(.system(size: 22))
-              .foregroundStyle(MaisTheme.muted)
-              .frame(width: 44, height: 44)
-          }
-        }
-        .accessibilityLabel("添加图片或文件")
-        .disabled(sending || importingPhoto)
+    let folded = focused.wrappedValue
+    let outerShape = RoundedRectangle(cornerRadius: 26, style: .continuous)
+    let innerShape = RoundedRectangle(cornerRadius: 21, style: .continuous)
 
-        TextField("输入消息", text: $draft, prompt: Text("输入消息").foregroundColor(MaisTheme.muted), axis: .vertical)
-          .focused(focused)
-          .font(.subheadline)
-          .lineLimit(1...5)
-          .padding(.vertical, 12)
-          .frame(minHeight: 44)
-        Button {
-          attachmentError = nil
-          if showsStop {
-            Task { await onStop() }
-          } else {
-            let textToSend = draft
-            let attachmentsToSend = draftAttachments
-            guard canSend, hasDraft else { return }
-            draft = ""
-            draftAttachments = []
-            Task {
-              let accepted = await onSend(textToSend, attachmentsToSend)
-              if !accepted {
-                draft = draft.isEmpty ? textToSend : textToSend + "\n" + draft
-                draftAttachments = attachmentsToSend + draftAttachments
+    VStack(alignment: .leading, spacing: 6) {
+      if let attachmentError {
+        Text(attachmentError)
+          .font(.system(size: 12.5))
+          .foregroundStyle(MaisTheme.error)
+          .padding(.horizontal, 12)
+      }
+
+      VStack(spacing: 0) {
+        // Inner lifted editor card (Kettu ComposerTray silhouette)
+        VStack(alignment: .leading, spacing: 6) {
+          if !draftAttachments.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+              HStack(spacing: 8) {
+                ForEach(draftAttachments) { attachment in
+                  HStack(spacing: 6) {
+                    if let preview = attachment.thumbnail {
+                      Image(uiImage: preview).resizable().scaledToFill()
+                        .frame(width: 24, height: 24).clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else {
+                      Image(systemName: "doc")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MaisTheme.lavender)
+                    }
+                    Text(attachment.name)
+                      .font(.system(size: 12))
+                      .foregroundStyle(MaisTheme.ink)
+                      .lineLimit(1)
+                      .frame(maxWidth: 130)
+                    Button {
+                      draftAttachments.removeAll { $0.id == attachment.id }
+                      attachmentError = nil
+                    } label: {
+                      Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(MaisTheme.ink3)
+                        .padding(3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("移除\(attachment.name)")
+                    .disabled(sending)
+                  }
+                  .padding(.horizontal, 8)
+                  .padding(.vertical, 5)
+                  .background(MaisTheme.subtle, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
               }
+              .padding(.horizontal, 4)
             }
           }
-        } label: {
-          Image(systemName: showsStop ? (stopping ? "hourglass" : "stop.fill") : "arrow.up")
-            .font(.system(size: 17, weight: .semibold))
-            .frame(width: 44, height: 44)
+
+          TextField("输入消息…", text: $draft, prompt: Text("输入消息…").foregroundColor(MaisTheme.ink3), axis: .vertical)
+            .focused(focused)
+            .font(.system(size: 15.5))
+            .foregroundStyle(MaisTheme.ink)
+            .lineLimit(1...5)
+            .padding(.horizontal, 6)
+            .padding(.top, 4)
+            .frame(minHeight: 34, alignment: .top)
+
+          HStack(spacing: 8) {
+            Menu {
+              Button("照片图库", systemImage: "photo") {
+                focused.wrappedValue = false
+                photoPickerVisible = true
+              }
+              Button("浏览文件", systemImage: "folder") {
+                focused.wrappedValue = false
+                filePickerVisible = true
+              }
+            } label: {
+              Group {
+                if importingPhoto {
+                  ProgressView().controlSize(.small).tint(MaisTheme.lavender)
+                } else {
+                  Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(MaisTheme.ink2)
+                }
+              }
+              .frame(width: 34, height: 34)
+              .background(MaisTheme.subtle, in: Circle())
+              .overlay {
+                Circle().strokeBorder(MaisTheme.line, lineWidth: 0.5)
+              }
+              .contentShape(Circle())
+            }
+            .accessibilityLabel("添加图片或文件")
+            .disabled(sending || importingPhoto)
+
+            Spacer(minLength: 8)
+
+            let sendEnabled = !showsStop && canSend && hasDraft && !importingPhoto
+            Button {
+              attachmentError = nil
+              if showsStop {
+                Task { await onStop() }
+              } else {
+                let textToSend = draft
+                let attachmentsToSend = draftAttachments
+                guard canSend, hasDraft else { return }
+                draft = ""
+                draftAttachments = []
+                Task {
+                  let accepted = await onSend(textToSend, attachmentsToSend)
+                  if !accepted {
+                    draft = draft.isEmpty ? textToSend : textToSend + "\n" + draft
+                    draftAttachments = attachmentsToSend + draftAttachments
+                  }
+                }
+              }
+            } label: {
+              Image(systemName: showsStop ? (stopping ? "hourglass" : "stop.fill") : "arrow.up")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(showsStop ? MaisTheme.error : (sendEnabled ? .white : MaisTheme.ink3))
+                .frame(width: 34, height: 34)
+                .background {
+                  if showsStop {
+                    Circle().fill(MaisTheme.errorTint)
+                      .overlay { Circle().strokeBorder(MaisTheme.error.opacity(0.28), lineWidth: 0.5) }
+                  } else if sendEnabled {
+                    Circle().fill(MaisTheme.glass)
+                  } else {
+                    Circle().fill(MaisTheme.subtle)
+                  }
+                }
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(showsStop ? (stopping ? "正在停止" : "停止生成") : "发送")
+            .disabled(showsStop ? !canStop : !sendEnabled)
+          }
         }
-        .buttonStyle(MaisPrimaryButtonStyle())
-        .accessibilityLabel(showsStop ? (stopping ? "正在停止" : "停止生成") : "发送")
-        .disabled(showsStop ? !canStop : !canSend || !hasDraft || importingPhoto)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background {
+          innerShape.fill(MaisTheme.composerCard)
+            .shadow(color: Color.black.opacity(0.2), radius: 6, y: 2)
+        }
+        .overlay {
+          innerShape.strokeBorder(MaisTheme.line, lineWidth: 0.5).allowsHitTesting(false)
+        }
+        .padding([.horizontal, .top], 5)
+
+        if !folded {
+          HStack(spacing: 6) {
+            Circle()
+              .fill(statusColor)
+              .frame(width: 5, height: 5)
+            Text(contextLabel)
+              .font(.system(size: 12, weight: .medium))
+              .foregroundStyle(MaisTheme.ink2)
+              .lineLimit(1)
+            Text("·")
+              .foregroundStyle(MaisTheme.ink3)
+            Text(statusTitle)
+              .font(.system(size: 12))
+              .foregroundStyle(MaisTheme.ink3)
+            Spacer(minLength: 0)
+          }
+          .padding(.horizontal, 16)
+          .frame(height: 30)
+          .transition(.opacity)
+        }
       }
-      .padding(5)
-      .maisGlassCapsule()
+      .padding(.bottom, folded ? 5 : 0)
+      .background(MaisTheme.tray, in: outerShape)
+      .overlay {
+        outerShape.strokeBorder(MaisTheme.lineStrong, lineWidth: 0.5).allowsHitTesting(false)
+      }
+      .animation(.easeOut(duration: 0.18), value: folded)
     }
-    .padding(.horizontal, 16)
-    .padding(.top, 5)
-    .padding(.bottom, 5)
+    .padding(.horizontal, 10)
+    .padding(.top, 4)
+    .padding(.bottom, 6)
     .photosPicker(isPresented: $photoPickerVisible, selection: $selectedPhoto, matching: .images)
     .onChange(of: selectedPhoto) { item in
       guard let item else { return }
@@ -715,6 +989,7 @@ private struct MessageBubble: View, Equatable {
   var streaming = false
   var unconfirmed = false
   let loadImage: (MessageAttachment, Int) async throws -> UIImage
+  @State private var copied = false
 
   static func == (lhs: MessageBubble, rhs: MessageBubble) -> Bool {
     lhs.message == rhs.message && lhs.streaming == rhs.streaming && lhs.unconfirmed == rhs.unconfirmed
@@ -722,97 +997,213 @@ private struct MessageBubble: View, Equatable {
 
   var body: some View {
     let own = message.role == "user"
-    let shape = UnevenRoundedRectangle(
-      topLeadingRadius: own ? 15 : 4, bottomLeadingRadius: 15,
-      bottomTrailingRadius: 15, topTrailingRadius: own ? 4 : 15
-    )
-    HStack(alignment: .top, spacing: 8) {
-      if own { Spacer(minLength: 54) }
-      else { MaisAgentMark(size: 28).padding(.top, 2) }
-      VStack(alignment: own ? .trailing : .leading, spacing: 6) {
-        messageContent(own: own)
-          .font(.subheadline)
-          .lineSpacing(3)
-          .foregroundStyle(own ? MaisTheme.onLavender : MaisTheme.ink)
-          .textSelection(.enabled)
-          .padding(.horizontal, 13)
-          .padding(.vertical, 11)
-          .background(own ? MaisTheme.lavender : MaisTheme.card, in: shape)
-          .overlay {
-            if !own { shape.strokeBorder(MaisTheme.outline.opacity(0.62)).allowsHitTesting(false) }
-          }
-          .contextMenu {
-            Button {
-              UIPasteboard.general.string = message.text
-            } label: {
-              Label("复制消息", systemImage: "doc.on.doc")
-            }
-          }
-        if !streaming { metadata(own: own) }
-      }
-      .layoutPriority(1)
-      if !own { Spacer(minLength: 15) }
+    if own {
+      userBubble
+    } else {
+      assistantEntry
     }
   }
 
-  @ViewBuilder
-  private func metadata(own: Bool) -> some View {
-    HStack(spacing: 10) {
-      if !own {
+  private var userBubble: some View {
+    let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+    return HStack(spacing: 0) {
+      Spacer(minLength: 52)
+      VStack(alignment: .trailing, spacing: 5) {
+        VStack(alignment: .leading, spacing: 8) {
+          attachmentViews
+          if !message.text.isEmpty {
+            Text(message.text)
+              .font(.system(size: 15.5))
+              .lineSpacing(3)
+              .foregroundStyle(MaisTheme.ink)
+              .textSelection(.enabled)
+          }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(MaisTheme.userBubble, in: shape)
+        .overlay {
+          shape.strokeBorder(MaisTheme.lavender.opacity(0.20), lineWidth: 0.5).allowsHitTesting(false)
+        }
+        .contextMenu {
+          Button {
+            UIPasteboard.general.string = message.text
+          } label: {
+            Label("复制消息", systemImage: "doc.on.doc")
+          }
+        }
+
+        if !streaming && (unconfirmed || message.time != nil) {
+          HStack(spacing: 8) {
+            if unconfirmed {
+              Text("发送未确认").foregroundStyle(MaisTheme.error)
+            }
+            if let time = message.time {
+              Text(Date(timeIntervalSince1970: time / 1_000), style: .time).monospacedDigit()
+            }
+          }
+          .font(.system(size: 11.5))
+          .foregroundStyle(MaisTheme.ink3)
+          .padding(.horizontal, 4)
+        }
+      }
+    }
+  }
+
+  /// Kettu editorial full-width assistant reply directly on canvas (no outer box).
+  private var assistantEntry: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      attachmentViews
+      if !message.text.isEmpty {
+        ForEach(Array(MarkdownBlockCache.blocks(for: message.text).enumerated()), id: \.offset) { _, block in
+          if block.code {
+            CodeBlockView(code: block.text, language: block.language)
+          } else if let attributed = block.attributed {
+            Text(attributed)
+              .font(.system(size: 15.5))
+              .lineSpacing(4)
+              .foregroundStyle(MaisTheme.ink)
+              .textSelection(.enabled)
+          } else {
+            Text(block.text)
+              .font(.system(size: 15.5))
+              .lineSpacing(4)
+              .foregroundStyle(MaisTheme.ink)
+              .textSelection(.enabled)
+          }
+        }
+      }
+      if !streaming {
+        turnFooter
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .contextMenu {
+      if !message.text.isEmpty {
         Button {
-          UIPasteboard.general.string = message.text
+          copyText()
         } label: {
-          Image(systemName: "doc.on.doc").padding(.vertical, 3).padding(.trailing, 6)
+          Label("复制消息", systemImage: "doc.on.doc")
+        }
+      }
+    }
+  }
+
+  private var turnFooter: some View {
+    HStack(spacing: 12) {
+      if !message.text.isEmpty {
+        Button {
+          copyText()
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+              .font(.system(size: 11.5, weight: .medium))
+            if copied {
+              Text("已复制").font(.system(size: 11.5, weight: .medium))
+            }
+          }
+          .foregroundStyle(copied ? MaisTheme.green : MaisTheme.ink3)
+          .padding(.vertical, 3)
+          .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("复制消息")
       }
       if let time = message.time {
-        Text(Date(timeIntervalSince1970: time / 1_000), style: .time).monospacedDigit()
+        Text(Date(timeIntervalSince1970: time / 1_000), style: .time)
+          .font(.system(size: 11.5).monospacedDigit())
+          .foregroundStyle(MaisTheme.ink3)
       }
-      if unconfirmed { Text("发送未确认").foregroundStyle(MaisTheme.error) }
     }
-    .font(.caption2)
-    .foregroundStyle(MaisTheme.muted)
-    .padding(.horizontal, 3)
+    .padding(.top, 1)
+  }
+
+  private func copyText() {
+    UIPasteboard.general.string = message.text
+    copied = true
+    Task { @MainActor in
+      try? await Task.sleep(for: .milliseconds(1600))
+      copied = false
+    }
   }
 
   @ViewBuilder
-  private func messageContent(own: Bool) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if let attachments = message.attachments {
-        ForEach(Array(attachments.enumerated()), id: \.offset) { _, attachment in
-          if attachment.isImage {
-            MessageImage(attachment: attachment, loadImage: loadImage)
-          } else {
-            Label(attachment.name, systemImage: "doc")
-              .font(.caption.weight(.medium))
+  private var attachmentViews: some View {
+    if let attachments = message.attachments, !attachments.isEmpty {
+      ForEach(Array(attachments.enumerated()), id: \.offset) { _, attachment in
+        if attachment.isImage {
+          MessageImage(attachment: attachment, loadImage: loadImage)
+        } else {
+          HStack(spacing: 6) {
+            Image(systemName: "doc")
+              .font(.system(size: 12.5))
+              .foregroundStyle(MaisTheme.lavender)
+            Text(attachment.name)
+              .font(.system(size: 12.5, weight: .medium))
+              .foregroundStyle(MaisTheme.ink2)
               .lineLimit(2)
           }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 7)
+          .background(MaisTheme.subtle, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
       }
-      if own {
-        if !message.text.isEmpty { Text(message.text) }
-      } else {
-        ForEach(Array(MarkdownBlockCache.blocks(for: message.text).enumerated()), id: \.offset) { _, block in
-          if block.code {
-            VStack(alignment: .leading, spacing: 6) {
-              Button {
-                UIPasteboard.general.string = block.text
-              } label: {
-                Label("复制代码", systemImage: "doc.on.doc").font(.caption)
-              }
-              ScrollView(.horizontal) { Text(block.text).font(.system(.footnote, design: .monospaced)) }
-            }
-            .padding(10)
-            .maisPanel(radius: 9, fill: MaisTheme.inset)
-          } else if let attributed = block.attributed {
-            Text(attributed)
-          } else {
-            Text(block.text)
+    }
+  }
+}
+
+private struct CodeBlockView: View {
+  let code: String
+  let language: String?
+  @State private var copied = false
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 8) {
+        Text(language ?? "代码")
+          .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+          .foregroundStyle(MaisTheme.ink3)
+          .lineLimit(1)
+        Spacer()
+        Button {
+          UIPasteboard.general.string = code
+          copied = true
+          Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1600))
+            copied = false
           }
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+              .font(.system(size: 11, weight: .medium))
+            Text(copied ? "已复制" : "复制")
+              .font(.system(size: 11.5, weight: .medium))
+          }
+          .foregroundStyle(copied ? MaisTheme.green : MaisTheme.ink2)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("复制代码")
       }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 7)
+
+      MaisHairline()
+
+      ScrollView(.horizontal, showsIndicators: false) {
+        Text(code)
+          .font(.system(size: 13, design: .monospaced))
+          .foregroundStyle(MaisTheme.ink)
+          .textSelection(.enabled)
+          .padding(12)
+      }
+    }
+    .background(MaisTheme.codeBlock, in: shape)
+    .overlay {
+      shape.strokeBorder(MaisTheme.line, lineWidth: 0.5).allowsHitTesting(false)
     }
   }
 }
@@ -834,17 +1225,25 @@ private struct MessageImage: View {
       } else if failed {
         Label("图片未能加载", systemImage: "photo")
           .font(.caption)
+          .foregroundStyle(MaisTheme.ink2)
       } else {
         VStack(spacing: 8) {
-          ProgressView().tint(MaisTheme.accent)
-          Text("正在加载图片…").font(.caption)
+          ProgressView().tint(MaisTheme.lavender)
+          Text("正在加载图片…")
+            .font(.caption)
+            .foregroundStyle(MaisTheme.ink3)
         }
         .accessibilityElement(children: .combine)
       }
     }
     .frame(width: 232, height: 184)
-    .background(MaisTheme.inset.opacity(0.16))
-    .clipShape(RoundedRectangle(cornerRadius: 9))
+    .background(MaisTheme.subtle.opacity(0.6))
+    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(MaisTheme.line, lineWidth: 0.5)
+        .allowsHitTesting(false)
+    }
     .task(id: attachment.imageKey) {
       failed = false
       let maxPixelSize = Int(ceil(232 * max(displayScale, 2)))
@@ -859,61 +1258,33 @@ private struct MessageImage: View {
   }
 }
 
-private struct ThinkingDots: View {
-  let elapsed: TimeInterval
-  var pulsesOpacity = true
-
-  var body: some View {
-    HStack(spacing: 4) {
-      ForEach(0..<3) { index in
-        let phase = max(0, elapsed - Double(index) * 0.18).truncatingRemainder(dividingBy: 1.3) / 1.3
-        let pulse = phase < 0.8 ? pow(sin(phase * .pi / 0.8), 2) : 0
-        Circle()
-          .frame(width: 5, height: 5)
-          .opacity(pulsesOpacity ? 0.38 + 0.58 * pulse : 1)
-          .scaleEffect(0.88 + 0.24 * pulse)
-      }
-    }
-    .accessibilityHidden(true)
-  }
-}
-
-private struct ThinkingPill: View {
+private struct MaisThinkingRow: View {
   let label: String
   var active = true
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var start = Date()
+  @State private var startDate = Date()
   @State private var isVisible = false
 
-  private let orbitColors: [Gradient.Stop] = [
-    .init(color: .white.opacity(0.08), location: 0),
-    .init(color: .purple, location: 34.0 / 360),
-    .init(color: MaisTheme.cyan, location: 68.0 / 360),
-    .init(color: .mint, location: 96.0 / 360),
-    .init(color: MaisTheme.lavender, location: 126.0 / 360),
-    .init(color: .white.opacity(0.08), location: 170.0 / 360),
-    .init(color: .white.opacity(0.08), location: 1)
-  ]
-
   var body: some View {
-    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || !active || !isVisible)) { context in
-      let elapsed = reduceMotion ? 0 : max(0, context.date.timeIntervalSince(start))
-      let angle = Angle.degrees(elapsed.truncatingRemainder(dividingBy: 3.2) * 360 / 3.2)
-      let orbit = AngularGradient(stops: orbitColors, center: .center, angle: angle)
-
-      HStack(spacing: 10) {
-        ThinkingDots(elapsed: elapsed)
-        Text(label).font(.footnote.weight(.medium))
+    TimelineView(.periodic(from: startDate, by: 1.0)) { context in
+      let seconds = max(0, Int(context.date.timeIntervalSince(startDate)))
+      HStack(spacing: 9) {
+        MaisDotMatrix(size: 13, color: MaisTheme.lavender, active: active && isVisible)
+        Text(label)
+          .font(.system(size: 13.5, weight: .medium))
+          .foregroundStyle(MaisTheme.ink2)
+        if seconds >= 1 && !reduceMotion {
+          Text("· \(seconds)s")
+            .font(.system(size: 12.5).monospacedDigit())
+            .foregroundStyle(MaisTheme.ink3)
+        }
       }
-      .foregroundStyle(MaisTheme.ink)
-      .padding(.horizontal, 15)
-      .padding(.vertical, 7)
-      .background(.linearGradient(colors: [MaisTheme.inset, MaisTheme.chrome], startPoint: .top, endPoint: .bottom), in: Capsule())
-      .padding(1.5)
-      .background(orbit, in: Capsule())
-      .shadow(color: MaisTheme.accent.opacity(0.42), radius: 6)
     }
-    .onAppear { isVisible = true }
+    .padding(.vertical, 4)
+    .onAppear {
+      startDate = Date()
+      isVisible = true
+    }
     .onDisappear { isVisible = false }
     .accessibilityElement(children: .combine)
   }
@@ -928,61 +1299,124 @@ struct QuestionCard: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Label("等待回答", systemImage: "questionmark.bubble")
-        .font(.headline).foregroundStyle(MaisTheme.cyan)
+      HStack(spacing: 8) {
+        Image(systemName: "questionmark.bubble")
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(MaisTheme.lavender)
+        Text("等待回答")
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(MaisTheme.ink)
+        Spacer()
+        MaisPill(title: "需要选择", color: MaisTheme.lavender, tint: MaisTheme.accentTint)
+      }
+
       ForEach(question.questions) { item in
         VStack(alignment: .leading, spacing: 8) {
-          Text(item.question).font(.subheadline.weight(.semibold))
-          if let detail = item.detail { Text(detail).font(.footnote).foregroundStyle(.secondary) }
-          ForEach(item.options ?? [], id: \.label) { option in
-            let selected = selections[item.id]?.contains(option.label) == true
-            Button {
-              if item.multiSelect == true {
-                if selected { selections[item.id]?.remove(option.label) }
-                else { selections[item.id, default: []].insert(option.label) }
-              } else {
-                selections[item.id] = selected ? [] : [option.label]
-              }
-            } label: {
-              HStack(alignment: .top, spacing: 8) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                  .foregroundStyle(selected ? MaisTheme.lavender : MaisTheme.muted)
-                VStack(alignment: .leading, spacing: 2) {
-                  Text(option.label)
-                  if let description = option.description {
-                    Text(description).font(.caption).foregroundStyle(.secondary)
-                  }
-                }
-                Spacer()
-              }
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .padding(10)
-              .maisPanel(radius: 10, fill: selected ? MaisTheme.accent.opacity(0.22) : MaisTheme.inset)
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selected ? [.isSelected] : [])
+          Text(item.question)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(MaisTheme.ink)
+          if let detail = item.detail, !detail.isEmpty {
+            Text(detail)
+              .font(.system(size: 13))
+              .foregroundStyle(MaisTheme.ink2)
           }
-          TextField("自填答案", text: Binding(
-            get: { custom[item.id] ?? "" }, set: { custom[item.id] = $0 }
-          ))
-          .font(.subheadline)
-          .padding(10)
-          .maisPanel(radius: 10, fill: MaisTheme.inset)
+
+          VStack(spacing: 4) {
+            ForEach(item.options ?? [], id: \.label) { option in
+              let selected = selections[item.id]?.contains(option.label) == true
+              let multi = item.multiSelect == true
+              Button {
+                if multi {
+                  if selected { selections[item.id]?.remove(option.label) }
+                  else { selections[item.id, default: []].insert(option.label) }
+                } else {
+                  selections[item.id] = selected ? [] : [option.label]
+                }
+              } label: {
+                HStack(alignment: .top, spacing: 10) {
+                  choiceMark(multi: multi, selected: selected)
+                    .padding(.top, 2)
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text(option.label)
+                      .font(.system(size: 14.5, weight: selected ? .medium : .regular))
+                      .foregroundStyle(MaisTheme.ink)
+                    if let description = option.description, !description.isEmpty {
+                      Text(description)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MaisTheme.ink2)
+                    }
+                  }
+                  Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(
+                  selected ? MaisTheme.accentTint : Color.clear,
+                  in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+              }
+              .buttonStyle(.plain)
+              .accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+          }
+
+          TextField(
+            "自填答案",
+            text: Binding(get: { custom[item.id] ?? "" }, set: { custom[item.id] = $0 }),
+            prompt: Text("自填答案").foregroundColor(MaisTheme.ink3)
+          )
+          .font(.system(size: 14))
+          .foregroundStyle(MaisTheme.ink)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 10)
+          .background(MaisTheme.codeBlock.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+          .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+              .strokeBorder(MaisTheme.lineStrong, style: StrokeStyle(lineWidth: 0.75, dash: [4, 3]))
+              .allowsHitTesting(false)
+          }
         }
       }
+
+      MaisHairline()
+
       Button {
         submit(answers)
       } label: {
-        Text("提交回答").font(.subheadline.weight(.semibold))
-          .padding(.horizontal, 14).frame(minHeight: 42)
+        Text("提交回答")
       }
-        .buttonStyle(MaisPrimaryButtonStyle())
-        .disabled(!answers.contains { !$0.selected.isEmpty || !$0.custom.isEmpty })
+      .buttonStyle(MaisButtonStyle(kind: .primary, size: .card, fill: true))
+      .disabled(!answers.contains { !$0.selected.isEmpty || !$0.custom.isEmpty })
     }
     .disabled(disabled)
-    .padding()
+    .padding(16)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .maisPanel()
+    .maisCard(radius: 18)
+  }
+
+  @ViewBuilder
+  private func choiceMark(multi: Bool, selected: Bool) -> some View {
+    if multi {
+      RoundedRectangle(cornerRadius: 5, style: .continuous)
+        .fill(selected ? MaisTheme.accent : Color.clear)
+        .frame(width: 18, height: 18)
+        .overlay {
+          RoundedRectangle(cornerRadius: 5, style: .continuous)
+            .strokeBorder(selected ? MaisTheme.lavender.opacity(0.8) : MaisTheme.lineStrong, lineWidth: 1.5)
+        }
+        .overlay {
+          if selected {
+            Image(systemName: "checkmark")
+              .font(.system(size: 10.5, weight: .bold))
+              .foregroundStyle(.white)
+          }
+        }
+    } else {
+      Circle()
+        .strokeBorder(selected ? MaisTheme.lavender : MaisTheme.lineStrong, lineWidth: selected ? 5.5 : 1.5)
+        .frame(width: 18, height: 18)
+    }
   }
 
   private var answers: [Question.Answer] {

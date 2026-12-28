@@ -19,11 +19,17 @@ struct WorkspaceView: View {
     let visibleJoined: [JoinedBotSession]
     let visibleRecent: [RecentBotRecord]
     let onlineCount: Int
+    let runningCount: Int
     let maisBotCount: Int
   }
 
   let client: HubClient
   let active: Bool
+  var todoCount = 0
+  var userInitial = "M"
+  var onOpenProfile: () -> Void = {}
+  var onOpenTodos: () -> Void = {}
+  var onInChatChanged: (Bool) -> Void = { _ in }
   let expire: () -> Void
 
   @State private var selectedTab: WorkspaceTab = .maisBot
@@ -33,8 +39,7 @@ struct WorkspaceView: View {
   @State private var sessions: [String: [NodeSession]] = [:]
   @State private var recentBots: [RecentBotRecord] = []
   @State private var joinedBotList: [JoinedBotSession] = []
-  @State private var recentExpanded = true
-  @State private var joinedExpanded = true
+  @State private var joinedError: String?
   @State private var recentMutationEpoch = 0
   @State private var openDestination: SessionDestination?
   @State private var loading: Set<String> = []
@@ -42,17 +47,29 @@ struct WorkspaceView: View {
   @State private var pending: [String: Set<String>] = [:]
   @State private var notice: String?
   @State private var loaded = false
+  @State private var refreshing = false
   @State private var retry = 0
 
   private var api: NodeClient { NodeClient(client: client) }
+
+  private var greetingText: String {
+    let hour = Calendar.current.component(.hour, from: Date())
+    if hour < 6 { return "夜深了" }
+    if hour < 11 { return "早上好" }
+    if hour < 14 { return "中午好" }
+    if hour < 18 { return "下午好" }
+    return "晚上好"
+  }
 
   private func makeSnapshot() -> Snapshot {
     let nodeByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     let joinedByID = Dictionary(joinedBotList.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     var sessionByKey: [String: NodeSession] = [:]
+    var runningCount = 0
     for (serverId, list) in sessions {
       for session in list {
         sessionByKey["\(serverId)::\(session.sessionId)"] = session
+        if session.running { runningCount += 1 }
       }
     }
     let visibleJoined = joinedBotList.sorted { lhs, rhs in
@@ -83,40 +100,52 @@ struct WorkspaceView: View {
       visibleJoined: visibleJoined,
       visibleRecent: visibleRecent,
       onlineCount: onlineCount,
+      runningCount: runningCount,
       maisBotCount: uniqueIDs.count
     )
   }
 
   var body: some View {
     let snapshot = makeSnapshot()
-    VStack(spacing: 0) {
-      tabBar(snapshot: snapshot)
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 14) {
-          if let notice {
-            VStack(alignment: .leading, spacing: 10) {
-              Text(notice).font(.footnote).foregroundStyle(MaisTheme.muted)
-              Button("重新连接") { retry += 1 }.font(.footnote.weight(.semibold))
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .maisPanel()
+    ScrollView {
+      VStack(alignment: .leading, spacing: 0) {
+        Color.clear.frame(height: 54).accessibilityHidden(true)
+
+        if let notice {
+          HStack(spacing: 10) {
+            Image(systemName: "wifi.exclamationmark")
+              .foregroundStyle(MaisTheme.amber)
+            Text(notice)
+              .font(.system(size: 13))
+              .foregroundStyle(MaisTheme.ink2)
+            Spacer(minLength: 6)
+            Button("重新连接") { retry += 1 }
+              .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
           }
-          switch selectedTab {
-          case .maisBot:
-            maisBotContent(snapshot: snapshot)
-          case .nodes:
-            nodesContent(snapshot: snapshot)
-          }
+          .padding(12)
+          .maisCard(radius: 14)
+          .padding(.horizontal, 18)
+          .padding(.bottom, 12)
         }
-        .frame(maxWidth: 560)
-        .padding(.horizontal, 18)
-        .padding(.top, 6)
-        .padding(.bottom, 18)
-        .frame(maxWidth: .infinity)
+
+        switch selectedTab {
+        case .maisBot:
+          maisBotContent(snapshot: snapshot)
+        case .nodes:
+          nodesContent(snapshot: snapshot)
+        }
       }
+      .frame(maxWidth: 580)
+      .padding(.bottom, 110)
+      .frame(maxWidth: .infinity)
     }
     .background(MaisTheme.canvas)
+    .overlay(alignment: .top) {
+      topBar(snapshot: snapshot)
+        .background(alignment: .top) {
+          MaisTopBarFade(color: MaisTheme.canvas, height: 74)
+        }
+    }
     .toolbar(.hidden, for: .navigationBar)
     .navigationDestination(isPresented: Binding(
       get: { openDestination != nil },
@@ -147,217 +176,253 @@ struct WorkspaceView: View {
         )
       }
     }
+    .onChange(of: openDestination != nil) { inChat in
+      onInChatChanged(inChat)
+    }
     .refreshable {
-      await loadNodes()
-      async let recentRefresh: Void = loadRecentBots()
-      async let joinedRefresh: Void = loadJoinedBots()
-      _ = await (recentRefresh, joinedRefresh)
-      botsLoaded = true
-      for node in nodes where node.online && expanded.contains(node.id) { await load(node) }
+      await refreshAll()
     }
     .task(id: active && openDestination == nil ? retry : nil) {
       if active && openDestination == nil { await follow() }
     }
   }
 
-  private func tabBar(snapshot: Snapshot) -> some View {
-    HStack(spacing: 4) {
-      ForEach(WorkspaceTab.allCases, id: \.self) { tab in
-        let selected = selectedTab == tab
-        Button {
-          selectedTab = tab
-        } label: {
-          HStack(spacing: 6) {
-            Image(systemName: tab == .maisBot ? "sparkles" : "server.rack")
-              .font(.system(size: 13, weight: .medium))
-            Text(tab.rawValue)
-              .font(.subheadline.weight(selected ? .semibold : .medium))
-              .lineLimit(1)
-            if tab == .maisBot && snapshot.maisBotCount > 0 {
-              Text("\(snapshot.maisBotCount)")
-                .font(.caption2.monospacedDigit().weight(.medium))
-                .foregroundStyle(selected ? MaisTheme.lavender : MaisTheme.muted)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1)
-                .background((selected ? MaisTheme.accent.opacity(0.28) : MaisTheme.inset), in: Capsule())
-            } else if tab == .nodes && !nodes.isEmpty {
-              Text("\(snapshot.onlineCount)/\(nodes.count)")
-                .font(.caption2.monospacedDigit().weight(.medium))
-                .foregroundStyle(selected ? MaisTheme.cyan : MaisTheme.muted)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1)
-                .background((selected ? MaisTheme.cyan.opacity(0.16) : MaisTheme.inset), in: Capsule())
-            }
+  private func topBar(snapshot: Snapshot) -> some View {
+    HStack(spacing: 10) {
+      Button(action: onOpenProfile) {
+        Text(userInitial)
+          .font(.system(size: 14, weight: .bold))
+          .foregroundStyle(MaisTheme.lavender)
+          .frame(width: 36, height: 36)
+          .background(MaisTheme.accentSoft, in: Circle())
+          .overlay {
+            Circle().strokeBorder(MaisTheme.accentBorder, lineWidth: 0.5)
           }
-          .foregroundStyle(selected ? MaisTheme.lavender : MaisTheme.muted)
-          .frame(maxWidth: .infinity, minHeight: 38)
-          .background(selected ? MaisTheme.accent.opacity(0.26) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+          .contentShape(Circle())
       }
+      .buttonStyle(.plain)
+      .accessibilityLabel("打开我的")
+
+      Spacer(minLength: 4)
+
+      MaisSegmentedControl(
+        selection: $selectedTab,
+        options: WorkspaceTab.allCases,
+        title: { $0.rawValue },
+        badge: { tab in
+          switch tab {
+          case .maisBot: snapshot.maisBotCount > 0 ? "\(snapshot.maisBotCount)" : nil
+          case .nodes: !nodes.isEmpty ? "\(snapshot.onlineCount)/\(nodes.count)" : nil
+          }
+        }
+      )
+
+      Spacer(minLength: 4)
+
+      Button {
+        Task { await refreshAll() }
+      } label: {
+        MaisGlassCircle(size: 36) {
+          if refreshing {
+            ProgressView().controlSize(.small).tint(MaisTheme.lavender)
+          } else {
+            Image(systemName: "arrow.clockwise")
+              .font(.system(size: 14, weight: .semibold))
+              .foregroundStyle(MaisTheme.ink2)
+          }
+        }
+      }
+      .buttonStyle(.plain)
+      .disabled(refreshing)
+      .accessibilityLabel("刷新工作台")
     }
-    .padding(4)
-    .maisPanel(radius: 14, fill: MaisTheme.chrome)
-    .frame(maxWidth: 560)
-    .padding(.horizontal, 18)
-    .padding(.top, 12)
-    .padding(.bottom, 8)
-    .frame(maxWidth: .infinity)
+    .padding(.horizontal, 16)
+    .frame(height: 50)
   }
+
+  private func refreshAll() async {
+    guard !refreshing else { return }
+    refreshing = true
+    defer { refreshing = false }
+    await loadNodes()
+    async let recentRefresh: Void = loadRecentBots()
+    async let joinedRefresh: Void = loadJoinedBots()
+    _ = await (recentRefresh, joinedRefresh)
+    botsLoaded = true
+    for node in nodes where node.online && expanded.contains(node.id) {
+      await load(node)
+    }
+  }
+
+  // MARK: - Mais Bot Tab (Kettu Home)
 
   @ViewBuilder
   private func maisBotContent(snapshot: Snapshot) -> some View {
+    greetingHeader(snapshot: snapshot)
+      .padding(.horizontal, 18)
+      .padding(.top, 10)
+      .padding(.bottom, 18)
+
     if !snapshot.visibleRecent.isEmpty {
-      recentSection(snapshot: snapshot)
+      recentShelf(snapshot: snapshot)
+        .padding(.bottom, 24)
     }
-    if !snapshot.visibleJoined.isEmpty {
+
+    if !botsLoaded && !loaded && snapshot.visibleRecent.isEmpty && snapshot.visibleJoined.isEmpty && notice == nil {
+      ProgressView()
+        .tint(MaisTheme.lavender)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 48)
+    } else {
       joinedSection(snapshot: snapshot)
     }
-    if snapshot.visibleRecent.isEmpty && snapshot.visibleJoined.isEmpty && notice == nil {
-      if !botsLoaded && !loaded {
-        ProgressView()
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 32)
-      } else {
-        VStack(spacing: 12) {
-          Image(systemName: "sparkles")
-            .font(.system(size: 28, weight: .light))
-            .foregroundStyle(MaisTheme.lavender)
-            .accessibilityHidden(true)
-          Text("暂无最近或已加入的 Bot")
-            .font(.subheadline.weight(.semibold))
-          Text("前往「节点」进入对话或加入 Mais Bot 后会显示在这里")
-            .font(.footnote)
-            .foregroundStyle(MaisTheme.muted)
-            .multilineTextAlignment(.center)
-          Button {
-            selectedTab = .nodes
-          } label: {
-            Text("查看节点")
-              .font(.footnote.weight(.semibold))
-              .padding(.horizontal, 18)
-              .frame(minHeight: 36)
+  }
+
+  private func greetingHeader(snapshot: Snapshot) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(greetingText)
+        .font(.system(size: 28, weight: .bold))
+        .tracking(-0.5)
+        .foregroundStyle(MaisTheme.ink)
+        .accessibilityAddTraits(.isHeader)
+
+      HStack(spacing: 12) {
+        if todoCount > 0 {
+          Button(action: onOpenTodos) {
+            HStack(spacing: 5) {
+              Circle()
+                .fill(MaisTheme.lavender)
+                .frame(width: 6, height: 6)
+              Text("\(todoCount) 待确认")
+                .font(.system(size: 13.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(MaisTheme.ink)
+            }
           }
-          .buttonStyle(MaisPrimaryButtonStyle())
-          .padding(.top, 4)
+          .buttonStyle(.plain)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
-        .padding(.horizontal, 18)
-        .maisPanel()
+
+        if snapshot.runningCount > 0 {
+          HStack(spacing: 5) {
+            MaisDotMatrix(
+              size: 11,
+              color: MaisTheme.cyan,
+              active: active && openDestination == nil
+            )
+            Text("\(snapshot.runningCount) 运行中")
+              .font(.system(size: 13.5, weight: .medium).monospacedDigit())
+              .foregroundStyle(MaisTheme.cyan)
+          }
+        }
+
+        if !nodes.isEmpty {
+          HStack(spacing: 5) {
+            Circle()
+              .fill(snapshot.onlineCount > 0 ? MaisTheme.green : MaisTheme.ink3)
+              .frame(width: 6, height: 6)
+            Text("\(snapshot.onlineCount)/\(nodes.count) 节点在线")
+              .font(.system(size: 13.5).monospacedDigit())
+              .foregroundStyle(MaisTheme.ink2)
+          }
+        } else if todoCount == 0 && snapshot.runningCount == 0 {
+          Text("已连接 Mais Hub")
+            .font(.system(size: 13.5))
+            .foregroundStyle(MaisTheme.ink3)
+        }
       }
+      .lineLimit(1)
     }
   }
 
-  @ViewBuilder
-  private func nodesContent(snapshot: Snapshot) -> some View {
-    if !nodes.isEmpty {
-      HStack {
-        Text("节点").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-        Spacer()
-        MaisStatus(title: "\(snapshot.onlineCount) / \(nodes.count) 在线", color: MaisTheme.cyan)
-      }
-      .padding(.bottom, 2)
-    }
-    if nodes.isEmpty && notice == nil {
-      Group {
-        if loaded { Text("没有已连接的节点").font(.callout).foregroundStyle(MaisTheme.muted) }
-        else { ProgressView() }
-      }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 32)
-    }
-    ForEach(nodes) { node in nodeCard(node, snapshot: snapshot) }
-  }
-
-  private func recentSection(snapshot: Snapshot) -> some View {
+  private func recentShelf(snapshot: Snapshot) -> some View {
     let items = snapshot.visibleRecent
-    return VStack(alignment: .leading, spacing: 0) {
-      HStack(spacing: 8) {
-        Button {
-          recentExpanded.toggle()
-        } label: {
-          HStack(spacing: 11) {
-            Image(systemName: "clock.arrow.circlepath")
-              .font(.system(size: 16, weight: .medium))
-              .foregroundStyle(MaisTheme.lavender)
-              .frame(width: 34, height: 34)
-              .background(MaisTheme.accent.opacity(0.19), in: RoundedRectangle(cornerRadius: 10))
-              .accessibilityHidden(true)
-            Text("最近").font(.subheadline.weight(.semibold))
-            Text("\(items.count)")
-              .font(.caption2.monospacedDigit().weight(.medium))
-              .foregroundStyle(MaisTheme.muted)
-              .padding(.horizontal, 7)
-              .padding(.vertical, 2)
-              .background(MaisTheme.inset, in: Capsule())
-            Spacer(minLength: 3)
-            Image(systemName: recentExpanded ? "chevron.up" : "chevron.down")
-              .font(.caption2.weight(.semibold))
-              .foregroundStyle(MaisTheme.muted)
-          }
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint(recentExpanded ? "折叠最近列表" : "展开最近列表")
-
+    return VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 6) {
+        Text("最近")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(MaisTheme.ink2)
+        Text("\(items.count)")
+          .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+          .foregroundStyle(MaisTheme.ink3)
+        Spacer()
         Button("清空") {
           clearRecent()
         }
-        .font(.caption.weight(.medium))
-        .foregroundStyle(MaisTheme.muted)
+        .font(.system(size: 13))
+        .foregroundStyle(MaisTheme.ink3)
         .buttonStyle(.plain)
         .accessibilityLabel("清空最近列表")
       }
-      .padding(12)
+      .padding(.horizontal, 18)
 
-      if recentExpanded {
-        VStack(alignment: .leading, spacing: 6) {
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(alignment: .top, spacing: 12) {
           ForEach(items) { record in
-            recentRow(record, snapshot: snapshot)
+            recentTile(record, snapshot: snapshot)
           }
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 18)
       }
     }
-    .maisPanel()
   }
 
-  private func recentRow(_ record: RecentBotRecord, snapshot: Snapshot) -> some View {
+  private func recentTile(_ record: RecentBotRecord, snapshot: Snapshot) -> some View {
     let node = snapshot.nodeByID[record.serverId]
     let liveSession = snapshot.sessionByKey[record.id]
     let title = displayTitle(for: record, snapshot: snapshot)
-    let subtitle = recentSubtitle(for: record, node: node)
+    let serverName = node?.displayName ?? record.serverName ?? record.serverId
     let isOnline = node?.online ?? snapshot.joinedByID[record.id]?.online ?? false
+    let isPending = pending[record.serverId]?.contains(record.sessionId) == true
+    let isRunning = liveSession?.running == true
+    let style = MaisBotTilePalette.style(for: record.id)
+    let badgeColor: Color = isPending
+      ? MaisTheme.lavender
+      : (isRunning ? MaisTheme.cyan : (isOnline ? MaisTheme.green : MaisTheme.ink3))
+    let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+
     return Button {
       openRecent(record, snapshot: snapshot)
     } label: {
-      HStack(spacing: 9) {
-        Image(systemName: "text.bubble")
-          .font(.footnote)
-          .foregroundStyle(MaisTheme.lavender)
-          .accessibilityHidden(true)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(title).font(.subheadline).lineLimit(1)
-          Text(subtitle).font(.caption2).foregroundStyle(MaisTheme.muted).lineLimit(1)
+      VStack(spacing: 6) {
+        ZStack {
+          shape.fill(
+            LinearGradient(
+              colors: [style.top, style.bottom],
+              startPoint: .topLeading,
+              endPoint: .bottomTrailing
+            )
+          )
+          .overlay {
+            shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+          }
+          Image(systemName: style.symbol)
+            .font(.system(size: 22, weight: .medium))
+            .foregroundStyle(style.iconColor)
+            .opacity(isOnline ? 1 : 0.6)
         }
-        Spacer(minLength: 4)
-        if pending[record.serverId]?.contains(record.sessionId) == true {
-          MaisStatus(title: "待处理", color: MaisTheme.lavender)
-        } else if liveSession?.running == true {
-          MaisStatus(title: "运行中", color: MaisTheme.cyan)
-        } else if !isOnline {
-          MaisStatus(title: "离线", color: MaisTheme.muted)
+        .frame(width: 54, height: 54)
+        .overlay(alignment: .topTrailing) {
+          Circle()
+            .fill(badgeColor)
+            .frame(width: 11, height: 11)
+            .overlay {
+              Circle().strokeBorder(MaisTheme.canvas, lineWidth: 2)
+            }
+            .offset(x: 2, y: -2)
         }
-        Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(MaisTheme.muted)
+
+        VStack(spacing: 1.5) {
+          Text(title)
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(MaisTheme.ink)
+            .lineLimit(1)
+          Text(serverName)
+            .font(.system(size: 10.5))
+            .foregroundStyle(MaisTheme.ink3)
+            .lineLimit(1)
+        }
+        .frame(width: 68)
       }
-      .padding(.horizontal, 10)
-      .padding(.vertical, 6)
-      .frame(minHeight: 48)
-      .background(MaisTheme.inset, in: RoundedRectangle(cornerRadius: 10))
+      .frame(width: 68)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -372,88 +437,367 @@ struct WorkspaceView: View {
 
   private func joinedSection(snapshot: Snapshot) -> some View {
     let items = snapshot.visibleJoined
-    return VStack(alignment: .leading, spacing: 0) {
-      Button {
-        joinedExpanded.toggle()
-      } label: {
-        HStack(spacing: 11) {
-          Image(systemName: "sparkles")
-            .font(.system(size: 16, weight: .medium))
-            .foregroundStyle(MaisTheme.lavender)
-            .frame(width: 34, height: 34)
-            .background(MaisTheme.accent.opacity(0.19), in: RoundedRectangle(cornerRadius: 10))
-            .accessibilityHidden(true)
-          Text("已加入 Mais Bot 的会话").font(.subheadline.weight(.semibold)).lineLimit(1)
-          Text("\(items.count)")
-            .font(.caption2.monospacedDigit().weight(.medium))
-            .foregroundStyle(MaisTheme.muted)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(MaisTheme.inset, in: Capsule())
-          Spacer(minLength: 3)
-          Image(systemName: joinedExpanded ? "chevron.up" : "chevron.down")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(MaisTheme.muted)
-        }
-        .padding(12)
-        .contentShape(Rectangle())
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Text("已加入 Mais Bot")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(MaisTheme.ink2)
+        Text("\(items.count)")
+          .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+          .foregroundStyle(MaisTheme.ink3)
+        Spacer()
       }
-      .buttonStyle(.plain)
-      .accessibilityHint(joinedExpanded ? "折叠已加入 Bot 列表" : "展开已加入 Bot 列表")
+      .padding(.horizontal, 18)
 
-      if joinedExpanded {
-        VStack(alignment: .leading, spacing: 6) {
-          ForEach(items) { bot in
+      if !items.isEmpty {
+        VStack(alignment: .leading, spacing: 0) {
+          ForEach(Array(items.enumerated()), id: \.element.id) { index, bot in
+            if index > 0 {
+              MaisHairline().padding(.leading, 68)
+            }
             joinedRow(bot, snapshot: snapshot)
           }
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 10)
+      } else if let joinedError {
+        HStack(spacing: 10) {
+          Image(systemName: "exclamationmark.triangle")
+            .foregroundStyle(MaisTheme.amber)
+          Text("已加入的会话加载失败：\(joinedError)")
+            .font(.system(size: 13))
+            .foregroundStyle(MaisTheme.ink2)
+          Spacer(minLength: 6)
+          Button("重试") { Task { await loadJoinedBots() } }
+            .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
+        }
+        .padding(12)
+        .maisCard(radius: 14)
+        .padding(.horizontal, 18)
+        .padding(.top, 4)
+      } else if !botsLoaded {
+        HStack(spacing: 10) {
+          ProgressView().controlSize(.small).tint(MaisTheme.lavender)
+          Text("正在加载…")
+            .font(.system(size: 13.5))
+            .foregroundStyle(MaisTheme.ink3)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+      } else {
+        VStack(spacing: 10) {
+          MaisIconTile(
+            size: 40,
+            radius: 12,
+            symbol: "sparkles",
+            tint: MaisTheme.lavender,
+            fill: MaisTheme.accentTint
+          )
+          Text("暂无已加入的会话")
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(MaisTheme.ink)
+          Text("前往「节点」进入对话，在右上角菜单中选择「加入到 Mais Bot」")
+            .font(.system(size: 13))
+            .foregroundStyle(MaisTheme.ink3)
+            .multilineTextAlignment(.center)
+          Button("前往节点") {
+            selectedTab = .nodes
+          }
+          .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
+          .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 24)
+        .maisCard(radius: 16)
+        .padding(.horizontal, 18)
+        .padding(.top, 4)
       }
     }
-    .maisPanel()
   }
 
   private func joinedRow(_ bot: JoinedBotSession, snapshot: Snapshot) -> some View {
     let node = snapshot.nodeByID[bot.serverId]
     let liveSession = snapshot.sessionByKey[bot.id]
     let isOnline = node?.online ?? bot.online
+    let isPending = pending[bot.serverId]?.contains(bot.sessionId) == true
+    let isRunning = liveSession?.running == true
     let serverName = node?.displayName ?? bot.serverId
-    let subtitle = isOnline
-      ? (bot.canSend ? serverName : "\(serverName) · 只读")
-      : "\(serverName) · 已离线"
+    let style = MaisBotTilePalette.style(for: bot.id)
+    let statusDot: Color = isPending
+      ? MaisTheme.lavender
+      : (isRunning ? MaisTheme.cyan : (isOnline ? MaisTheme.green : MaisTheme.ink3))
+
     return Button {
       openJoined(bot, snapshot: snapshot)
     } label: {
-      HStack(spacing: 9) {
-        Image(systemName: "text.bubble")
-          .font(.footnote)
-          .foregroundStyle(MaisTheme.lavender)
-          .accessibilityHidden(true)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(bot.displayName).font(.subheadline).lineLimit(1)
-          Text(subtitle).font(.caption2).foregroundStyle(MaisTheme.muted).lineLimit(1)
+      HStack(spacing: 12) {
+        MaisIconTile(
+          size: 38,
+          radius: 11,
+          symbol: style.symbol,
+          tint: style.iconColor,
+          fill: style.bottom.opacity(0.9),
+          statusColor: statusDot
+        )
+
+        VStack(alignment: .leading, spacing: 2.5) {
+          Text(bot.displayName)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(isOnline ? MaisTheme.ink : MaisTheme.ink2)
+            .lineLimit(1)
+
+          HStack(spacing: 4) {
+            if isPending {
+              Text("待处理")
+                .fontWeight(.medium)
+                .foregroundStyle(MaisTheme.lavender)
+              Text("·").foregroundStyle(MaisTheme.ink3)
+            } else if isRunning {
+              Text("运行中")
+                .fontWeight(.medium)
+                .foregroundStyle(MaisTheme.cyan)
+              Text("·").foregroundStyle(MaisTheme.ink3)
+            }
+            Text(serverName)
+              .foregroundStyle(MaisTheme.ink2)
+            if !isOnline {
+              Text("· 已离线").foregroundStyle(MaisTheme.ink3)
+            } else if !bot.canSend {
+              Text("· 只读").foregroundStyle(MaisTheme.ink3)
+            }
+          }
+          .font(.system(size: 13))
+          .lineLimit(1)
         }
-        Spacer(minLength: 4)
-        if pending[bot.serverId]?.contains(bot.sessionId) == true {
-          MaisStatus(title: "待处理", color: MaisTheme.lavender)
-        } else if liveSession?.running == true {
-          MaisStatus(title: "运行中", color: MaisTheme.cyan)
+
+        Spacer(minLength: 6)
+
+        if isRunning {
+          MaisDotMatrix(size: 13, color: MaisTheme.cyan, active: active && openDestination == nil)
+        } else if isPending {
+          Circle().fill(MaisTheme.lavender).frame(width: 8, height: 8)
         } else if !isOnline {
-          MaisStatus(title: "离线", color: MaisTheme.muted)
+          Text("离线")
+            .font(.system(size: 12))
+            .foregroundStyle(MaisTheme.ink3)
         } else if !bot.canSend {
-          MaisStatus(title: "只读", color: MaisTheme.muted)
+          Text("只读")
+            .font(.system(size: 12))
+            .foregroundStyle(MaisTheme.ink3)
+        } else {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(MaisTheme.ink3)
         }
-        Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(MaisTheme.muted)
       }
-      .padding(.horizontal, 10)
-      .padding(.vertical, 6)
-      .frame(minHeight: 48)
-      .background(MaisTheme.inset, in: RoundedRectangle(cornerRadius: 10))
+      .padding(.horizontal, 18)
+      .padding(.vertical, 12)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(WorkspaceRowPressStyle())
   }
+
+  // MARK: - Nodes Tab (Kettu Collapsible Host Groups)
+
+  @ViewBuilder
+  private func nodesContent(snapshot: Snapshot) -> some View {
+    HStack(alignment: .center) {
+      Text("节点")
+        .font(.system(size: 28, weight: .bold))
+        .tracking(-0.5)
+        .foregroundStyle(MaisTheme.ink)
+        .accessibilityAddTraits(.isHeader)
+      Spacer()
+      if !nodes.isEmpty {
+        MaisPill(
+          title: "\(snapshot.onlineCount) / \(nodes.count) 在线",
+          color: snapshot.onlineCount > 0 ? MaisTheme.green : MaisTheme.ink3,
+          tint: snapshot.onlineCount > 0 ? MaisTheme.greenTint : MaisTheme.subtle
+        )
+      }
+    }
+    .padding(.horizontal, 18)
+    .padding(.top, 10)
+    .padding(.bottom, 14)
+
+    if nodes.isEmpty && notice == nil {
+      Group {
+        if loaded {
+          VStack(spacing: 10) {
+            MaisIconTile(size: 48, radius: 14, symbol: "server.rack", tint: MaisTheme.ink3, fill: MaisTheme.subtle)
+            Text("没有已连接的节点")
+              .font(.system(size: 15, weight: .medium))
+              .foregroundStyle(MaisTheme.ink2)
+          }
+        } else {
+          ProgressView().tint(MaisTheme.lavender)
+        }
+      }
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 56)
+    }
+
+    ForEach(Array(nodes.enumerated()), id: \.element.id) { index, node in
+      if index > 0 {
+        MaisHairline().padding(.horizontal, 18)
+          .padding(.vertical, 6)
+      }
+      nodeGroup(node, snapshot: snapshot)
+    }
+  }
+
+  private func nodeGroup(_ node: HubNode, snapshot: Snapshot) -> some View {
+    let isExpanded = expanded.contains(node.id)
+    let connecting = node.status == "connecting"
+    let sessionCount = sessions[node.id]?.count
+    let statusColor: Color = node.online ? MaisTheme.green : (connecting ? MaisTheme.cyan : MaisTheme.ink3)
+    let statusTitle = node.online ? "在线" : (connecting ? "连接中" : "离线")
+
+    return VStack(alignment: .leading, spacing: 0) {
+      Button {
+        if isExpanded { expanded.remove(node.id) }
+        else { expanded.insert(node.id) }
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: "desktopcomputer")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(node.online ? MaisTheme.lavender : MaisTheme.ink3)
+            .accessibilityHidden(true)
+
+          Text(node.displayName)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(node.online ? MaisTheme.ink : MaisTheme.ink2)
+            .lineLimit(1)
+
+          if let sessionCount {
+            Text("\(sessionCount)")
+              .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+              .foregroundStyle(MaisTheme.ink3)
+          }
+
+          Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(MaisTheme.ink3)
+
+          Spacer(minLength: 8)
+
+          HStack(spacing: 5) {
+            Circle().fill(statusColor).frame(width: 6, height: 6)
+            Text(statusTitle)
+              .font(.system(size: 12, weight: .medium))
+              .foregroundStyle(statusColor)
+          }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityHint(isExpanded ? "折叠会话" : "展开会话")
+
+      if isExpanded {
+        sessionRows(node, snapshot: snapshot)
+          .task(id: node.online) {
+            if node.online && sessions[node.id] == nil { await load(node) }
+          }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func sessionRows(_ node: HubNode, snapshot: Snapshot) -> some View {
+    if !node.online {
+      Text("节点离线")
+        .font(.system(size: 13.5))
+        .foregroundStyle(MaisTheme.ink3)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+    } else if let error = errors[node.id] {
+      HStack(spacing: 10) {
+        Text(error)
+          .font(.system(size: 13))
+          .foregroundStyle(MaisTheme.ink2)
+        Spacer()
+        Button("重试") { Task { await load(node) } }
+          .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
+      }
+      .padding(.horizontal, 18)
+      .padding(.vertical, 10)
+    } else if let items = sessions[node.id] {
+      if items.isEmpty {
+        Text("暂无会话")
+          .font(.system(size: 13.5))
+          .foregroundStyle(MaisTheme.ink3)
+          .padding(.horizontal, 18)
+          .padding(.vertical, 10)
+      } else {
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, session in
+          if index > 0 {
+            MaisHairline().padding(.leading, 56)
+          }
+          let isPending = pending[node.id]?.contains(session.sessionId) == true
+          let folder = shortenedCwd(session.cwd)
+          Button {
+            openSession(node: node, session: session, snapshot: snapshot)
+          } label: {
+            HStack(spacing: 11) {
+              MaisIconTile(
+                size: 30,
+                radius: 8,
+                symbol: "text.bubble",
+                tint: isPending ? MaisTheme.lavender : (session.running ? MaisTheme.cyan : MaisTheme.ink2),
+                fill: isPending ? MaisTheme.accentTint : (session.running ? MaisTheme.cyanTint : MaisTheme.subtle)
+              )
+
+              VStack(alignment: .leading, spacing: 2) {
+                Text(session.label)
+                  .font(.system(size: 15, weight: .medium))
+                  .foregroundStyle(MaisTheme.ink)
+                  .lineLimit(1)
+                if let folder {
+                  Text(folder)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MaisTheme.ink3)
+                    .lineLimit(1)
+                }
+              }
+
+              Spacer(minLength: 6)
+
+              if isPending {
+                Circle().fill(MaisTheme.lavender).frame(width: 8, height: 8)
+              } else if session.running {
+                MaisDotMatrix(size: 12, color: MaisTheme.cyan, active: active && openDestination == nil)
+              } else {
+                Image(systemName: "chevron.right")
+                  .font(.system(size: 11, weight: .semibold))
+                  .foregroundStyle(MaisTheme.ink3)
+              }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(WorkspaceRowPressStyle())
+        }
+      }
+    } else {
+      ProgressView()
+        .tint(MaisTheme.lavender)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+    }
+  }
+
+  private func shortenedCwd(_ cwd: String?) -> String? {
+    guard let trimmed = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+      return nil
+    }
+    let last = URL(fileURLWithPath: trimmed).lastPathComponent
+    return last.isEmpty || last == "/" ? trimmed : last
+  }
+
+  // MARK: - Actions & Networking (preserved)
 
   private func openJoined(_ bot: JoinedBotSession, snapshot: Snapshot) {
     let node = snapshot.nodeByID[bot.serverId]
@@ -490,99 +834,6 @@ struct WorkspaceView: View {
       return liveTitle
     }
     return record.label
-  }
-
-  private func recentSubtitle(for record: RecentBotRecord, node: HubNode?) -> String {
-    let server = node?.displayName ?? record.serverName ?? record.serverId
-    let preview = [record.lastMessageText, record.summaryText]
-      .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .first { !$0.isEmpty }
-    if let preview {
-      return "\(server) · \(preview)"
-    }
-    return server
-  }
-
-  private func nodeCard(_ node: HubNode, snapshot: Snapshot) -> some View {
-    let isExpanded = expanded.contains(node.id)
-    let connecting = node.status == "connecting"
-    return VStack(alignment: .leading, spacing: 0) {
-      Button {
-        if isExpanded { expanded.remove(node.id) }
-        else { expanded.insert(node.id) }
-      } label: {
-        HStack(spacing: 11) {
-          Image(systemName: "server.rack")
-            .font(.system(size: 17, weight: .medium))
-            .foregroundStyle(MaisTheme.lavender)
-            .frame(width: 38, height: 38)
-            .background(MaisTheme.accent.opacity(0.19), in: RoundedRectangle(cornerRadius: 11))
-            .accessibilityHidden(true)
-          Text(node.displayName).font(.subheadline.weight(.semibold)).lineLimit(2)
-          Spacer(minLength: 3)
-          MaisStatus(title: node.online ? "在线" : (connecting ? "连接中" : "离线"),
-                     color: node.online ? MaisTheme.green : (connecting ? MaisTheme.cyan : MaisTheme.muted))
-          Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(MaisTheme.muted)
-        }
-        .padding(12)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityHint(isExpanded ? "折叠会话" : "展开会话")
-
-      if isExpanded {
-        VStack(alignment: .leading, spacing: 6) {
-          sessionRows(node, snapshot: snapshot)
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 10)
-        .task(id: node.online) {
-          if node.online && sessions[node.id] == nil { await load(node) }
-        }
-      }
-    }
-    .maisPanel()
-  }
-
-  @ViewBuilder
-  private func sessionRows(_ node: HubNode, snapshot: Snapshot) -> some View {
-    if !node.online {
-      Text("节点离线").font(.footnote).foregroundStyle(MaisTheme.muted).padding(10)
-    } else if let error = errors[node.id] {
-      Text(error).font(.footnote).foregroundStyle(MaisTheme.muted).padding(.horizontal, 10)
-      Button("重试") { Task { await load(node) } }.font(.footnote).padding(10)
-    } else if let items = sessions[node.id] {
-      if items.isEmpty { Text("暂无会话").font(.footnote).foregroundStyle(MaisTheme.muted).padding(10) }
-      ForEach(items) { session in
-        Button {
-          openSession(node: node, session: session, snapshot: snapshot)
-        } label: {
-          HStack(spacing: 9) {
-            Image(systemName: "text.bubble")
-              .font(.footnote)
-              .foregroundStyle(MaisTheme.muted)
-              .accessibilityHidden(true)
-            Text(session.label).font(.subheadline).lineLimit(1)
-            Spacer(minLength: 4)
-            if pending[node.id]?.contains(session.sessionId) == true {
-              MaisStatus(title: "待处理", color: MaisTheme.lavender)
-            } else if session.running {
-              MaisStatus(title: "运行中", color: MaisTheme.cyan)
-            }
-            Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(MaisTheme.muted)
-          }
-          .padding(.horizontal, 10)
-          .frame(minHeight: 44)
-          .background(MaisTheme.inset, in: RoundedRectangle(cornerRadius: 10))
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-      }
-    } else {
-      ProgressView().padding(10)
-    }
   }
 
   private func openSession(node: HubNode, session: NodeSession, snapshot: Snapshot) {
@@ -701,18 +952,21 @@ struct WorkspaceView: View {
       let list = try await api.joinedBots()
       try Task.checkCancellation()
       joinedBotList = list
+      joinedError = nil
     } catch {
+      guard !Task.isCancelled else { return }
       if (error as? HubFailure)?.status == 401 { expire() }
+      else { joinedError = error.localizedDescription }
     }
   }
 
   private func follow() async {
     var backoffSeconds = 1
     while !Task.isCancelled {
-      await loadNodes()
+      async let nodesRefresh: Void = loadNodes()
       async let recentRefresh: Void = loadRecentBots()
       async let joinedRefresh: Void = loadJoinedBots()
-      _ = await (recentRefresh, joinedRefresh)
+      _ = await (nodesRefresh, recentRefresh, joinedRefresh)
       botsLoaded = true
       guard !Task.isCancelled, notice == nil else { return }
       do {
@@ -807,5 +1061,13 @@ struct WorkspaceView: View {
   private func report(_ error: Error) {
     if (error as? HubFailure)?.status == 401 { expire() }
     else if !Task.isCancelled { notice = error.localizedDescription }
+  }
+}
+
+private struct WorkspaceRowPressStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .background(configuration.isPressed ? Color.white.opacity(0.04) : Color.clear)
+      .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
   }
 }
