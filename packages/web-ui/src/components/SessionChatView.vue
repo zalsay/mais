@@ -92,7 +92,7 @@ function cancelEditUserMessage(): void {
 async function submitEditUserMessage(): Promise<void> {
   const text = editingUserText.value.trim()
   if (!text) return
-  const mode = session.value.running ? sendMode.value : 'queue'
+  const mode = sendMode.value
   cancelEditUserMessage()
   try {
     await store.sendPrompt(text, mode)
@@ -258,13 +258,6 @@ watch(
   },
 )
 
-watch(
-  () => session.value?.running,
-  (isRunning) => {
-    if (!isRunning) sendMode.value = 'queue'
-  },
-)
-
 watch(() => store.isDrawerOpen, (open) => {
   if (open && session.value?.serverId && !expandedSwitcherServers.value.has(session.value.serverId)) {
     const next = new Set(expandedSwitcherServers.value)
@@ -366,7 +359,7 @@ async function handleSubmitPrompt(
 ): Promise<void> {
   const val = promptText.value.trim()
   if (!val && attachments.length === 0) return
-  const mode = session.value.running ? (overrideMode ?? sendMode.value) : 'queue'
+  const mode = overrideMode ?? sendMode.value
   promptText.value = ''
   try {
     await store.sendPrompt(val, mode, attachments)
@@ -843,9 +836,14 @@ watch(() => session.value?.queue.map(item => item.id), (ids) => {
                       <span class="truncate max-w-44">{{ att.name }}</span>
                     </span>
                   </div>
-                  <div v-if="m.text" class="whitespace-pre-wrap">
-                    <span v-if="m.isSteer" class="inline-block mr-1.5 px-1.5 py-0.5 rounded bg-slate-950/20 text-[10px] font-mono">STEER</span>
-                    {{ m.text }}
+                  <div v-if="m.text || m.isSteer" class="whitespace-pre-wrap">
+                    <span
+                      v-if="m.isSteer"
+                      role="img"
+                      aria-label="引导"
+                      title="引导"
+                      class="material-symbols-outlined mr-1 align-[-2px] text-[16px] leading-none opacity-85"
+                    >subdirectory_arrow_right</span><span v-if="m.text">{{ m.text }}</span>
                   </div>
                 </div>
                 </div>

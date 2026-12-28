@@ -750,6 +750,7 @@ export const useHubStore = defineStore('hub', () => {
           text: message.text,
           time: message.time,
           ...(message.attachments?.length ? { attachments: [...message.attachments] } : {}),
+          ...(message.isSteer ? { isSteer: true } : {}),
           ...(message.steerError ? { steerError: message.steerError } : {}),
         })),
         ...coordinatorRemoteMessages.value].sort((a, b) => a.time - b.time)

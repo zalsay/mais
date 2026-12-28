@@ -8,6 +8,7 @@ export interface NativeMessage {
   readonly text: string
   readonly time: number
   readonly requestId?: string
+  readonly isSteer?: boolean
   readonly attachments?: readonly ChatAttachmentItem[]
 }
 

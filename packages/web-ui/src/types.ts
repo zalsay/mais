@@ -202,6 +202,7 @@ export interface CoordinatorMessage {
   readonly mentions?: readonly string[]
   readonly sessionTarget?: { readonly serverId: string; readonly sessionId: string }
   readonly time: number
+  readonly isSteer?: boolean
   readonly steerError?: string
 }
 

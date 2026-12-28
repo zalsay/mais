@@ -842,7 +842,7 @@ function handleComposerKeydown(event: KeyboardEvent): void {
   }
   if (!event.shiftKey) {
     event.preventDefault()
-    const mode = isCurrentRunning.value && (event.metaKey || event.ctrlKey) ? 'steer' : 'queue'
+    const mode = event.metaKey || event.ctrlKey ? 'steer' : 'queue'
     void submitMessage(mode)
   }
 }
@@ -1780,7 +1780,7 @@ onBeforeUnmount(() => {
                             {{ att.name }}
                           </span>
                         </div>
-                        <span v-if="m.text">{{ m.text }}</span>
+                        <span v-if="m.text"><span v-if="m.isSteer" role="img" aria-label="引导" title="引导" class="material-symbols-outlined bt-steer-badge">subdirectory_arrow_right</span>{{ m.text }}</span>
                         </div>
                       </div>
                       <div v-if="m.text.trim() || formatMessageTime(m.time)" class="bt-urow-actions">
@@ -1966,7 +1966,7 @@ onBeforeUnmount(() => {
                               {{ att.name }}
                             </span>
                           </div>
-                          <span v-if="m.text">{{ m.text }}</span>
+                          <span v-if="m.text"><span v-if="m.isSteer" role="img" aria-label="引导" title="引导" class="material-symbols-outlined bt-steer-badge">subdirectory_arrow_right</span>{{ m.text }}</span>
                           </div>
                         </div>
                         <div v-if="m.text.trim() || formatMessageTime(m.time)" class="bt-urow-actions">
@@ -3901,11 +3901,19 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
-  max-width: 100%;
+  max-width: min(525px, 82%);
+  min-width: 0;
 }
 
 .bt-ubwrap > .bt-ubody {
   min-width: 0;
+}
+
+.bt-steer-badge {
+  font-size: 16px;
+  vertical-align: -3px;
+  margin-right: 4px;
+  opacity: 0.85;
 }
 
 .bt-steer-error {
@@ -3915,7 +3923,8 @@ onBeforeUnmount(() => {
 }
 
 .bt-ubody {
-  max-width: min(525px, 82%);
+  max-width: 100%;
+  width: fit-content;
   box-sizing: border-box;
   background: var(--bt-user);
   color: var(--bt-user-ink);
@@ -3925,7 +3934,8 @@ onBeforeUnmount(() => {
   font-size: 14px;
   line-height: 22px;
   white-space: pre-wrap;
-  word-break: break-word;
+  word-break: normal;
+  overflow-wrap: break-word;
   display: flex;
   flex-direction: column;
   gap: 6px;

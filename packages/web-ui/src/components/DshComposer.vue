@@ -83,6 +83,7 @@ const placeholderText = computed(() => {
       ? '输入中途插话消息（Cmd/Ctrl+Enter 改为排队）…'
       : '输入排队消息，/ 调用指令（Cmd/Ctrl+Enter 改为插话）…'
   }
+  if (props.sendMode === 'steer') return '输入中途插话消息…'
   return '发消息或创建任务，/ 调用指令，拖入或粘贴文件与图片'
 })
 
@@ -341,9 +342,9 @@ function onTextareaKeydown(e: KeyboardEvent): void {
     e.preventDefault()
     const complementary = e.metaKey || e.ctrlKey
     if (isEmpty.value) return
-    const targetMode: 'queue' | 'steer' = props.running
-      ? (complementary ? (props.sendMode === 'queue' ? 'steer' : 'queue') : props.sendMode)
-      : 'queue'
+    const targetMode: 'queue' | 'steer' = complementary
+      ? (props.sendMode === 'queue' ? 'steer' : 'queue')
+      : props.sendMode
     submitWithMode(targetMode)
   }
 }
@@ -353,7 +354,7 @@ function onPrimaryClick(): void {
     emit('cancel')
     return
   }
-  submitWithMode(props.running ? props.sendMode : 'queue')
+  submitWithMode(props.sendMode)
 }
 
 const presetOptions = computed<StudioSelectOption[]>(() =>
@@ -620,7 +621,7 @@ defineExpose({ focus: focusInput })
             </svg>
           </button>
 
-          <div v-if="(presets && presets.length > 0) || running" class="dsh-composer-modes">
+          <div class="dsh-composer-modes">
             <StudioSelect
               v-if="presets && presets.length > 0"
               :model-value="agentPreset || 'standard'"
@@ -635,7 +636,6 @@ defineExpose({ focus: focusInput })
             />
 
             <button
-              v-if="running"
               type="button"
               class="dsh-composer-chip transition-colors"
               :class="sendMode === 'steer'
@@ -696,8 +696,8 @@ defineExpose({ focus: focusInput })
           <button
             type="button"
             class="dsh-composer-primary dsh-composer-send"
-            :title="primaryStops ? '停止生成' : running ? (sendMode === 'steer' ? '插话发送' : '排队发送') : '发送消息'"
-            :aria-label="primaryStops ? '停止生成' : running ? (sendMode === 'steer' ? '插话发送' : '排队发送') : '发送消息'"
+            :title="primaryStops ? '停止生成' : sendMode === 'steer' ? '插话发送' : running ? '排队发送' : '发送消息'"
+            :aria-label="primaryStops ? '停止生成' : sendMode === 'steer' ? '插话发送' : running ? '排队发送' : '发送消息'"
             :disabled="primaryDisabled"
             @mousedown.prevent
             @click="onPrimaryClick"

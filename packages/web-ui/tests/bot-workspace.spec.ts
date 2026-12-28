@@ -2167,3 +2167,15 @@ it('uses auto-fill for the recent Bot card grid so a single card keeps the stand
   expect(tag).toContain('md:grid-cols-[repeat(auto-fill,minmax(min(100%,15.5rem),1fr))]')
   expect(tag).not.toContain('auto-fit')
 })
+
+it('sizing and wrapping rules on user bubbles avoid forcing short lines into extra wraps', async () => {
+  const source = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/BotWorkspaceView.vue'), 'utf8')
+  const wrapBlock = source.slice(source.indexOf('.bt-ubwrap {'), source.indexOf('.bt-steer-error {'))
+  const bodyBlock = source.slice(source.indexOf('.bt-ubody {'), source.indexOf('.dsb-mention-tags {'))
+  expect(wrapBlock).toContain('max-width: min(525px, 82%)')
+  expect(wrapBlock).toContain('min-width: 0')
+  expect(bodyBlock).toContain('max-width: 100%')
+  expect(bodyBlock).toContain('overflow-wrap: break-word')
+  expect(bodyBlock).toContain('word-break: normal')
+  expect(bodyBlock).not.toContain('word-break: break-word')
+})

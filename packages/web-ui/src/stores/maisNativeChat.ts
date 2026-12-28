@@ -32,6 +32,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       role: 'user' as const,
       text: b.text,
       time: b.time,
+      isSteer: true,
       ...(b.requestId ? { requestId: b.requestId } : {}),
       ...(b.steerError ? { steerError: b.steerError } : {}),
     }))
@@ -78,7 +79,9 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   let uncertainRequest: string | undefined
   let stream: AbortController | undefined
   let older: AbortController | undefined
-  let mutation: AbortController | undefined
+  let cancelMutation: AbortController | undefined
+  const promptControllers = new Set<AbortController>()
+  let activePromptCount = 0
   let respondAbort: AbortController | undefined
   let queueAbort: AbortController | undefined
   let goalAbort: AbortController | undefined
@@ -101,8 +104,11 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     stopsStream()
     older?.abort()
     older = undefined
-    mutation?.abort()
-    mutation = undefined
+    cancelMutation?.abort()
+    cancelMutation = undefined
+    for (const controller of promptControllers) controller.abort()
+    promptControllers.clear()
+    activePromptCount = 0
     respondAbort?.abort()
     respondAbort = undefined
     queueAbort?.abort()
@@ -350,21 +356,27 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     body: { text?: string; requestId?: string; mode?: 'queue' | 'steer' },
   ): Promise<void> {
     const url = endpoint.value
-    if (!url || !isValid(url) || mutation || unauthorized) return
-    const controller = mutation = new AbortController()
-    const pending = action === 'prompt' ? submitting : cancelling
-    pending.value = true
+    if (!url || !isValid(url) || unauthorized) return
+    if (action === 'cancel' && cancelMutation) return
+    const controller = new AbortController()
+    if (action === 'cancel') { cancelMutation = controller; cancelling.value = true }
+    else {
+      promptControllers.add(controller)
+      activePromptCount += 1
+      submitting.value = true
+    }
     actionNotice.value = undefined
     uncertainRequest = undefined
+    const isActive = () => action === 'cancel' ? cancelMutation === controller : promptControllers.has(controller)
     try {
       await postNativeChat(url, action, body, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
-      if (mutation === controller && isValid(url) && action === 'cancel' && running.value) cancelRequested.value = true
+      if (isActive() && isValid(url) && action === 'cancel' && running.value) cancelRequested.value = true
     } catch (error) {
       if (action === 'prompt' && body.requestId) {
         pendingQueue.value = pendingQueue.value.filter(item => item.requestId !== body.requestId)
         pendingMessages.value = pendingMessages.value.filter(item => item.requestId !== body.requestId)
       }
-      if (!isValid(url) || mutation !== controller || recordUnauthorized(error)) return
+      if (!isValid(url) || !isActive() || recordUnauthorized(error)) return
       if (action === 'prompt' && !durable.value.some(message => message.role === 'user' && message.requestId === body.requestId)) {
         uncertainRequest = body.requestId
         actionNotice.value = SUBMIT_NOTICE
@@ -374,7 +386,13 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       // Recover reads only; a prompt is never retried automatically.
       reconnect()
     } finally {
-      if (mutation === controller) { mutation = undefined; pending.value = false }
+      if (action === 'cancel') {
+        if (cancelMutation === controller) { cancelMutation = undefined; cancelling.value = false }
+      } else {
+        promptControllers.delete(controller)
+        activePromptCount = Math.max(0, activePromptCount - 1)
+        if (activePromptCount === 0) submitting.value = false
+      }
     }
   }
 
@@ -588,7 +606,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     if (typeof window !== 'undefined') window.removeEventListener('online', onOnline)
     stopAndClear()
   })
-  const canSubmit = computed(() => loaded.value && !submitting.value && !cancelling.value && !unauthorized)
+  const canSubmit = computed(() => loaded.value && !unauthorized)
   return { messages, running, loaded, connected, hasMore, loadingOlder, submitting, cancelling, responding,
     updatingQueueId, updatingGoal, cancelRequested, pendingQuestion, pendingApproval, goal, queue, syncNotice, actionNotice,
     modelDetails, modelPending, modelError, canSubmit, sessionId: sessionIdState,

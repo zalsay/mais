@@ -632,7 +632,7 @@ defineExpose({
                 />
                 <span :style="botTextColorStyle(mentionAppearance(mention, msg.sessionTarget).botColor)">{{ mention }}</span>
               </span>
-              <span>{{ msg.text }}</span>
+              <span v-if="msg.isSteer" role="img" aria-label="引导" title="引导" class="material-symbols-outlined mr-1 align-[-2px] text-[16px] leading-none opacity-85">subdirectory_arrow_right</span><span>{{ msg.text }}</span>
             </div>
             </div>
             <div v-if="msg.text.trim() || formatRecentMessageTime(msg.time)" class="flex items-center gap-0.5 text-studio-muted">

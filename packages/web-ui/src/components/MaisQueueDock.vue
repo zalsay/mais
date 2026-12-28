@@ -62,7 +62,7 @@ function startEdit(item: QueuedMessageItem): void {
   editingId.value = item.id
   editingText.value = item.text
   void nextTick(() => {
-    const input = dockRef.value?.querySelector<HTMLInputElement>('[data-queue-edit-input]')
+    const input = dockRef.value?.querySelector<HTMLTextAreaElement>('[data-queue-edit-input]')
     input?.focus()
     input?.select()
   })
@@ -132,14 +132,15 @@ function copyQueuedText(text: string): void {
           <span v-if="item.pending" class="bt-qdock-tag">发送中</span>
           <span v-else-if="item.placement === 'steering'" class="bt-qdock-tag">插队中</span>
 
-          <input
+          <textarea
             v-if="editingId === item.id"
             v-model="editingText"
             data-queue-edit-input
-            type="text"
+            rows="2"
             aria-label="编辑排队消息内容"
+            title="Enter 保存 · Shift+Enter 换行"
             class="bt-qdock-input"
-            @keydown.enter.prevent="saveEdit(item.id)"
+            @keydown.enter.exact.prevent="saveEdit(item.id)"
             @keydown.esc.prevent="cancelEdit"
           />
           <span v-else class="bt-qdock-preview" :title="item.text">
@@ -174,8 +175,8 @@ function copyQueuedText(text: string): void {
                 type="button"
                 class="bt-qdock-steer"
                 aria-label="立即插队发送"
-                :title="running ? '立即引导发送' : '仅在运行中可用'"
-                :disabled="Boolean(busyItemId) || !running"
+                title="立即引导发送"
+                :disabled="Boolean(busyItemId)"
                 @click="emit('steer', item.id)"
               >
                 <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
@@ -343,8 +344,11 @@ function copyQueuedText(text: string): void {
 .bt-qdock-input {
   flex: 1 1 auto;
   min-width: 0;
-  height: 26px;
-  padding: 0 8px;
+  height: auto;
+  min-height: 32px;
+  padding: 5px 8px;
+  line-height: 20px;
+  resize: vertical;
   border-radius: 7px;
   border: 1px solid var(--bt-accent, var(--color-studio-accent, #6567ce));
   background: transparent;
