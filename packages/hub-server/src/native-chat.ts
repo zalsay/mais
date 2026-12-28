@@ -206,7 +206,7 @@ function buildNativeAttachmentMediaUrl(ref: {
   width: number
   height: number
   name?: string
-}): string {
+}, sessionId?: string): string {
   const qs = new URLSearchParams({
     attachmentId: ref.attachmentId,
     mediaType: ref.mediaType,
@@ -215,83 +215,203 @@ function buildNativeAttachmentMediaUrl(ref: {
     height: String(ref.height),
     ...(ref.name ? { name: ref.name } : {}),
   })
+  if (sessionId) qs.set('sessionId', sessionId)
   return `/api/mais-bot/chat/media?${qs.toString()}`
 }
 
-function buildNativePathMediaUrl(filePath: string): string {
+function buildNativePathMediaUrl(filePath: string, sessionId?: string): string {
   const qs = new URLSearchParams({ path: filePath })
+  if (sessionId) qs.set('sessionId', sessionId)
   return `/api/mais-bot/chat/media?${qs.toString()}`
 }
 
-function extractNativeAttachments(content: unknown): NativeMessageAttachment[] {
+const DSH_ATTACHMENT_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const SAFE_RASTER_DATA_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif|bmp|avif));base64,[A-Za-z0-9+/=\s]+$/i
+const SAFE_HTTP_URL_RE = /^https?:\/\//i
+
+function isDshAttachmentMime(raw: unknown): string | undefined {
+  const mimeType = isAllowedImageMime(typeof raw === 'string' ? raw : undefined)
+  return mimeType && DSH_ATTACHMENT_MIMES.has(mimeType) ? mimeType : undefined
+}
+
+function isNativeImageBlockMime(raw: unknown): string | undefined {
+  const mimeType = isAllowedImageMime(typeof raw === 'string' ? raw : undefined)
+  return mimeType
+}
+
+function stripUrlQueryHash(raw: string): string {
+  return raw.split(/[?#]/, 1)[0] ?? ''
+}
+
+function decodeDshFileUri(rawUri: string): { path: string; sessionId?: string } | undefined {
+  if (!rawUri.startsWith('dsh-resource://file/')) return undefined
+  try {
+    const clean = stripUrlQueryHash(rawUri)
+    const rest = clean.slice('dsh-resource://file/'.length).split('/')
+    const scope = rest[0]
+    if (scope === 'session') {
+      const [id, ...segments] = rest.slice(1)
+      if (!id || segments.length === 0) return undefined
+      const path = segments.map(decodeURIComponent).join('/')
+      return { path, ...(path ? { sessionId: decodeURIComponent(id) } : {}) }
+    }
+    if (scope === 'absolute') {
+      const unc = rest[1] === '' && rest.length > 2
+      const decoded = (unc ? rest.slice(2) : rest.slice(1)).map(decodeURIComponent)
+      if (decoded.length === 0 || !decoded[0]) return undefined
+      if (unc) return { path: `//${decoded.join('/')}` }
+      return { path: /^[A-Za-z]:$/.test(decoded[0]) ? decoded.join('/') : `/${decoded.join('/')}` }
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+function resolveNativeImageUrl(
+  rawUrl: unknown,
+  sessionId?: string,
+): { readonly previewUrl?: string; readonly filePath?: string } | undefined {
+  if (typeof rawUrl !== 'string') return undefined
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return undefined
+  if (SAFE_HTTP_URL_RE.test(trimmed)) return { previewUrl: trimmed }
+  const dataMatch = SAFE_RASTER_DATA_RE.exec(trimmed)
+  if (dataMatch) return { previewUrl: trimmed.replace(/\s+/g, '') }
+  if (/^(?:data:|javascript:|vbscript:)/i.test(trimmed)) return undefined
+  if (trimmed.startsWith('/api/mais-bot/chat/media?')) return { previewUrl: trimmed }
+
+  const dshFile = decodeDshFileUri(trimmed)
+  if (dshFile) {
+    if (!imageMimeForPath(dshFile.path)) return undefined
+    const targetSession = dshFile.sessionId || sessionId
+    return { filePath: dshFile.path, previewUrl: buildNativePathMediaUrl(dshFile.path, targetSession) }
+  }
+
+  const cleanApiFile = trimmed.replace(/^\.\//, '')
+  if (cleanApiFile.startsWith('/api/file?') || cleanApiFile.startsWith('api/file?')) {
+    try {
+      const filePath = new URLSearchParams(cleanApiFile.slice(cleanApiFile.indexOf('?') + 1)).get('path')?.trim()
+      if (!filePath || !imageMimeForPath(filePath)) return undefined
+      return { filePath, previewUrl: buildNativePathMediaUrl(filePath, sessionId) }
+    } catch {
+      return undefined
+    }
+  }
+
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      let filePath = decodeURIComponent(new URL(trimmed).pathname)
+      if (/^\/[A-Za-z]:[/\\]/.test(filePath)) filePath = filePath.slice(1)
+      if (!imageMimeForPath(filePath)) return undefined
+      return { filePath, previewUrl: buildNativePathMediaUrl(filePath, sessionId) }
+    } catch {
+      return undefined
+    }
+  }
+
+  if (trimmed.startsWith('//') || (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[A-Za-z]:[/\\]/.test(trimmed))) {
+    return undefined
+  }
+  const cleanPath = stripUrlQueryHash(trimmed)
+  if (!imageMimeForPath(cleanPath)) return undefined
+  try {
+    const decodedPath = decodeURIComponent(cleanPath)
+    return { filePath: decodedPath, previewUrl: buildNativePathMediaUrl(decodedPath, sessionId) }
+  } catch {
+    return undefined
+  }
+}
+
+function extractNativeAttachments(content: unknown, sessionId?: string): NativeMessageAttachment[] {
   if (!Array.isArray(content)) return []
   const items: NativeMessageAttachment[] = []
   for (const raw of content) {
     const block = object(raw)
     if (!block) continue
-    if (block.type === 'image') {
-      const ref = object(block.attachment)
+    const ref = object(block.attachment)
+    const source = object(block.source)
+    const rawMime = block.mediaType ?? ref?.mediaType ?? source?.media_type ?? source?.mediaType
+    const rawName = block.name ?? ref?.name
+    const isFileImage = block.type === 'file'
+      && (Boolean(isNativeImageBlockMime(rawMime)) || (typeof rawName === 'string' && Boolean(imageMimeForPath(rawName))))
+    if (block.type === 'image' || isFileImage) {
+      const refMime = isDshAttachmentMime(ref?.mediaType)
       if (ref
         && typeof ref.attachmentId === 'string' && ref.attachmentId
-        && typeof ref.mediaType === 'string'
+        && refMime
         && typeof ref.bytes === 'number' && Number.isSafeInteger(ref.bytes) && ref.bytes > 0
         && typeof ref.width === 'number' && Number.isSafeInteger(ref.width) && ref.width > 0
         && typeof ref.height === 'number' && Number.isSafeInteger(ref.height) && ref.height > 0) {
-        const mimeType = isAllowedImageMime(ref.mediaType)
         const name = (typeof ref.name === 'string' && ref.name.trim())
           || (typeof block.name === 'string' && block.name.trim())
           || '图片'
-        if (mimeType) {
-          items.push({
-            kind: 'image',
-            name,
-            mimeType,
-            size: ref.bytes,
-            previewUrl: buildNativeAttachmentMediaUrl({
-              attachmentId: ref.attachmentId,
-              mediaType: mimeType,
-              bytes: ref.bytes,
-              width: ref.width,
-              height: ref.height,
-              ...(typeof ref.name === 'string' && ref.name.trim() ? { name: ref.name.trim() } : {}),
-            }),
-          })
-          continue
-        }
+        items.push({
+          kind: 'image',
+          name,
+          mimeType: refMime,
+          size: ref.bytes,
+          previewUrl: buildNativeAttachmentMediaUrl({
+            attachmentId: ref.attachmentId,
+            mediaType: refMime,
+            bytes: ref.bytes,
+            width: ref.width,
+            height: ref.height,
+            ...(typeof ref.name === 'string' && ref.name.trim() ? { name: ref.name.trim() } : {}),
+          }, sessionId),
+        })
+        continue
       }
-      const rawMime = typeof block.mediaType === 'string' ? block.mediaType : (typeof ref?.mediaType === 'string' ? ref.mediaType : undefined)
-      const mimeType = isAllowedImageMime(rawMime)
+      const mimeType = isNativeImageBlockMime(rawMime)
       const name = (typeof block.name === 'string' && block.name.trim())
         || (typeof ref?.name === 'string' && ref.name.trim())
         || '图片'
-      if (typeof block.data === 'string' && block.data && mimeType && mimeType !== 'image/svg+xml') {
+      const inlineData = (typeof block.data === 'string' && block.data)
+        ? block.data
+        : (source && typeof source.data === 'string' ? source.data : undefined)
+      const inlineMime = mimeType ?? isDshAttachmentMime(source?.media_type ?? source?.mediaType)
+      const size = typeof ref?.bytes === 'number'
+        ? ref.bytes
+        : (typeof block.size === 'number' ? block.size : undefined)
+      if (inlineData && inlineMime && inlineMime !== 'image/svg+xml') {
         items.push({
           kind: 'image',
           name,
-          mimeType,
-          ...(typeof ref?.bytes === 'number' ? { size: ref.bytes } : {}),
-          previewUrl: `data:${mimeType};base64,${block.data}`,
+          mimeType: inlineMime,
+          ...(size !== undefined ? { size } : {}),
+          previewUrl: `data:${inlineMime};base64,${inlineData.replace(/\s+/g, '')}`,
         })
-      } else if (typeof block.path === 'string' && block.path.trim()) {
-        const pathMime = imageMimeForPath(block.path)
-        if (pathMime) {
-          items.push({
-            kind: 'image',
-            name: (typeof block.name === 'string' && block.name.trim()) || basename(block.path) || '图片',
-            mimeType: pathMime,
-            previewUrl: buildNativePathMediaUrl(block.path.trim()),
-          })
-        }
-      } else if (typeof block.url === 'string' && /^https?:\/\//i.test(block.url.trim())) {
-        items.push({
-          kind: 'image',
-          name,
-          ...(mimeType ? { mimeType } : {}),
-          previewUrl: block.url.trim(),
-        })
+        continue
       }
+      if (typeof block.path === 'string' && imageMimeForPath(block.path)) {
+        const cleanPath = block.path.trim()
+        items.push({
+          kind: 'image',
+          name: (typeof block.name === 'string' && block.name.trim()) || basename(cleanPath) || '图片',
+          mimeType: imageMimeForPath(cleanPath),
+          ...(size !== undefined ? { size } : {}),
+          previewUrl: buildNativePathMediaUrl(cleanPath, sessionId),
+        })
+        continue
+      }
+      const fromUrl = resolveNativeImageUrl(block.url, sessionId)
+      if (fromUrl?.previewUrl) {
+        items.push({
+          kind: 'image',
+          name: name === '图片' && fromUrl.filePath ? (basename(fromUrl.filePath) || name) : name,
+          ...(mimeType ? { mimeType } : {}),
+          ...(size !== undefined ? { size } : {}),
+          previewUrl: fromUrl.previewUrl,
+        })
+        continue
+      }
+      items.push({
+        kind: 'image',
+        name,
+        ...(mimeType ? { mimeType } : {}),
+        ...(size !== undefined ? { size } : {}),
+      })
     } else if (block.type === 'file') {
-      const ref = object(block.attachment)
       items.push({
         kind: 'file',
         name: (typeof block.name === 'string' && block.name.trim())
@@ -305,7 +425,7 @@ function extractNativeAttachments(content: unknown): NativeMessageAttachment[] {
 }
 
 /** Do not publish raw DSH records (which include prompts, tools, and model context). */
-export function projectNativeMessage(record: unknown): NativeChatMessage | undefined {
+export function projectNativeMessage(record: unknown, sessionId?: string): NativeChatMessage | undefined {
   const event = object(object(record)?.event)
   const seq = seqOf(event?.seq)
   const time = seqOf(event?.time)
@@ -316,7 +436,7 @@ export function projectNativeMessage(record: unknown): NativeChatMessage | undef
     if (source?.kind !== 'user') return undefined
     const text = publicUserText(blocks(data.content), source.rpcId)
     if (text === undefined) return undefined
-    const attachments = extractNativeAttachments(data.content)
+    const attachments = extractNativeAttachments(data.content, sessionId)
     if (!text.trim() && attachments.length === 0) return undefined
     const id = requestId.safeParse(source.rpcId)
     return {
@@ -333,7 +453,7 @@ export function projectNativeMessage(record: unknown): NativeChatMessage | undef
     const message = object(data.message)
     if (object(message?.source)?.kind !== 'model') return undefined
     const text = blocks(message?.content)
-    const attachments = extractNativeAttachments(message?.content)
+    const attachments = extractNativeAttachments(message?.content, sessionId)
     if (text.trim() || attachments.length > 0) {
       return {
         id: `native-${seq}`,
@@ -354,7 +474,7 @@ export function projectNativeMessage(record: unknown): NativeChatMessage | undef
       if (!toolBlock || (toolBlock.type !== 'tool-result' && typeof toolBlock.toolCallId !== 'string' && typeof toolBlock.callId !== 'string')) {
         continue
       }
-      attachments.push(...extractNativeAttachments(toolBlock.content).filter(att => att.kind === 'image'))
+      attachments.push(...extractNativeAttachments(toolBlock.content, sessionId).filter(att => att.kind === 'image'))
     }
     if (attachments.length > 0) {
       return { id: `native-${seq}`, seq, time, role: 'assistant', text: '', attachments }
@@ -374,7 +494,7 @@ export function projectNativeMessage(record: unknown): NativeChatMessage | undef
         kind: 'image',
         name: desc || basename(file.path.trim()) || '图片',
         mimeType,
-        previewUrl: buildNativePathMediaUrl(file.path.trim()),
+        previewUrl: buildNativePathMediaUrl(file.path.trim(), sessionId),
       })
     }
     if (attachments.length > 0) {
@@ -528,11 +648,12 @@ function shapePage(
     queue?: NativeQueueItem[]
     goal?: NativeGoalState | null
   },
+  sessionId?: string,
 ) {
   if (!Array.isArray(raw.records)) throw new Error('DSH omitted chat records')
   const records = raw.records as unknown[]
   const messages = records.flatMap(record => {
-    const message = projectNativeMessage(record)
+    const message = projectNativeMessage(record, sessionId)
     return message ? [message] : []
   })
   const earliestSeq = records.map(record => seqOf(object(object(record)?.event)?.seq)).find(seq => seq !== undefined)
@@ -816,7 +937,7 @@ export function registerNativeChatRoutes(
           ?? visibleQuestion(target.owner, projectNativeUserQuestionsProjection(projections?.values?.userQuestions)),
         queue: projectNativeQueue(state.queue),
         goal: projectNativeGoal(projections?.values?.goal, liveGoal),
-      })
+      }, sessionId)
       return { sessionId, ...shaped }
     } catch {
       return unavailable(reply)
@@ -1040,12 +1161,15 @@ export function registerNativeChatRoutes(
       token: target.runtime.token,
       maxBodyBytes: 24_000_000,
     })
+    const mediaSessionId = typeof q.sessionId === 'string' && q.sessionId.trim() && q.sessionId.trim().length <= 256
+      ? q.sessionId.trim()
+      : target.runtime.sessionId
     try {
       if (typeof q.attachmentId === 'string' && q.attachmentId.trim()) {
         const attachment = parseAttachmentQuery(q)
         if (!attachment) return reply.code(400).send({ error: 'invalid_attachment_query' })
         const value = await mediaClient.call<{ data?: unknown }>('session/attachment', {
-          sessionId: target.runtime.sessionId,
+          sessionId: mediaSessionId,
           attachment,
         }, signal)
         const buffer = decodeTypertBytes(value?.data)
@@ -1070,7 +1194,7 @@ export function registerNativeChatRoutes(
       let resolvedPath = rawPath
       if (!resolvedPath.startsWith('/') && !/^[A-Za-z]:[/\\]/.test(resolvedPath)) {
         const stat = await mediaClient.callDirect<{ absolutePath?: string }>('workspaceFiles/stat', {
-          workspaceFileScopeId: target.runtime.sessionId,
+          workspaceFileScopeId: mediaSessionId,
           path: resolvedPath,
         }, signal)
         if (typeof stat?.absolutePath !== 'string' || !stat.absolutePath) {
@@ -1413,7 +1537,7 @@ export function registerNativeChatRoutes(
                 pendingApproval: bufferedApproval ?? snapshotPending.pendingApproval,
                 queue: latestQueue,
                 goal: latestGoal,
-              }),
+              }, sessionId),
             })
             bufferedQuestion = undefined
             bufferedApproval = undefined
@@ -1468,7 +1592,7 @@ export function registerNativeChatRoutes(
               }
               if (latestGoal?.phase === 'active') refreshGoalActivation()
             }
-            const message = projectNativeMessage(value)
+            const message = projectNativeMessage(value, sessionId)
             if (message) emit({ type: 'message', message })
           }
         } catch {

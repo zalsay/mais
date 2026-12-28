@@ -50,7 +50,7 @@ import {
   upsertRecentBotRecord,
   type RecentBotRecord,
 } from '../utils/botWorkspace.js'
-import { basenameOfPath, buildNodeMediaUrl, isImageFilePath } from '../utils/mediaUrl.js'
+import { basenameOfPath, buildNodeMediaUrl, isImageFilePath, resolveMarkdownImageSrc } from '../utils/mediaUrl.js'
 import { groupSessionsByTitle, isWorkspaceVisibleSession } from '../utils/sessionGroups.js'
 
 export interface TimelineMediaContext {
@@ -261,6 +261,12 @@ function extractAttachmentsFromBlocks(content: unknown, mediaCtx?: TimelineMedia
       size?: number
       url?: string
       path?: string
+      source?: {
+        type?: string
+        data?: string
+        mediaType?: string
+        media_type?: string
+      }
       attachment?: {
         attachmentId?: string
         name?: string
@@ -270,11 +276,16 @@ function extractAttachmentsFromBlocks(content: unknown, mediaCtx?: TimelineMedia
         height?: number
       }
     }
-    if (block.type === 'image') {
-      const ref = block.attachment
+    const ref = block.attachment
+    const rawMime = block.mediaType ?? ref?.mediaType
+    const rawName = block.name ?? ref?.name
+    const isFileImage = block.type === 'file'
+      && ((typeof rawMime === 'string' && rawMime.toLowerCase().startsWith('image/'))
+        || (typeof rawName === 'string' && isImageFilePath(rawName)))
+    if (block.type === 'image' || isFileImage) {
       if (ref
         && typeof ref.attachmentId === 'string' && ref.attachmentId
-        && typeof ref.mediaType === 'string' && ref.mediaType.startsWith('image/')
+        && typeof ref.mediaType === 'string' && /^image\/(?:png|jpeg|jpg|webp|gif)$/i.test(ref.mediaType)
         && typeof ref.bytes === 'number' && Number.isSafeInteger(ref.bytes) && ref.bytes > 0
         && typeof ref.width === 'number' && Number.isSafeInteger(ref.width) && ref.width > 0
         && typeof ref.height === 'number' && Number.isSafeInteger(ref.height) && ref.height > 0) {
@@ -300,15 +311,16 @@ function extractAttachmentsFromBlocks(content: unknown, mediaCtx?: TimelineMedia
         })
         continue
       }
-      const mimeType = block.mediaType ?? ref?.mediaType
-      const name = block.name ?? ref?.name ?? '图片'
-      if (typeof block.data === 'string' && block.data && mimeType && /^image\/(?:png|jpeg|jpg|webp|gif|bmp|avif)$/i.test(mimeType)) {
+      const mimeType = rawMime ?? block.source?.media_type ?? block.source?.mediaType
+      const name = block.name ?? ref?.name ?? (typeof block.path === 'string' ? basenameOfPath(block.path) : undefined) ?? '图片'
+      const inlineData = typeof block.data === 'string' && block.data ? block.data : block.source?.data
+      if (typeof inlineData === 'string' && inlineData && mimeType && /^image\/(?:png|jpeg|jpg|webp|gif|bmp|avif)$/i.test(mimeType)) {
         items.push({
           kind: 'image',
           name,
           mimeType,
-          size: ref?.bytes,
-          previewUrl: `data:${mimeType};base64,${block.data}`,
+          size: ref?.bytes ?? block.size,
+          previewUrl: `data:${mimeType};base64,${inlineData.replace(/\s+/g, '')}`,
         })
       } else if (typeof block.path === 'string' && isImageFilePath(block.path)) {
         const cleanPath = block.path.trim()
@@ -318,15 +330,22 @@ function extractAttachmentsFromBlocks(content: unknown, mediaCtx?: TimelineMedia
           filePath: cleanPath,
           ...(mediaCtx ? { previewUrl: buildNodeMediaUrl({ ...mediaCtx, path: cleanPath }) } : {}),
         })
-      } else if (typeof block.url === 'string' && /^https?:\/\//i.test(block.url.trim())) {
-        items.push({
-          kind: 'image',
-          name,
-          mimeType,
-          previewUrl: block.url.trim(),
-        })
       } else {
-        items.push({ kind: 'image', name, mimeType, size: ref?.bytes })
+        const resolvedUrl = resolveMarkdownImageSrc(
+          block.url,
+          mediaCtx ? { kind: 'node', ...mediaCtx } : undefined,
+        )
+        if (resolvedUrl) {
+          items.push({
+            kind: 'image',
+            name,
+            mimeType,
+            size: ref?.bytes ?? block.size,
+            previewUrl: resolvedUrl,
+          })
+        } else {
+          items.push({ kind: 'image', name, mimeType, size: ref?.bytes ?? block.size })
+        }
       }
     } else if (block.type === 'file') {
       items.push({

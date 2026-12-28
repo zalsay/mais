@@ -1,3 +1,4 @@
+import { resolveEffectiveBaseUrl } from '../api/hubClient.js'
 import type { ChatImageAttachmentRef } from '../types.js'
 
 const IMAGE_EXTENSIONS = new Set([
@@ -28,12 +29,13 @@ export type MarkdownImageContext =
   | {
       readonly kind: 'native'
       readonly baseUrl?: string
+      readonly sessionId?: string
       readonly cwd?: string
     }
 
 function normalizedBasePrefix(baseUrl?: string): string {
-  const trimmed = baseUrl?.trim() ?? ''
-  return trimmed ? trimmed.replace(/\/+$/, '') : ''
+  const resolved = resolveEffectiveBaseUrl(baseUrl?.trim() ?? '')
+  return resolved ? resolved.replace(/\/+$/, '') : ''
 }
 
 function stripQueryAndHash(rawPath: string): string {
@@ -84,6 +86,7 @@ export function buildNodeMediaUrl(params: {
 
 export function buildNativeMediaUrl(params: {
   readonly baseUrl?: string
+  readonly sessionId?: string
   readonly attachment?: ChatImageAttachmentRef
   readonly path?: string
 }): string {
@@ -98,27 +101,29 @@ export function buildNativeMediaUrl(params: {
   } else if (params.path) {
     qs.set('path', params.path)
   }
+  if (params.sessionId) qs.set('sessionId', params.sessionId)
   const prefix = normalizedBasePrefix(params.baseUrl)
   return `${prefix}/api/mais-bot/chat/media?${qs.toString()}`
 }
 
-function buildContextPathMediaUrl(filePath: string, ctx: MarkdownImageContext): string {
+function buildContextPathMediaUrl(filePath: string, ctx: MarkdownImageContext, sessionIdOverride?: string): string {
   if (ctx.kind === 'node') {
     return buildNodeMediaUrl({
       baseUrl: ctx.baseUrl,
       token: ctx.token,
       serverId: ctx.serverId,
-      sessionId: ctx.sessionId,
+      sessionId: sessionIdOverride ?? ctx.sessionId,
       path: filePath,
     })
   }
   return buildNativeMediaUrl({
     baseUrl: ctx.baseUrl,
     path: filePath,
+    sessionId: sessionIdOverride ?? ctx.sessionId,
   })
 }
 
-function decodeDshResourcePath(uri: string): string | undefined {
+function decodeDshResource(uri: string): { path: string; sessionId?: string } | undefined {
   if (!uri.startsWith(DSH_RESOURCE_FILE_PREFIX)) return undefined
   try {
     const clean = stripQueryAndHash(uri)
@@ -127,7 +132,8 @@ function decodeDshResourcePath(uri: string): string | undefined {
     if (scope === 'session') {
       const [, id, ...segments] = rest
       if (!id || segments.length === 0) return undefined
-      return segments.map(decodeURIComponent).join('/')
+      const path = segments.map(decodeURIComponent).join('/')
+      return { path, ...(path ? { sessionId: decodeURIComponent(id) } : {}) }
     }
     if (scope === 'absolute') {
       const segments = rest.slice(1)
@@ -135,8 +141,8 @@ function decodeDshResourcePath(uri: string): string | undefined {
       const unc = segments[0] === '' && segments.length > 1
       const decoded = (unc ? segments.slice(1) : segments).map(decodeURIComponent)
       if (decoded.length === 0 || !decoded[0]) return undefined
-      if (unc) return `//${decoded.join('/')}`
-      return /^[A-Za-z]:$/.test(decoded[0]) ? decoded.join('/') : `/${decoded.join('/')}`
+      if (unc) return { path: `//${decoded.join('/')}` }
+      return { path: /^[A-Za-z]:$/.test(decoded[0]) ? decoded.join('/') : `/${decoded.join('/')}` }
     }
     return undefined
   } catch {
@@ -181,10 +187,10 @@ export function resolveMarkdownImageSrc(
     return `${prefix}${trimmed}`
   }
 
-  const dshPath = decodeDshResourcePath(trimmed)
-  if (dshPath) {
-    if (!isImageFilePath(dshPath)) return undefined
-    return ctx ? buildContextPathMediaUrl(dshPath, ctx) : undefined
+  const dshFile = decodeDshResource(trimmed)
+  if (dshFile) {
+    if (!isImageFilePath(dshFile.path)) return undefined
+    return ctx ? buildContextPathMediaUrl(dshFile.path, ctx, dshFile.sessionId) : undefined
   }
 
   const apiFilePath = extractApiFilePath(trimmed)

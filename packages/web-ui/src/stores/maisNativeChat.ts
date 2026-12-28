@@ -87,6 +87,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   let retryCount = 0
   let extendedHistory = false
   let sessionId: string | undefined
+  const sessionIdState = ref<string | undefined>()
   let unauthorized = false
 
   function stopsStream() {
@@ -130,6 +131,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     retryCount = 0
     extendedHistory = false
     sessionId = undefined
+    sessionIdState.value = undefined
     unauthorized = false
     uncertainRequest = syncNotice.value = actionNotice.value = undefined
   }
@@ -225,6 +227,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       transient.value = null
     }
     sessionId = page.sessionId ?? sessionId
+    sessionIdState.value = sessionId
     merge(page.messages)
     loaded.value = true
     trackRunning(page.running)
@@ -588,7 +591,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   const canSubmit = computed(() => loaded.value && !submitting.value && !cancelling.value && !unauthorized)
   return { messages, running, loaded, connected, hasMore, loadingOlder, submitting, cancelling, responding,
     updatingQueueId, updatingGoal, cancelRequested, pendingQuestion, pendingApproval, goal, queue, syncNotice, actionNotice,
-    modelDetails, modelPending, modelError, canSubmit,
+    modelDetails, modelPending, modelError, canSubmit, sessionId: sessionIdState,
     retryConnection, submit, cancel, updateQueueItem, updateGoal, respondQuestion, respondApproval, loadOlder,
     setModelDetails, loadModels, updateModel }
 }
