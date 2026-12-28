@@ -10,14 +10,32 @@ const SESSION_EXPIRED = '主 Bot 登录已失效，请重新登录后再试。'
 const SYNC_NOTICE = '主 Bot 连接中断，正在尝试恢复。已提交的消息不会重发。'
 const SUBMIT_NOTICE = '未能确认消息是否受理。请先核对会话记录；系统不会自动重发。'
 
+interface SteerBubble {
+  id: string
+  itemId: string
+  requestId?: string
+  text: string
+  time: number
+  baselineSeq: number
+  steerError?: string
+}
+
 export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, isCurrentAccount: () => boolean = () => true) {
   const durable = ref<NativeMessage[]>([])
   const pendingMessages = ref<Array<NativeMessage & { requestId: string; baselineSeq: number }>>([])
+  const steerBubbles = ref<SteerBubble[]>([])
   const transient = ref<NativeMessage | null>(null)
-  const messages = computed(() => {
-    const base = pendingMessages.value.length === 0
-      ? durable.value
-      : [...durable.value, ...pendingMessages.value]
+  const messages = computed<Array<NativeMessage & { steerError?: string }>>(() => {
+    const steerItems = steerBubbles.value.map(b => ({
+      id: b.id,
+      seq: 0,
+      role: 'user' as const,
+      text: b.text,
+      time: b.time,
+      ...(b.requestId ? { requestId: b.requestId } : {}),
+      ...(b.steerError ? { steerError: b.steerError } : {}),
+    }))
+    const base = [...durable.value, ...pendingMessages.value, ...steerItems]
     return transient.value
       ? [...base, { ...transient.value, id: `transient:${transient.value.id}` }]
       : base
@@ -40,10 +58,17 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   const serverQueue = ref<QueuedMessageItem[]>([])
   const pendingQueue = ref<Array<QueuedMessageItem & { requestId: string }>>([])
   const queue = computed<QueuedMessageItem[]>(() => {
-    if (pendingQueue.value.length === 0) return serverQueue.value
-    const admittedRpcIds = new Set(serverQueue.value.map(item => item.rpcId).filter((id): id is string => Boolean(id)))
-    const unmatched = pendingQueue.value.filter(item => !admittedRpcIds.has(item.requestId))
-    return unmatched.length === 0 ? serverQueue.value : [...serverQueue.value, ...unmatched]
+    let base = serverQueue.value
+    if (pendingQueue.value.length > 0) {
+      const admittedRpcIds = new Set(serverQueue.value.map(item => item.rpcId).filter((id): id is string => Boolean(id)))
+      const unmatched = pendingQueue.value.filter(item => !admittedRpcIds.has(item.requestId))
+      if (unmatched.length > 0) base = [...serverQueue.value, ...unmatched]
+    }
+    const active = steerBubbles.value.filter(b => !b.steerError)
+    if (active.length === 0) return base
+    const hiddenIds = new Set(active.map(b => b.itemId))
+    const hiddenRpcIds = new Set(active.map(b => b.requestId).filter((id): id is string => Boolean(id)))
+    return base.filter(item => !hiddenIds.has(item.id) && !(item.rpcId && hiddenRpcIds.has(item.rpcId)))
   })
   const syncNotice = ref<string>()
   const actionNotice = ref<string>()
@@ -62,6 +87,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   let retryCount = 0
   let extendedHistory = false
   let sessionId: string | undefined
+  const sessionIdState = ref<string | undefined>()
   let unauthorized = false
 
   function stopsStream() {
@@ -100,10 +126,12 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     serverQueue.value = []
     pendingQueue.value = []
     pendingMessages.value = []
+    steerBubbles.value = []
     earliestSeq.value = undefined
     retryCount = 0
     extendedHistory = false
     sessionId = undefined
+    sessionIdState.value = undefined
     unauthorized = false
     uncertainRequest = syncNotice.value = actionNotice.value = undefined
   }
@@ -151,10 +179,24 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     })
   }
 
+  function reconcileSteerBubbles(incoming: readonly NativeMessage[]) {
+    if (steerBubbles.value.length === 0) return
+    const userMessages = [...durable.value, ...incoming].filter(m => m.role === 'user')
+    steerBubbles.value = steerBubbles.value.filter(b => {
+      const matched = userMessages.some(m =>
+        (b.requestId && m.requestId === b.requestId)
+        || (m.seq > b.baselineSeq && m.text.trim() === b.text.trim()),
+      )
+      if (matched) serverQueue.value = serverQueue.value.filter(i => i.id !== b.itemId)
+      return !matched
+    })
+  }
+
   function merge(incoming: readonly NativeMessage[]) {
     durable.value = mergeNativeMessages(durable.value, incoming)
     reconcilePendingQueue(incoming)
     reconcilePendingMessages(incoming)
+    reconcileSteerBubbles(incoming)
     if (uncertainRequest && incoming.some(message => message.role === 'user' && message.requestId === uncertainRequest)) {
       uncertainRequest = undefined
       if (actionNotice.value === SUBMIT_NOTICE) actionNotice.value = undefined
@@ -181,9 +223,11 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       loadingOlder.value = false
       extendedHistory = false
       durable.value = []
+      steerBubbles.value = []
       transient.value = null
     }
     sessionId = page.sessionId ?? sessionId
+    sessionIdState.value = sessionId
     merge(page.messages)
     loaded.value = true
     trackRunning(page.running)
@@ -376,10 +420,29 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     const controller = queueAbort = new AbortController()
     updatingQueueId.value = itemId
     actionNotice.value = undefined
+    const steerItem = action.kind === 'steer' ? queue.value.find(item => item.id === itemId) : undefined
+    const steerBubbleId = steerItem ? `optimistic-user-steer-${itemId}` : undefined
+    if (steerItem && steerBubbleId) {
+      steerBubbles.value = [
+        ...steerBubbles.value.filter(b => b.id !== steerBubbleId),
+        {
+          id: steerBubbleId,
+          itemId,
+          ...(steerItem.rpcId ? { requestId: steerItem.rpcId } : {}),
+          text: steerItem.text,
+          time: Date.now(),
+          baselineSeq: durable.value.reduce((max, message) => Math.max(max, message.seq), 0),
+        },
+      ]
+    }
     try {
       await postNativeChat(url, 'queue', { itemId, action }, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
     } catch (error) {
       if (!isValid(url) || queueAbort !== controller || recordUnauthorized(error)) return
+      if (steerBubbleId) {
+        const detail = error instanceof Error ? error.message : String(error)
+        steerBubbles.value = steerBubbles.value.map(b => b.id === steerBubbleId ? { ...b, steerError: detail } : b)
+      }
       actionNotice.value = '排队消息操作失败，请重试。'
       reconnect()
     } finally {
@@ -528,7 +591,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   const canSubmit = computed(() => loaded.value && !submitting.value && !cancelling.value && !unauthorized)
   return { messages, running, loaded, connected, hasMore, loadingOlder, submitting, cancelling, responding,
     updatingQueueId, updatingGoal, cancelRequested, pendingQuestion, pendingApproval, goal, queue, syncNotice, actionNotice,
-    modelDetails, modelPending, modelError, canSubmit,
+    modelDetails, modelPending, modelError, canSubmit, sessionId: sessionIdState,
     retryConnection, submit, cancel, updateQueueItem, updateGoal, respondQuestion, respondApproval, loadOlder,
     setModelDetails, loadModels, updateModel }
 }

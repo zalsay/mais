@@ -371,6 +371,78 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
   registerJoinedRoutes(`${prefix}/sessions`, authorizeOwner, false)
   registerJoinedRoutes('/api/native-tools/bots', authorizeToolsOwner, true)
 
+  const recentBotsQuery = z.strictObject({ limit: z.coerce.number().int().min(1).max(50).default(8) })
+  app.get('/api/native-tools/recent-bots', async (request, reply) => {
+    const bot = authorizeBuiltInRoster(request, reply, authorizeToolsOwner)
+    if (!bot || !ledger) return
+    const parsed = recentBotsQuery.safeParse(request.query ?? {})
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_query', message: 'limit 必须是 1–50 的整数。' })
+    const activeGrants = grants(bot).filter(grant => active(grant))
+    const items = ledger.listRecentBots(bot.id, parsed.data.limit).map(item => {
+      const grant = activeGrants.find(entry => entry.serverId === item.serverId && entry.sessionId === item.sessionId)
+      return {
+        serverId: item.serverId,
+        sessionId: item.sessionId,
+        ...(item.title ? { title: item.title } : {}),
+        ...(item.serverName ? { serverName: item.serverName } : {}),
+        ...(item.modelLabel ? { modelLabel: item.modelLabel } : {}),
+        ...(item.cwd ? { cwd: item.cwd } : {}),
+        ...(item.lastMessageText ? { lastMessageText: item.lastMessageText } : {}),
+        ...(item.lastMessageAt !== undefined ? { lastMessageAt: item.lastMessageAt } : {}),
+        ...(item.updatedAt !== undefined ? { updatedAt: item.updatedAt } : {}),
+        openedAt: item.openedAt,
+        online: Boolean(registry.getConnection(item.serverId)),
+        joined: Boolean(grant),
+        ...(grant ? { shareId: grant.shareId, canSend: canSend(grant) } : {}),
+      }
+    })
+    return { items }
+  })
+
+  const allSessionsQuery = z.strictObject({
+    serverId: id.optional(),
+    limit: z.coerce.number().int().min(1).max(200).default(60),
+    includeSubagents: z.enum(['true', 'false']).default('false'),
+  })
+  app.get('/api/native-tools/all-sessions', async (request, reply) => {
+    const bot = authorizeBuiltInRoster(request, reply, authorizeToolsOwner)
+    if (!bot || !ledger) return
+    const parsed = allSessionsQuery.safeParse(request.query ?? {})
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_query', message: 'serverId、limit（1–200）或 includeSubagents 参数无效。' })
+    const { serverId, limit, includeSubagents } = parsed.data
+    if (serverId !== undefined && !registry.listNodes().some(node => node.serverId === serverId)) {
+      return reply.code(404).send({ error: 'node_not_found', message: '指定节点不存在。' })
+    }
+    let listed: Awaited<ReturnType<NodeRegistry['listAllSessions']>>
+    try {
+      listed = await untilAbort(registry.listAllSessions(serverId), AbortSignal.timeout(20_000))
+    } catch {
+      return reply.code(503).send({ error: 'sessions_unavailable', message: '读取节点会话列表失败或超时。' })
+    }
+    const activeGrants = grants(bot).filter(grant => active(grant))
+    const matched = listed.items.filter(session => includeSubagents === 'true' || (session.origin !== 'subagent' && !session.parentSessionId))
+    const sessions = matched.slice(0, limit).map(session => {
+      const grant = activeGrants.find(entry => entry.serverId === session.serverId && entry.sessionId === session.sessionId)
+      return {
+        serverId: session.serverId,
+        serverName: session.serverName,
+        sessionId: session.sessionId,
+        ...(session.title ? { title: session.title } : {}),
+        ...(session.cwd ? { cwd: session.cwd } : {}),
+        ...(session.agentPreset ? { agentPreset: session.agentPreset } : {}),
+        running: session.running,
+        blank: session.blank,
+        updatedAt: session.updatedAt,
+        joined: Boolean(grant),
+        ...(grant ? { shareId: grant.shareId } : {}),
+      }
+    })
+    const offlineServers = registry.listNodes()
+      .filter(node => node.status !== 'online' && (serverId === undefined || node.serverId === serverId))
+      .map(node => ({ serverId: node.serverId, name: node.displayName, status: node.status }))
+    return { total: matched.length, returned: sessions.length, sessions, errors: listed.errors, offlineServers }
+  })
+
   app.post('/api/native-tools/bots', { bodyLimit: 12_000 }, async (request, reply) => {
     const bot = authorizeBuiltInRoster(request, reply, authorizeToolsOwner)
     if (!bot || !ledger) return

@@ -145,7 +145,14 @@ describe('Mais native Web access', () => {
       await vi.waitFor(() => {
         expect(store.nativeChat.queue).toEqual([{ id: 'q-1', placement: 'queued', text: '排队第一条' }])
       })
-      await store.nativeChat.updateQueueItem('q-1', { kind: 'steer' })
+      const steerPromise = store.nativeChat.updateQueueItem('q-1', { kind: 'steer' })
+      expect(store.nativeChat.queue).toEqual([])
+      expect(store.nativeChat.messages.at(-1)).toMatchObject({ role: 'user', text: '排队第一条' })
+      expect(store.nativeChat.messages.at(-1)?.steerError).toBeUndefined()
+      expect(store.mainChatMessages.some(message => message.text === '排队第一条' && message.role === 'user')).toBe(true)
+      await steerPromise
+      emit({ type: 'queue', queue: [{ id: 'q-1', placement: 'steering', text: '排队第一条' }] })
+      expect(store.nativeChat.queue).toEqual([])
       const queueCall = fetch.mock.calls.find(([url]) => String(url).endsWith('/chat/queue'))
       expect(queueCall?.[1]?.method).toBe('POST')
       expect(JSON.parse(String(queueCall?.[1]?.body))).toEqual({ itemId: 'q-1', action: { kind: 'steer' } })
@@ -161,13 +168,94 @@ describe('Mais native Web access', () => {
       })
       await store.nativeChat.updateGoal({ kind: 'pause' })
       expect(store.nativeChat.goal?.phase).toBe('paused')
-      emit({ type: 'message', message: { id: 'reply-1', seq: 2, time: 2, role: 'assistant', text: '收到' } })
-      emit({ type: 'message', message: { id: 'reply-2', seq: 3, time: 3, role: 'assistant', text: '处理完成' } })
+      emit({ type: 'message', message: { id: 'user-q1', seq: 2, time: 2, role: 'user', text: '排队第一条', requestId: 'req-q1' } })
+      emit({ type: 'message', message: { id: 'reply-1', seq: 3, time: 3, role: 'assistant', text: '收到' } })
+      emit({ type: 'message', message: { id: 'reply-2', seq: 4, time: 4, role: 'assistant', text: '处理完成' } })
+      emit({ type: 'queue', queue: [] })
       emit({ type: 'state', running: false })
       await vi.waitFor(() => {
-        expect(store.mainChatMessages.map(message => message.text)).toEqual(['已有上下文', '收到', '处理完成'])
+        expect(store.mainChatMessages.map(message => message.text)).toEqual(['已有上下文', '排队第一条', '收到', '处理完成'])
         expect(store.nativeChat.running).toBe(false)
       })
+    } finally { disposePinia(pinia) }
+  })
+
+  it('shows optimistic steer bubble immediately and adds an error marker only when the backend rejects steer', async () => {
+    vi.stubGlobal('location', new URL('https://mais.test/'))
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    const pinia = createPinia()
+    try {
+      const initialHistory = {
+        messages: [{ id: 'ctx', seq: 1, role: 'assistant', text: '上下文', time: 1 }],
+        queue: [{ id: 'q-9', placement: 'queued', text: '稍后插话' }],
+        running: true,
+        hasMore: false,
+      }
+      let stream!: ReadableStreamDefaultController<Uint8Array>
+      const openStream = () => {
+        const body = new ReadableStream<Uint8Array>({ start: controller => { stream = controller } })
+        return { body, controller: stream }
+      }
+      let activeController: ReadableStreamDefaultController<Uint8Array> | undefined
+      const emit = (frame: unknown) => activeController!.enqueue(new TextEncoder().encode(JSON.stringify(frame) + '\n'))
+      const steerResponse = Promise.withResolvers<Response>()
+      let rejectSteer = true
+      const fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+        switch (new URL(url, 'https://mais.test').pathname) {
+          case '/api/mais-bot/native-web': return Response.json({ url: nativePath })
+          case '/api/mais-bot/chat': return Response.json(initialHistory)
+          case '/api/mais-bot/chat/events': {
+            const opened = openStream()
+            activeController = opened.controller
+            init?.signal?.addEventListener('abort', () => {
+              try { opened.controller.close() } catch { /* already closed */ }
+            }, { once: true })
+            return new Response(opened.body, { headers: { 'content-type': 'application/x-ndjson' } })
+          }
+          case '/api/mais-bot/chat/queue':
+            return rejectSteer ? steerResponse.promise : Response.json({ accepted: true }, { status: 202 })
+          default: throw new Error(`Unexpected request: ${url}`)
+        }
+      })
+      vi.stubGlobal('fetch', fetch)
+      const store = useHubStore(pinia)
+      store.currentUser = user('alice')
+      await store.refreshMaisNativeWeb()
+      emit({ type: 'snapshot', ...initialHistory })
+      await vi.waitFor(() => expect(store.nativeChat.connected).toBe(true))
+      await vi.waitFor(() => expect(store.nativeChat.queue).toHaveLength(1))
+
+      const firstAttempt = store.nativeChat.updateQueueItem('q-9', { kind: 'steer' })
+      expect(store.nativeChat.queue).toEqual([])
+      const optimistic = store.mainChatMessages.find(m => m.text === '稍后插话' && m.role === 'user')
+      expect(optimistic).toBeDefined()
+      expect(optimistic?.steerError).toBeUndefined()
+
+      steerResponse.resolve(Response.json({ error: 'steer_unavailable' }, { status: 409 }))
+      await firstAttempt
+      const failed = store.mainChatMessages.find(m => m.id === optimistic!.id)
+      expect(failed?.steerError).toContain('409')
+      await vi.waitFor(() => {
+        expect(fetch.mock.calls.filter(([u]) => String(u).endsWith('/chat/events')).length).toBeGreaterThanOrEqual(2)
+      })
+      emit({ type: 'snapshot', ...initialHistory })
+      await vi.waitFor(() => {
+        expect(store.nativeChat.connected).toBe(true)
+        expect(store.nativeChat.queue).toEqual([expect.objectContaining({ id: 'q-9', text: '稍后插话' })])
+      })
+
+      rejectSteer = false
+      await store.nativeChat.updateQueueItem('q-9', { kind: 'steer' })
+      expect(store.nativeChat.queue).toEqual([])
+      const bubbles = store.mainChatMessages.filter(m => m.text === '稍后插话' && m.role === 'user')
+      expect(bubbles).toHaveLength(1)
+      expect(bubbles[0]?.steerError).toBeUndefined()
+
+      emit({ type: 'message', message: { id: 'u-q9', seq: 2, role: 'user', text: '稍后插话', time: 2, requestId: 'rpc-q9' } })
+      await vi.waitFor(() => {
+        expect(store.nativeChat.messages.some(m => m.id === bubbles[0]!.id)).toBe(false)
+      })
+      expect(store.mainChatMessages.filter(m => m.text === '稍后插话')).toHaveLength(1)
     } finally { disposePinia(pinia) }
   })
 

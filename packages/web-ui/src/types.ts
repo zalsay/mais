@@ -43,6 +43,7 @@ export interface ChatTimelineNode {
   readonly isStreaming?: boolean
   readonly turnEnded?: boolean
   readonly isSteer?: boolean
+  readonly steerError?: string
   readonly noticeKind?: 'error' | 'max-tokens' | 'compaction'
   readonly questionReply?: {
     readonly callId?: string
@@ -201,6 +202,7 @@ export interface CoordinatorMessage {
   readonly mentions?: readonly string[]
   readonly sessionTarget?: { readonly serverId: string; readonly sessionId: string }
   readonly time: number
+  readonly steerError?: string
 }
 
 export interface PublicUserView {

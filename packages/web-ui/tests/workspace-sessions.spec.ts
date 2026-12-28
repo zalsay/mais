@@ -197,3 +197,36 @@ it('shows workspace user messages immediately on send, replaces on downlink echo
     ['system-notice', '发送失败：RPC failed'],
   ])
 })
+
+it('renders queue actions as icon buttons and uses an auto-sized full-width edit textarea in SessionChatView', async () => {
+  const source = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/SessionChatView.vue'), 'utf8')
+  const start = source.indexOf('<!-- QueueDock -->')
+  const end = source.indexOf('<DshComposer', start)
+  expect(start).toBeGreaterThan(-1)
+  const queue = source.slice(start, end)
+
+  expect(queue).toContain('aria-label="编辑排队消息"')
+  expect(queue).toContain('aria-label="插话发送排队消息"')
+  expect(queue).toContain('aria-label="删除排队消息"')
+  expect(queue).not.toContain('>Steer<')
+  expect(queue).toContain('<textarea')
+  expect(queue).toContain('@input="resizeQueueEditor"')
+  expect(queue).toContain('@keydown.enter.exact.prevent="saveEditQueue(item.id)"')
+  expect(queue).toContain('@keydown.esc.prevent="cancelEditQueue"')
+  expect(queue).toContain('aria-label="保存排队消息"')
+  expect(queue).toContain('aria-label="取消编辑排队消息"')
+})
+
+it('renders an exclamation marker in front of user bubbles only when steerError is present', async () => {
+  const cases: Array<{ file: string; marker: string; bubble: string }> = [
+    { file: 'SessionChatView.vue', marker: 'v-if="m.steerError"', bubble: 'bg-studio-accent text-studio-on-accent' },
+    { file: 'BotWorkspaceView.vue', marker: 'v-if="m.steerError"', bubble: '<div class="bt-ubody">' },
+    { file: 'LeftCoordinatorPanel.vue', marker: 'v-if="msg.steerError"', bubble: 'coord-user-bubble w-full rounded-xl' },
+  ]
+  for (const item of cases) {
+    const source = await readFile(resolve(process.cwd(), `packages/web-ui/src/components/${item.file}`), 'utf8')
+    expect(source).toContain(item.marker)
+    expect(source.indexOf(item.marker)).toBeLessThan(source.indexOf(item.bubble))
+    expect(source).toContain('text-rose-')
+  }
+})

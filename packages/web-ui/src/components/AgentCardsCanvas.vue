@@ -953,7 +953,7 @@ watch(
         </button>
       </div>
 
-      <div v-if="recentBotsExpanded" ref="recentGridEl" class="grid grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fit,minmax(min(100%,15.5rem),1fr))] md:gap-5">
+      <div v-if="recentBotsExpanded" ref="recentGridEl" class="grid grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fill,minmax(min(100%,15.5rem),1fr))] md:gap-5">
         <article
           v-for="{ bot, session } in recentBotCards"
           :key="`recent::${bot.key}`"

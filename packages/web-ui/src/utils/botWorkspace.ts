@@ -3,10 +3,12 @@ import type { MaisBotJoinedSession } from '../api/hubClient.js'
 import type {
   ChatAttachmentItem,
   ChatTimelineNode,
+  CoordinatorMessage,
   HubSessionView,
   SessionStatusCategory,
   ToolCallEntry,
 } from '../types.js'
+import type { MarkdownImageContext } from './mediaUrl.js'
 
 import { isWorkspaceVisibleSession } from './sessionGroups.js'
 
@@ -506,6 +508,23 @@ export function extractLatestMessagePreview(
     }
   }
   return undefined
+}
+
+export function resolveMentionMarkdownImageContext(
+  message: Pick<CoordinatorMessage, 'sessionTarget'>,
+  fallback: MarkdownImageContext,
+  options: { readonly baseUrl?: string; readonly token?: string; readonly cwd?: string } = {},
+): MarkdownImageContext {
+  const target = message.sessionTarget
+  if (!target?.serverId || !target.sessionId) return fallback
+  return {
+    kind: 'node',
+    ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
+    ...(options.token ? { token: options.token } : {}),
+    serverId: target.serverId,
+    sessionId: target.sessionId,
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+  }
 }
 
 export function resolveSessionCardPreview(

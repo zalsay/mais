@@ -63,6 +63,7 @@ it('registers joined session, Bot creation and Todo tools with account-scoped HT
   const { tools, execute } = mount({ mode: 'joined' }, credential)
   expect([...tools.keys()]).toEqual([
     'mais_list_tasks', 'mais_create_task', 'mais_update_task', 'mais_notify_acp_plugin_update',
+    'mais_list_recent_bots', 'mais_list_all_sessions',
     'mais_list_bots', 'create_bot', 'mais_read_session', 'mais_send_message',
   ])
   expect(tools.get('mais_send_message')?.parameters).toMatchObject({ required: ['shareId', 'text'], additionalProperties: false })
@@ -118,4 +119,45 @@ it('invokes ACP plugin update notifications through native-tools auth and surfac
     expect(options.body).toBeUndefined()
     expect(new Headers(options.headers).get('authorization')).toBe(`Bearer ${credential}`)
   }
+})
+
+it('lists recent Bots and all node sessions via joined native-tools GET endpoints', async () => {
+  const credential = 'account-tools-fixture-'.repeat(3)
+  const { tools, execute } = mount({ mode: 'joined' }, credential)
+  expect(tools.get('mais_list_recent_bots')?.description?.slice(0, 40)).toContain('最近Bot')
+  expect(tools.get('mais_list_all_sessions')?.description?.slice(0, 40)).toContain('所有节点')
+  const recentPayload = { items: [{ serverId: 'n1', sessionId: 's1', openedAt: 5, online: true, joined: false }] }
+  const sessionsPayload = { total: 1, returned: 1, sessions: [{ serverId: 'n1', sessionId: 's1' }], errors: [], offlineServers: [] }
+  const fetchMock2 = vi.fn()
+    .mockResolvedValueOnce(Response.json(recentPayload))
+    .mockResolvedValueOnce(Response.json(recentPayload))
+    .mockResolvedValueOnce(Response.json(sessionsPayload))
+    .mockResolvedValueOnce(Response.json({ error: 'node_not_found', message: '指定节点不存在。' }, { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ message: 'bad' }, { status: 500 }))
+  vi.stubGlobal('fetch', fetchMock2)
+  await expect(execute('mais_list_recent_bots', {})).resolves.toEqual(recentPayload)
+  await expect(execute('mais_list_recent_bots', { limit: 12 })).resolves.toEqual(recentPayload)
+  await expect(execute('mais_list_all_sessions', { serverId: 'node b', limit: 30, includeSubagents: true })).resolves.toEqual(sessionsPayload)
+  await expect(execute('mais_list_all_sessions', { serverId: 'missing' })).resolves.toMatchObject({ error: 'node_not_found' })
+  await expect(execute('mais_list_all_sessions', {})).rejects.toThrow('读取所有节点会话列表失败')
+
+  expect(fetchMock2.mock.calls.map(([url]) => url)).toEqual([
+    'https://mais.example/dsh-hub/api/native-tools/recent-bots',
+    'https://mais.example/dsh-hub/api/native-tools/recent-bots?limit=12',
+    'https://mais.example/dsh-hub/api/native-tools/all-sessions?serverId=node+b&limit=30&includeSubagents=true',
+    'https://mais.example/dsh-hub/api/native-tools/all-sessions?serverId=missing',
+    'https://mais.example/dsh-hub/api/native-tools/all-sessions',
+  ])
+  for (const [, options] of fetchMock2.mock.calls as Array<[string, RequestInit]>) {
+    expect(options.method).toBe('GET')
+    expect(options.redirect).toBe('error')
+    expect(new Headers(options.headers).get('authorization')).toBe(`Bearer ${credential}`)
+  }
+
+  await expect(execute('mais_list_recent_bots', { limit: 0 })).rejects.toThrow('limit')
+  await expect(execute('mais_list_recent_bots', { limit: 51 })).rejects.toThrow('limit')
+  await expect(execute('mais_list_all_sessions', { limit: 201 })).rejects.toThrow('limit')
+  await expect(execute('mais_list_all_sessions', { includeSubagents: 'true' })).rejects.toThrow('includeSubagents')
+  await expect(execute('mais_list_all_sessions', { serverId: '' })).rejects.toThrow('serverId')
+  expect(fetchMock2).toHaveBeenCalledTimes(5)
 })

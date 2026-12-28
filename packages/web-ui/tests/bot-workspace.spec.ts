@@ -2034,3 +2034,136 @@ describe('DSH per-session model projection & catalog effort resolution', () => {
     }
   })
 })
+
+describe('DSH queue steer optimistic UI', () => {
+  it('shows the steered item as a user bubble immediately, hides interim steering queue state, and marks only failures with steerError', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, removeItem: () => {} })
+    vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5173', pathname: '/' })
+    let socket: (EventTarget & { close: () => void }) | undefined
+    vi.stubGlobal('WebSocket', class extends EventTarget {
+      constructor() { super(); socket = this }
+      close() {}
+    })
+
+    const rpcBodies: Array<{ method?: string; payload?: Record<string, unknown> }> = []
+    let steerFails = false
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, 'https://ui.example.test').pathname
+      if (path === '/api/auth/status') return Response.json({ userAuthEnabled: false })
+      if (path === '/api/mais-bot/native-web') return new Response(null, { status: 404 })
+      if (path === '/api/nodes') {
+        return Response.json({
+          nodes: [{ serverId: 'n1', displayName: 'MacBook', transport: 'reverse', status: 'online' }],
+        })
+      }
+      if (path === '/api/sessions') {
+        return Response.json({
+          items: [{ serverId: 'n1', serverName: 'MacBook', sessionId: 's-steer', updatedAt: 5000, running: true, blank: false }],
+          errors: [],
+        })
+      }
+      if (path === '/api/nodes/n1/rpc') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string; payload?: Record<string, unknown> }
+        rpcBodies.push(body)
+        if (body.method === 'session.history') {
+          return Response.json({ result: { ok: true, value: { hasMore: false, events: [] } } })
+        }
+        if (body.method === 'session.models') {
+          return Response.json({ result: { ok: true, value: { current: { provider: 'p', model: 'm' }, routable: true, groups: [] } } })
+        }
+        if (body.method === 'agentPreset.list') {
+          return Response.json({ result: { ok: true, value: { presets: [] } } })
+        }
+        if (body.method === 'session.updateQueue') {
+          if (steerFails) {
+            return Response.json({ result: { ok: false, error: { code: 'session/steer-unavailable', message: '当前回合已结束，无法引导' } } })
+          }
+          return Response.json({ result: { ok: true, value: { ok: true } } })
+        }
+        return Response.json({ result: { ok: true, value: {} } })
+      }
+      return Response.json({})
+    }))
+
+    const pinia = createPinia()
+    try {
+      const store = useHubStore(pinia)
+      await store.connectHub()
+      await store.openSession('n1', 's-steer')
+      const sendWs = (frame: Record<string, unknown>) => {
+        socket?.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify({ serverId: 'n1', channel: 'mux', rpcId: 'rpc-1', frame }),
+        }))
+      }
+      sendWs({
+        type: 'session/queue',
+        sessionId: 's-steer',
+        items: [{ id: 'q-1', placement: 'queued', message: { content: [{ type: 'text', text: '优先处理这条' }] } }],
+      })
+      expect(store.activeSession?.queue.map(q => q.id)).toEqual(['q-1'])
+
+      const firstSteer = store.updateQueueItem('q-1', { kind: 'steer' })
+      expect(store.activeSession?.queue).toEqual([])
+      expect(store.activeSession?.messages.at(-1)).toMatchObject({
+        id: 'optimistic-user-steer-q-1',
+        role: 'user',
+        text: '优先处理这条',
+      })
+      expect(store.activeSession?.messages.at(-1)?.steerError).toBeUndefined()
+      await firstSteer
+
+      sendWs({
+        type: 'session/projection',
+        sessionId: 's-steer',
+        key: 'inbox',
+        value: { 'next-turn': [], 'next-step': [{ id: 'q-1', content: [{ type: 'text', text: '优先处理这条' }], source: { kind: 'user' } }] },
+      })
+      expect(store.activeSession?.queue).toEqual([])
+
+      sendWs({
+        type: 'session/event',
+        sessionId: 's-steer',
+        event: {
+          seq: 1,
+          time: 1010,
+          type: 'user/message',
+          data: { source: { kind: 'user' }, content: [{ type: 'text', text: '优先处理这条' }] },
+        },
+      })
+      sendWs({ type: 'session/queue', sessionId: 's-steer', items: [] })
+      const userMessages = store.activeSession?.messages.filter(m => m.role === 'user' && m.text === '优先处理这条') ?? []
+      expect(userMessages).toHaveLength(1)
+      expect(userMessages[0]?.id).not.toBe('optimistic-user-steer-q-1')
+      expect(store.activeSession?.queue).toEqual([])
+
+      sendWs({
+        type: 'session/queue',
+        sessionId: 's-steer',
+        items: [{ id: 'q-2', placement: 'queued', message: { content: [{ type: 'text', text: '这条会失败' }] } }],
+      })
+      steerFails = true
+      await expect(store.updateQueueItem('q-2', { kind: 'steer' })).resolves.toBeUndefined()
+      expect(store.activeSession?.queue.map(q => q.id)).toEqual(['q-2'])
+      expect(store.activeSession?.messages.find(m => m.id === 'optimistic-user-steer-q-2')).toMatchObject({
+        role: 'user',
+        text: '这条会失败',
+        steerError: '当前回合已结束，无法引导',
+      })
+      expect(rpcBodies.filter(b => b.method === 'session.updateQueue')).toHaveLength(2)
+    } finally {
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+it('uses auto-fill for the recent Bot card grid so a single card keeps the standard column width', async () => {
+  const source = await readFile(resolve(process.cwd(), 'packages/web-ui/src/components/AgentCardsCanvas.vue'), 'utf8')
+  const start = source.indexOf('aria-label="最近进入对话的 Bot"')
+  const gridStart = source.indexOf('ref="recentGridEl"', start)
+  expect(start).toBeGreaterThan(-1)
+  expect(gridStart).toBeGreaterThan(start)
+  const tag = source.slice(gridStart, source.indexOf('>', gridStart))
+  expect(tag).toContain('md:grid-cols-[repeat(auto-fill,minmax(min(100%,15.5rem),1fr))]')
+  expect(tag).not.toContain('auto-fit')
+})

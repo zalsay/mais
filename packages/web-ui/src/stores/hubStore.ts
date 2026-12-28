@@ -50,7 +50,7 @@ import {
   upsertRecentBotRecord,
   type RecentBotRecord,
 } from '../utils/botWorkspace.js'
-import { basenameOfPath, buildNodeMediaUrl, isImageFilePath } from '../utils/mediaUrl.js'
+import { basenameOfPath, buildNodeMediaUrl, isImageFilePath, resolveMarkdownImageSrc } from '../utils/mediaUrl.js'
 import { groupSessionsByTitle, isWorkspaceVisibleSession } from '../utils/sessionGroups.js'
 
 export interface TimelineMediaContext {
@@ -261,6 +261,12 @@ function extractAttachmentsFromBlocks(content: unknown, mediaCtx?: TimelineMedia
       size?: number
       url?: string
       path?: string
+      source?: {
+        type?: string
+        data?: string
+        mediaType?: string
+        media_type?: string
+      }
       attachment?: {
         attachmentId?: string
         name?: string
@@ -270,11 +276,16 @@ function extractAttachmentsFromBlocks(content: unknown, mediaCtx?: TimelineMedia
         height?: number
       }
     }
-    if (block.type === 'image') {
-      const ref = block.attachment
+    const ref = block.attachment
+    const rawMime = block.mediaType ?? ref?.mediaType
+    const rawName = block.name ?? ref?.name
+    const isFileImage = block.type === 'file'
+      && ((typeof rawMime === 'string' && rawMime.toLowerCase().startsWith('image/'))
+        || (typeof rawName === 'string' && isImageFilePath(rawName)))
+    if (block.type === 'image' || isFileImage) {
       if (ref
         && typeof ref.attachmentId === 'string' && ref.attachmentId
-        && typeof ref.mediaType === 'string' && ref.mediaType.startsWith('image/')
+        && typeof ref.mediaType === 'string' && /^image\/(?:png|jpeg|jpg|webp|gif)$/i.test(ref.mediaType)
         && typeof ref.bytes === 'number' && Number.isSafeInteger(ref.bytes) && ref.bytes > 0
         && typeof ref.width === 'number' && Number.isSafeInteger(ref.width) && ref.width > 0
         && typeof ref.height === 'number' && Number.isSafeInteger(ref.height) && ref.height > 0) {
@@ -300,15 +311,16 @@ function extractAttachmentsFromBlocks(content: unknown, mediaCtx?: TimelineMedia
         })
         continue
       }
-      const mimeType = block.mediaType ?? ref?.mediaType
-      const name = block.name ?? ref?.name ?? '图片'
-      if (typeof block.data === 'string' && block.data && mimeType && /^image\/(?:png|jpeg|jpg|webp|gif|bmp|avif)$/i.test(mimeType)) {
+      const mimeType = rawMime ?? block.source?.media_type ?? block.source?.mediaType
+      const name = block.name ?? ref?.name ?? (typeof block.path === 'string' ? basenameOfPath(block.path) : undefined) ?? '图片'
+      const inlineData = typeof block.data === 'string' && block.data ? block.data : block.source?.data
+      if (typeof inlineData === 'string' && inlineData && mimeType && /^image\/(?:png|jpeg|jpg|webp|gif|bmp|avif)$/i.test(mimeType)) {
         items.push({
           kind: 'image',
           name,
           mimeType,
-          size: ref?.bytes,
-          previewUrl: `data:${mimeType};base64,${block.data}`,
+          size: ref?.bytes ?? block.size,
+          previewUrl: `data:${mimeType};base64,${inlineData.replace(/\s+/g, '')}`,
         })
       } else if (typeof block.path === 'string' && isImageFilePath(block.path)) {
         const cleanPath = block.path.trim()
@@ -318,15 +330,22 @@ function extractAttachmentsFromBlocks(content: unknown, mediaCtx?: TimelineMedia
           filePath: cleanPath,
           ...(mediaCtx ? { previewUrl: buildNodeMediaUrl({ ...mediaCtx, path: cleanPath }) } : {}),
         })
-      } else if (typeof block.url === 'string' && /^https?:\/\//i.test(block.url.trim())) {
-        items.push({
-          kind: 'image',
-          name,
-          mimeType,
-          previewUrl: block.url.trim(),
-        })
       } else {
-        items.push({ kind: 'image', name, mimeType, size: ref?.bytes })
+        const resolvedUrl = resolveMarkdownImageSrc(
+          block.url,
+          mediaCtx ? { kind: 'node', ...mediaCtx } : undefined,
+        )
+        if (resolvedUrl) {
+          items.push({
+            kind: 'image',
+            name,
+            mimeType,
+            size: ref?.bytes ?? block.size,
+            previewUrl: resolvedUrl,
+          })
+        } else {
+          items.push({ kind: 'image', name, mimeType, size: ref?.bytes ?? block.size })
+        }
       }
     } else if (block.type === 'file') {
       items.push({
@@ -686,6 +705,9 @@ export const useHubStore = defineStore('hub', () => {
     { status: 'loading' | 'loaded' } | { status: 'error'; message: string }
   >())
   const sessionListRequests = new Map<string, { controller: AbortController; promise: Promise<void> }>()
+  let allSessionsRequest: { controller: AbortController; promise: Promise<void> } | undefined
+  let allSessionsRefreshTimer: ReturnType<typeof setTimeout> | undefined
+  let lastAllSessionsLoadedAt = 0
   const sessionsMap = ref<Map<string, HubSessionView>>(new Map())
   const coordinatorMessages = ref<CoordinatorMessage[]>([])
   const coordinatorRemoteMessages = ref<CoordinatorMessage[]>([])
@@ -728,6 +750,7 @@ export const useHubStore = defineStore('hub', () => {
           text: message.text,
           time: message.time,
           ...(message.attachments?.length ? { attachments: [...message.attachments] } : {}),
+          ...(message.steerError ? { steerError: message.steerError } : {}),
         })),
         ...coordinatorRemoteMessages.value].sort((a, b) => a.time - b.time)
     : legacyMainMessages.value)
@@ -1360,6 +1383,14 @@ export const useHubStore = defineStore('hub', () => {
     }
   })
 
+  const steeringQueueIds = new Map<string, Set<string>>()
+
+  function syncVisibleQueue(k: string, incoming: QueuedMessageItem[]): QueuedMessageItem[] {
+    const ids = steeringQueueIds.get(k)
+    if (!ids || ids.size === 0) return incoming
+    return incoming.filter(item => !ids.has(item.id))
+  }
+
   function upsertSessionFromSummary(s: HubSessionSummary): HubSessionView {
     const k = sessionKey(s.serverId, s.sessionId)
     const existing = sessionsMap.value.get(k)
@@ -1396,7 +1427,7 @@ export const useHubStore = defineStore('hub', () => {
       statusCategory,
       pendingQuestion: projQuestion,
       models: resolvedModels,
-      queue: projQueue ?? existing?.queue ?? [],
+      queue: syncVisibleQueue(k, projQueue ?? existing?.queue ?? []),
       goal: projGoal !== undefined ? projGoal : (existing?.goal ?? null),
       jobs: existing?.jobs ?? [],
       todos: projTodos ?? existing?.todos ?? [],
@@ -1722,7 +1753,7 @@ export const useHubStore = defineStore('hub', () => {
             placement: i.placement,
             text: extractTextFromBlocks(i.message?.content),
           }))
-        sessionsMap.value.set(k, { ...cur, queue })
+        sessionsMap.value.set(k, { ...cur, queue: syncVisibleQueue(k, queue) })
       } else if (f['type'] === 'session/jobs') {
         const jobs = (f['jobs'] as BackgroundJobItem[]) ?? []
         sessionsMap.value.set(k, { ...cur, jobs })
@@ -1730,7 +1761,7 @@ export const useHubStore = defineStore('hub', () => {
         if (f['key'] === 'title' && typeof f['value'] === 'string') {
           sessionsMap.value.set(k, { ...cur, title: f['value'] })
         } else if (f['key'] === 'inbox') {
-          sessionsMap.value.set(k, { ...cur, queue: projectInboxQueue(f['value']) })
+          sessionsMap.value.set(k, { ...cur, queue: syncVisibleQueue(k, projectInboxQueue(f['value'])) })
         } else if (f['key'] === 'goal') {
           const nextGoal = parseNativeGoal(f['value'])
           if (nextGoal !== undefined) sessionsMap.value.set(k, { ...cur, goal: nextGoal })
@@ -1767,7 +1798,7 @@ export const useHubStore = defineStore('hub', () => {
             next = { ...next, title: val }
             changed = true
           } else if (change?.key === 'inbox') {
-            next = { ...next, queue: projectInboxQueue(val) }
+            next = { ...next, queue: syncVisibleQueue(k, projectInboxQueue(val)) }
             changed = true
           } else if (change?.key === 'goal') {
             const nextGoal = parseNativeGoal(val)
@@ -1807,6 +1838,7 @@ export const useHubStore = defineStore('hub', () => {
         const isChunk = ev.type === 'assistant/chunk'
         const alreadyHaveSeq = !isChunk && Boolean(ev.seq) && cur.messages.some(m => m.seq === ev.seq)
         const nextMessages = [...cur.messages]
+        let nextQueue = cur.queue
         let nextTodos = cur.todos
         let nextGoal = cur.goal
         let nextModels = cur.models
@@ -1857,7 +1889,13 @@ export const useHubStore = defineStore('hub', () => {
                 ? nextMessages.findIndex(m => m.id.startsWith('optimistic-user-') && m.role === 'user' && m.text.trim() === item.text.trim())
                 : -1
               if (optIdx >= 0) {
+                const optimisticId = nextMessages[optIdx]!.id
                 nextMessages[optIdx] = item
+                if (optimisticId.startsWith('optimistic-user-steer-')) {
+                  const steeredItemId = optimisticId.slice('optimistic-user-steer-'.length)
+                  steeringQueueIds.get(k)?.delete(steeredItemId)
+                  nextQueue = nextQueue.filter(q => q.id !== steeredItemId)
+                }
               } else {
                 nextMessages.push(item)
               }
@@ -1895,6 +1933,7 @@ export const useHubStore = defineStore('hub', () => {
           summaryText: latestPreview?.text ?? cur.summaryText,
           lastMessageText: latestPreview?.text ?? cur.lastMessageText,
           lastMessageAt: latestPreview?.time ?? cur.lastMessageAt,
+          queue: nextQueue,
         })
         if (ev.type === 'turn/end' && coordinatorRemoteMessages.value.some(
           m => m.mentionState === 'thinking' && m.sessionTarget?.serverId === event.serverId && m.sessionTarget.sessionId === sid,
@@ -2179,14 +2218,64 @@ export const useHubStore = defineStore('hub', () => {
       serverSessionLoads.value.delete(serverId)
       return
     }
+    allSessionsRequest?.controller.abort()
+    allSessionsRequest = undefined
+    if (allSessionsRefreshTimer !== undefined) clearTimeout(allSessionsRefreshTimer)
+    allSessionsRefreshTimer = undefined
+    lastAllSessionsLoadedAt = 0
     for (const { controller } of sessionListRequests.values()) controller.abort()
     sessionListRequests.clear()
     serverSessionLoads.value.clear()
   }
 
-  function loadServerSessions(serverId: string, refresh = false): Promise<void> {
+  function loadAllServerSessions(force = false): Promise<void> {
+    if (!hubConnected.value || homeRedirectNotice.value) return Promise.resolve()
+    if (allSessionsRequest) return allSessionsRequest.promise
+    if (!force && lastAllSessionsLoadedAt > 0 && Date.now() - lastAllSessionsLoadedAt < 10_000) return Promise.resolve()
+
+    const controller = new AbortController()
+    const onlineIds = nodes.value.filter(node => node.status === 'online').map(node => node.serverId)
+    for (const id of onlineIds) serverSessionLoads.value.set(id, { status: 'loading' })
+    const promise = client.fetchSessions(undefined, controller.signal).then(({ items, errors }) => {
+      if (controller.signal.aborted) return
+      lastAllSessionsLoadedAt = Date.now()
+      const knownServers = new Set(nodes.value.map(node => node.serverId))
+      for (const session of items) {
+        if (knownServers.has(session.serverId)) upsertSessionFromSummary(session)
+      }
+      const errorMessages = new Map(errors.map(error => [error.serverId, error.message]))
+      for (const id of onlineIds) {
+        const message = errorMessages.get(id)
+        serverSessionLoads.value.set(id, message !== undefined ? { status: 'error', message } : { status: 'loaded' })
+      }
+    }).catch(error => {
+      if (controller.signal.aborted) return
+      const message = error instanceof Error ? error.message : String(error)
+      for (const id of onlineIds) {
+        if (serverSessionLoads.value.get(id)?.status === 'loading') serverSessionLoads.value.set(id, { status: 'error', message })
+      }
+    }).finally(() => {
+      if (allSessionsRequest?.controller === controller) allSessionsRequest = undefined
+    })
+    allSessionsRequest = { controller, promise }
+    return promise
+  }
+
+  function scheduleAllSessionsRefresh(delayMs = 500): void {
+    if (allSessionsRefreshTimer !== undefined) clearTimeout(allSessionsRefreshTimer)
+    allSessionsRefreshTimer = setTimeout(() => {
+      allSessionsRefreshTimer = undefined
+      void loadAllServerSessions(true)
+    }, delayMs)
+  }
+
+  async function loadServerSessions(serverId: string, refresh = false): Promise<void> {
     const pending = sessionListRequests.get(serverId)
     if (pending) return pending.promise
+    if (allSessionsRequest && !refresh) {
+      await allSessionsRequest.promise
+      if (serverSessionLoads.value.get(serverId)?.status === 'loaded') return
+    }
     if (!nodes.value.some(node => node.serverId === serverId && node.status === 'online')
       || (!refresh && serverSessionLoads.value.get(serverId)?.status === 'loaded')) return Promise.resolve()
 
@@ -2619,11 +2708,57 @@ export const useHubStore = defineStore('hub', () => {
     const wireAction = action.kind === 'edit'
       ? { kind: 'edit', content: [{ type: 'text', text: action.text }] }
       : { kind: action.kind }
-    await client.callRpc(cur.serverId, 'session.updateQueue', {
-      sessionId: cur.sessionId,
-      itemId,
-      action: wireAction,
+    if (action.kind !== 'steer') {
+      await client.callRpc(cur.serverId, 'session.updateQueue', {
+        sessionId: cur.sessionId,
+        itemId,
+        action: wireAction,
+      })
+      return
+    }
+    const k = cur.key
+    const target = cur.queue.find(item => item.id === itemId)
+    if (!target) {
+      await client.callRpc(cur.serverId, 'session.updateQueue', { sessionId: cur.sessionId, itemId, action: wireAction })
+      return
+    }
+    let ids = steeringQueueIds.get(k)
+    if (!ids) {
+      ids = new Set<string>()
+      steeringQueueIds.set(k, ids)
+    }
+    ids.add(itemId)
+    const optimisticId = `optimistic-user-steer-${itemId}`
+    const latest = sessionsMap.value.get(k) ?? cur
+    sessionsMap.value.set(k, {
+      ...latest,
+      queue: latest.queue.filter(item => item.id !== itemId),
+      messages: [
+        ...latest.messages.filter(m => m.id !== optimisticId),
+        { id: optimisticId, seq: 0, role: 'user', time: Date.now(), text: target.text, isSteer: true },
+      ],
     })
+    try {
+      await client.callRpc(cur.serverId, 'session.updateQueue', {
+        sessionId: cur.sessionId,
+        itemId,
+        action: wireAction,
+      })
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      steeringQueueIds.get(k)?.delete(itemId)
+      const after = sessionsMap.value.get(k)
+      if (!after) return
+      const restoredQueue = [...after.queue]
+      if (!restoredQueue.some(item => item.id === itemId)) {
+        restoredQueue.splice(Math.min(cur.queue.findIndex(item => item.id === itemId), restoredQueue.length), 0, target)
+      }
+      sessionsMap.value.set(k, {
+        ...after,
+        queue: restoredQueue,
+        messages: after.messages.map(m => m.id === optimisticId ? { ...m, steerError: msg } : m),
+      })
+    }
   }
 
   async function updateSessionGoal(
@@ -3529,6 +3664,8 @@ export const useHubStore = defineStore('hub', () => {
     refreshNodes,
     notifyAcpPluginUpdate,
     loadServerSessions,
+    loadAllServerSessions,
+    scheduleAllSessionsRefresh,
     openSession,
     ensureSessionPreviews,
     previewLoadingKeys,

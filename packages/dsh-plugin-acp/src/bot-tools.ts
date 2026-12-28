@@ -82,6 +82,8 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
   const api = base.href.replace(/\/+$/, '') + (joined ? '/api/native-tools/bots' : '/api/bot-sessions')
   const taskApi = base.href.replace(/\/+$/, '') + '/api/native-tools/tasks'
   const pluginUpdateApi = base.href.replace(/\/+$/, '') + '/api/native-tools/acp-plugin-update-notifications'
+  const recentBotsApi = base.href.replace(/\/+$/, '') + '/api/native-tools/recent-bots'
+  const allSessionsApi = base.href.replace(/\/+$/, '') + '/api/native-tools/all-sessions'
 
   async function request(path: string, signal: AbortSignal,
     body?: { text: string; requestId: string } | { serverId: string; name: string; role: string; instructions: string }): Promise<object> {
@@ -177,6 +179,64 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
           exec.signal.throwIfAborted()
           throw new Error('ACP 插件更新通知未完成或响应异常，请先核对节点状态，不要自动重试。')
         }
+      },
+    })
+    async function listQueryRequest(apiUrl: string, query: string, signal: AbortSignal, failureText: string): Promise<object> {
+      try {
+        const response = await fetch(query ? `${apiUrl}?${query}` : apiUrl, {
+          method: 'GET', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]),
+          headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+        })
+        const value = await readJson(response)
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Mais response')
+        if (!response.ok && (!('error' in value) || typeof value.error !== 'string')) throw new Error('Mais request failed')
+        return value
+      } catch {
+        signal.throwIfAborted()
+        throw new Error(failureText)
+      }
+    }
+    tools.register({
+      name: 'mais_list_recent_bots',
+      description: '列出账号最近Bot列表（App/工作台“最近”栏里的 Bot，按最近打开时间排序）。返回 serverId、sessionId、标题、最近消息摘要、在线状态；已加入 Mais Bot 的项带 shareId，可直接用 mais_read_session 读取。',
+      parameters: parameters({
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: '可选：返回条数，默认 8（与工作台最近栏一致），最大 50' },
+      }),
+      output,
+      execute: (args, exec) => {
+        const params = input(args, ['limit'])
+        if (params.limit !== undefined && (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 50)) {
+          throw new Error('limit 必须是 1–50 的整数。')
+        }
+        const query = params.limit === undefined ? '' : `limit=${params.limit}`
+        return listQueryRequest(recentBotsApi, query, exec.signal, '读取最近 Bot 列表失败，请稍后重试。')
+      },
+    })
+    tools.register({
+      name: 'mais_list_all_sessions',
+      description: '列出所有节点上的会话列表（工作台“所有会话/全部会话”，默认只含顶层会话、不含子代理，按更新时间倒序）。返回标题、服务器、运行状态、更新时间及已加入项的 shareId；离线或读取失败的节点单独列在 offlineServers、errors 中。',
+      parameters: parameters({
+        serverId: { type: 'string', minLength: 1, maxLength: 128, description: '可选：只列出指定 serverId 节点的会话，不传则列出所有在线节点' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '可选：最多返回条数，默认 60，最大 200' },
+        includeSubagents: { type: 'boolean', description: '可选：是否包含子代理/派生分支会话，默认 false' },
+      }),
+      output,
+      execute: (args, exec) => {
+        const params = input(args, ['serverId', 'limit', 'includeSubagents'])
+        if (params.serverId !== undefined && (typeof params.serverId !== 'string' || !params.serverId.trim() || params.serverId.length > 128)) {
+          throw new Error('serverId 必须是 1–128 字符的非空字符串。')
+        }
+        if (params.limit !== undefined && (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 200)) {
+          throw new Error('limit 必须是 1–200 的整数。')
+        }
+        if (params.includeSubagents !== undefined && typeof params.includeSubagents !== 'boolean') {
+          throw new Error('includeSubagents 必须是布尔值。')
+        }
+        const query = new URLSearchParams()
+        if (params.serverId !== undefined) query.set('serverId', params.serverId)
+        if (params.limit !== undefined) query.set('limit', String(params.limit))
+        if (params.includeSubagents !== undefined) query.set('includeSubagents', String(params.includeSubagents))
+        return listQueryRequest(allSessionsApi, query.toString(), exec.signal, '读取所有节点会话列表失败，请稍后重试。')
       },
     })
   }

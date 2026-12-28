@@ -1129,3 +1129,111 @@ it('keeps default edits separate and switches the signed-in owner’s bound sess
     vi.unstubAllEnvs()
   }
 })
+
+describe('native chat image variants and session pinning', () => {
+  const cleanups: Array<() => Promise<void>> = []
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!()
+  })
+  it('extracts DSH image URL variants, source base64 and image file blocks, pinning sessionId in media URLs', () => {
+    const message = projectNativeMessage({
+      event: {
+        seq: 10,
+        time: 5000,
+        type: 'user/message',
+        data: {
+          source: { kind: 'user', rpcId: 'r-img' },
+          content: [
+            { type: 'text', text: '新增设置' },
+            { type: 'image', url: 'dsh-resource://file/session/sess-embedded/pics/a.png' },
+            { type: 'image', url: '/api/file?path=%2Ftmp%2Fb.webp' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'QUJD' } },
+            { type: 'file', name: 'c.jpg', mediaType: 'image/jpeg', path: '/tmp/c.jpg' },
+            { type: 'image', attachment: { attachmentId: 'sha256:x', mediaType: 'image/svg+xml', bytes: 10, width: 5, height: 5 } },
+            { type: 'file', name: 'doc.pdf', mediaType: 'application/pdf' },
+          ],
+        },
+      },
+    }, 'sess-msg')
+
+    expect(message?.role).toBe('user')
+    const atts = message?.attachments ?? []
+    expect(atts.map(a => a.kind)).toEqual(['image', 'image', 'image', 'image', 'image', 'file'])
+    expect(atts[0]?.previewUrl).toBe('/api/mais-bot/chat/media?path=pics%2Fa.png&sessionId=sess-embedded')
+    expect(atts[1]?.previewUrl).toBe('/api/mais-bot/chat/media?path=%2Ftmp%2Fb.webp&sessionId=sess-msg')
+    expect(atts[2]?.previewUrl).toBe('data:image/png;base64,QUJD')
+    expect(atts[3]?.previewUrl).toBe('/api/mais-bot/chat/media?path=%2Ftmp%2Fc.jpg&sessionId=sess-msg')
+    expect(atts[4]?.previewUrl).toBeUndefined()
+
+    const refMsg = projectNativeMessage({
+      event: {
+        seq: 11,
+        time: 5001,
+        type: 'user/message',
+        data: {
+          source: { kind: 'user' },
+          content: [{ type: 'image', attachment: { attachmentId: 'sha256:y', mediaType: 'image/png', bytes: 8, width: 4, height: 4 } }],
+        },
+      },
+    }, 'sess-msg')
+    expect(refMsg?.attachments?.[0]?.previewUrl).toContain('&sessionId=sess-msg')
+  })
+
+  it('uses query sessionId for session/attachment and relative path stat in /api/mais-bot/chat/media', async () => {
+    const seen: Array<{ method: string; args: Record<string, unknown> }> = []
+    const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (url.pathname === '/' && url.searchParams.has('token')) {
+        res.writeHead(200, { 'set-cookie': 'dsh_auth=tok; Path=/' })
+        res.end('ok')
+        return
+      }
+      if (url.pathname === '/api/file') {
+        res.writeHead(200, { 'content-type': 'image/png' })
+        res.end(png)
+        return
+      }
+      const chunks: Buffer[] = []
+      for await (const c of req) chunks.push(c as Buffer)
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { rpcId: string; method: string; payload?: { args?: Record<string, unknown> } }
+      seen.push({ method: body.method, args: body.payload?.args ?? {} })
+      if (body.method === 'session/attachment') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: { data: png.toString('base64') } } }))
+        return
+      }
+      if (body.method === 'workspaceFiles/stat') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: { absolutePath: '/tmp/pic.png', version: '1' } } }))
+        return
+      }
+      res.writeHead(404).end('{}')
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())))
+    const addr = server.address() as { port: number }
+
+    const app = Fastify()
+    registerNativeChatRoutes(app, () => 'sisu', () => ({
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+      token: 'secret-token',
+      sessionId: 'sess-main',
+    }))
+    await app.listen({ host: '127.0.0.1', port: 0 })
+    cleanups.push(() => app.close())
+    const hubPort = (app.server.address() as { port: number }).port
+
+    const r1 = await fetch(`http://127.0.0.1:${hubPort}/api/mais-bot/chat/media?attachmentId=sha256:1&mediaType=image/png&bytes=8&width=4&height=4&sessionId=sess-msg`)
+    expect(r1.status).toBe(200)
+    const r2 = await fetch(`http://127.0.0.1:${hubPort}/api/mais-bot/chat/media?path=rel/pic.png&sessionId=sess-other`)
+    expect(r2.status).toBe(200)
+    const r3 = await fetch(`http://127.0.0.1:${hubPort}/api/mais-bot/chat/media?attachmentId=sha256:1&mediaType=image/png&bytes=8&width=4&height=4`)
+    expect(r3.status).toBe(200)
+
+    const attCalls = seen.filter(c => c.method === 'session/attachment').map(c => (c.args.request as { sessionId: string }).sessionId)
+    const statCalls = seen.filter(c => c.method === 'workspaceFiles/stat').map(c => c.args.workspaceFileScopeId)
+    expect(attCalls).toEqual(['sess-msg', 'sess-main'])
+    expect(statCalls).toEqual(['sess-other'])
+  })
+})

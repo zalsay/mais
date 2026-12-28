@@ -62,6 +62,18 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => [
+    viewMode.value,
+    store.hubConnected,
+    store.nodes.filter(node => node.status === 'online').map(node => node.serverId).sort().join(','),
+  ],
+  ([mode, connected]) => {
+    if (mode === 'workspace' && connected) store.scheduleAllSessionsRefresh(300)
+  },
+  { immediate: true },
+)
+
 const activeMobileTab = computed<MobileTabId>(() => {
   if (showPersonalCenter.value) return 'account'
   return viewMode.value
