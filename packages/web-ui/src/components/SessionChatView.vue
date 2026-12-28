@@ -48,6 +48,11 @@ const expandedTools = ref<Record<string, boolean>>({})
 // Queue edit state
 const editingQueueId = ref<string | null>(null)
 const editingQueueText = ref('')
+const savingQueueEdit = ref(false)
+let queueEditEl: HTMLTextAreaElement | null = null
+function setQueueEditEl(el: unknown): void {
+  queueEditEl = el instanceof HTMLTextAreaElement ? el : null
+}
 
 // Message copy & inline user-edit state
 const copiedMessageKey = ref('')
@@ -390,17 +395,54 @@ function selectPresetFromComposer(presetId: string): void {
   void store.selectPreset(presetId)
 }
 
+function resizeQueueEditor(): void {
+  const el = queueEditEl
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = `${Math.min(el.scrollHeight, 140)}px`
+}
+
 function startEditQueue(id: string, text: string): void {
+  if (savingQueueEdit.value) return
   editingQueueId.value = id
   editingQueueText.value = text
+  void nextTick(() => {
+    resizeQueueEditor()
+    const el = queueEditEl
+    if (el) {
+      el.focus()
+      el.setSelectionRange(el.value.length, el.value.length)
+    }
+  })
+}
+
+function cancelEditQueue(): void {
+  if (savingQueueEdit.value) return
+  editingQueueId.value = null
+  editingQueueText.value = ''
 }
 
 async function saveEditQueue(id: string): Promise<void> {
-  if (editingQueueText.value.trim()) {
-    await store.updateQueueItem(id, { kind: 'edit', text: editingQueueText.value.trim() })
+  const text = editingQueueText.value.trim()
+  if (!text || savingQueueEdit.value || editingQueueId.value !== id) return
+  savingQueueEdit.value = true
+  try {
+    await store.updateQueueItem(id, { kind: 'edit', text })
+    editingQueueId.value = null
+    editingQueueText.value = ''
+  } catch {
+    // Keep the draft in the editor so the user can retry.
+  } finally {
+    savingQueueEdit.value = false
   }
-  editingQueueId.value = null
 }
+
+watch(() => session.value?.queue.map(item => item.id), (ids) => {
+  if (editingQueueId.value && !ids?.includes(editingQueueId.value)) {
+    editingQueueId.value = null
+    editingQueueText.value = ''
+  }
+})
 </script>
 
 <template>
@@ -778,7 +820,15 @@ async function saveEditQueue(id: string): Promise<void> {
                 </div>
               </div>
               <template v-else>
-                <div class="bg-studio-accent text-studio-on-accent font-medium rounded-2xl rounded-tr-sm px-4 py-2.5 text-sm leading-relaxed flex flex-col gap-2">
+                <div class="flex max-w-full items-center justify-end gap-1.5">
+                <span
+                  v-if="m.steerError"
+                  role="img"
+                  :aria-label="`引导失败：${m.steerError}`"
+                  :title="m.steerError"
+                  class="material-symbols-outlined shrink-0 text-[20px] text-rose-500"
+                >error</span>
+                <div class="bg-studio-accent text-studio-on-accent font-medium rounded-2xl rounded-tr-sm px-4 py-2.5 text-sm leading-relaxed flex min-w-0 flex-col gap-2">
                   <ChatImageGallery
                     v-if="m.attachments?.some(a => a.kind === 'image')"
                     :images="m.attachments!"
@@ -797,6 +847,7 @@ async function saveEditQueue(id: string): Promise<void> {
                     <span v-if="m.isSteer" class="inline-block mr-1.5 px-1.5 py-0.5 rounded bg-slate-950/20 text-[10px] font-mono">STEER</span>
                     {{ m.text }}
                   </div>
+                </div>
                 </div>
                 <div class="flex items-center gap-1 px-1">
                   <span class="font-mono text-[10px] text-studio-muted">你 · {{ formatTime(m.time) }}</span>
@@ -982,46 +1033,77 @@ async function saveEditQueue(id: string): Promise<void> {
           <div
             v-for="item in session.queue"
             :key="item.id"
-            class="flex items-center justify-between gap-2 text-xs bg-studio-panel px-2.5 py-1.5 rounded-lg border border-studio-border/70"
+            class="text-xs bg-studio-panel px-2.5 py-1.5 rounded-lg border border-studio-border/70"
+            :class="editingQueueId === item.id
+              ? 'flex flex-col gap-2 border-studio-accent/50'
+              : 'flex items-center justify-between gap-2'"
           >
-            <input
+            <textarea
               v-if="editingQueueId === item.id"
+              :ref="setQueueEditEl"
               v-model="editingQueueText"
-              class="min-w-0 flex-1 aurora-surface border border-studio-accent rounded px-2 py-0.5 text-base md:text-xs text-studio-ink focus:outline-none"
-              @keyup.enter="saveEditQueue(item.id)"
+              rows="2"
+              aria-label="编辑排队消息内容"
+              placeholder="编辑排队消息…"
+              class="w-full min-h-14 max-h-[8.75rem] resize-none overflow-y-auto aurora-surface rounded-lg border border-studio-accent/60 px-2.5 py-1.5 text-base md:text-sm leading-5 text-studio-ink focus:outline-none focus:border-studio-accent"
+              @input="resizeQueueEditor"
+              @keydown.enter.exact.prevent="saveEditQueue(item.id)"
+              @keydown.esc.prevent="cancelEditQueue"
             />
-            <span v-else class="min-w-0 truncate text-studio-ink">{{ item.text }}</span>
+            <span v-else class="min-w-0 flex-1 truncate text-studio-ink" :title="item.text">{{ item.text }}</span>
 
-            <div class="flex items-center gap-1.5 shrink-0">
+            <div v-if="editingQueueId === item.id" class="flex items-center justify-between gap-2">
+              <span class="text-[10px] text-studio-muted select-none">Enter 保存 · Shift+Enter 换行 · Esc 取消</span>
+              <div class="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  title="取消"
+                  aria-label="取消编辑排队消息"
+                  :disabled="savingQueueEdit"
+                  class="inline-flex size-7 max-md:size-9 items-center justify-center rounded-md text-studio-muted transition-colors hover:bg-studio-bg/80 hover:text-studio-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-studio-accent disabled:opacity-40"
+                  @click="cancelEditQueue"
+                >
+                  <span aria-hidden="true" class="material-symbols-outlined text-[16px]">close</span>
+                </button>
+                <button
+                  type="button"
+                  title="保存"
+                  aria-label="保存排队消息"
+                  :disabled="savingQueueEdit || !editingQueueText.trim()"
+                  class="inline-flex size-7 max-md:size-9 items-center justify-center rounded-md text-studio-accent transition-colors hover:bg-studio-accent-soft focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-studio-accent disabled:opacity-40"
+                  @click="saveEditQueue(item.id)"
+                >
+                  <span aria-hidden="true" class="material-symbols-outlined text-[17px]">check</span>
+                </button>
+              </div>
+            </div>
+            <div v-else class="flex items-center gap-0.5 shrink-0">
               <button
-                v-if="editingQueueId === item.id"
                 type="button"
-                class="max-md:min-h-9 text-[11px] text-studio-accent hover:underline"
-                @click="saveEditQueue(item.id)"
-              >
-                保存
-              </button>
-              <button
-                v-else
-                type="button"
-                class="max-md:min-h-9 text-[11px] text-studio-muted hover:text-studio-ink"
+                title="编辑"
+                aria-label="编辑排队消息"
+                class="inline-flex size-7 max-md:size-9 items-center justify-center rounded-md text-studio-muted transition-colors hover:bg-studio-bg/80 hover:text-studio-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-studio-accent"
                 @click="startEditQueue(item.id, item.text)"
               >
-                编辑
+                <span aria-hidden="true" class="material-symbols-outlined text-[16px]">edit</span>
               </button>
               <button
                 type="button"
-                class="max-md:min-h-9 text-[11px] text-studio-accent hover:underline"
+                title="Steer（立即插话）"
+                aria-label="插话发送排队消息"
+                class="inline-flex size-7 max-md:size-9 items-center justify-center rounded-md text-studio-accent transition-colors hover:bg-studio-accent-soft focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-studio-accent"
                 @click="store.updateQueueItem(item.id, { kind: 'steer' })"
               >
-                Steer
+                <span aria-hidden="true" class="material-symbols-outlined text-[16px]">subdirectory_arrow_right</span>
               </button>
               <button
                 type="button"
-                class="max-md:min-h-9 text-[11px] text-rose-300 hover:underline"
+                title="删除"
+                aria-label="删除排队消息"
+                class="inline-flex size-7 max-md:size-9 items-center justify-center rounded-md text-rose-300/85 transition-colors hover:bg-rose-500/10 hover:text-rose-300 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-300"
                 @click="store.updateQueueItem(item.id, { kind: 'remove' })"
               >
-                删除
+                <span aria-hidden="true" class="material-symbols-outlined text-[16px]">delete</span>
               </button>
             </div>
           </div>

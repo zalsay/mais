@@ -1731,7 +1731,15 @@ onBeforeUnmount(() => {
                       </div>
                     </div>
                     <template v-else>
-                      <div class="bt-ubody">
+                      <div class="bt-ubwrap">
+                        <span
+                          v-if="m.steerError"
+                          role="img"
+                          :aria-label="`引导失败：${m.steerError}`"
+                          :title="m.steerError"
+                          class="material-symbols-outlined bt-steer-error text-rose-500"
+                        >error</span>
+                        <div class="bt-ubody">
                         <span v-if="m.mentions?.length" class="dsb-mention-tags">
                           <span
                             v-for="mention in m.mentions"
@@ -1762,6 +1770,7 @@ onBeforeUnmount(() => {
                           </span>
                         </div>
                         <span v-if="m.text">{{ m.text }}</span>
+                        </div>
                       </div>
                       <div v-if="m.text.trim() || formatMessageTime(m.time)" class="bt-urow-actions">
                         <span v-if="formatMessageTime(m.time)" class="bt-msg-time">{{ formatMessageTime(m.time) }}</span>
@@ -1924,7 +1933,15 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
                       <template v-else>
-                        <div class="bt-ubody">
+                        <div class="bt-ubwrap">
+                          <span
+                            v-if="m.steerError"
+                            role="img"
+                            :aria-label="`引导失败：${m.steerError}`"
+                            :title="m.steerError"
+                            class="material-symbols-outlined bt-steer-error text-rose-500"
+                          >error</span>
+                          <div class="bt-ubody">
                           <ChatImageGallery
                             v-if="m.attachments?.some(a => a.kind === 'image')"
                             :images="m.attachments!"
@@ -1939,6 +1956,7 @@ onBeforeUnmount(() => {
                             </span>
                           </div>
                           <span v-if="m.text">{{ m.text }}</span>
+                          </div>
                         </div>
                         <div v-if="m.text.trim() || formatMessageTime(m.time)" class="bt-urow-actions">
                           <span v-if="formatMessageTime(m.time)" class="bt-msg-time">{{ formatMessageTime(m.time) }}</span>
@@ -3865,6 +3883,24 @@ onBeforeUnmount(() => {
 .bt-uedit-send:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.bt-ubwrap {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.bt-ubwrap > .bt-ubody {
+  min-width: 0;
+}
+
+.bt-steer-error {
+  flex-shrink: 0;
+  font-size: 20px;
+  color: #f43f5e;
 }
 
 .bt-ubody {

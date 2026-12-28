@@ -608,6 +608,14 @@ defineExpose({
             </div>
           </div>
           <template v-else>
+            <div class="flex max-w-full items-center justify-end gap-1.5">
+            <span
+              v-if="msg.steerError"
+              role="img"
+              :aria-label="`引导失败：${msg.steerError}`"
+              :title="msg.steerError"
+              class="material-symbols-outlined shrink-0 text-[20px] text-rose-500"
+            >error</span>
             <div class="coord-user-bubble w-full rounded-xl px-3.5 py-2.5 text-sm whitespace-pre-wrap">
               <span
                 v-for="mention in msg.mentions ?? []"
@@ -625,6 +633,7 @@ defineExpose({
                 <span :style="botTextColorStyle(mentionAppearance(mention, msg.sessionTarget).botColor)">{{ mention }}</span>
               </span>
               <span>{{ msg.text }}</span>
+            </div>
             </div>
             <div v-if="msg.text.trim() || formatRecentMessageTime(msg.time)" class="flex items-center gap-0.5 text-studio-muted">
               <span v-if="formatRecentMessageTime(msg.time)" class="font-mono text-[10px] text-studio-muted mr-1">{{ formatRecentMessageTime(msg.time) }}</span>
@@ -1014,6 +1023,7 @@ defineExpose({
 
 <style scoped>
 .coord-user-bubble {
+  min-width: 0;
   background: rgb(44, 44, 46);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: rgb(249, 250, 251);
