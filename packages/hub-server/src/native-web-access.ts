@@ -22,6 +22,7 @@ const schema = z.strictObject({
     tokenFile: z.string().refine(path => isAbsolute(path)).optional(),
     /** Bearer token the account's own DSH instance uses for the Mais tool endpoint. */
     toolsTokenEnv: envName.optional(),
+    sharedAdmins: z.array(z.strictObject({ username: z.string().min(1), userCreatedAt: z.iso.datetime() })).optional(),
   }).refine(row => Boolean(row.tokenEnv) !== Boolean(row.tokenFile), 'Specify exactly one token source')),
 })
 
@@ -98,6 +99,17 @@ export function createNativeWebAccess(config: HubServerConfig, env = process.env
     ports.add(port)
     tokens.add(token)
   }
+  const sharedOwners = new Map<string, string>()
+  for (const account of options.accounts) {
+    const hostOwner = nativeWebOwner(account.username, account.userCreatedAt)
+    for (const member of account.sharedAdmins ?? []) {
+      const memberOwner = nativeWebOwner(member.username, member.userCreatedAt)
+      if (memberOwner === hostOwner || accounts.has(memberOwner) || sharedOwners.has(memberOwner)) {
+        throw new Error('Mais native Web requires non-overlapping sharedAdmins bindings')
+      }
+      sharedOwners.set(memberOwner, hostOwner)
+    }
+  }
   function refresh(account: NonNullable<ReturnType<typeof accounts.get>>): string {
     const token = account.readToken()
     if (token === account.token) return token
@@ -124,6 +136,7 @@ export function createNativeWebAccess(config: HubServerConfig, env = process.env
   }
   return {
     owners: () => accounts.keys(),
+    sharedOwner: (owner: string) => sharedOwners.get(owner),
     initialSessionIdForOwner: (owner: string) => accounts.get(owner)?.mainSessionId,
     sessionIdForOwner,
     runtime(owner: string) {

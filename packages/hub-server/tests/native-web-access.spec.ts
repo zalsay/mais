@@ -207,3 +207,44 @@ it('refuses shared upstream ports, duplicate URLs, credentials and public upstre
   expect(() => make({ tokenEnv: 'ALPHA' })).toThrow(/distinct/)
   expect(() => make({ origin: 'http://example.com:4082' })).toThrow(/private IPv4/)
 })
+
+it('maps listed shared admins to the host native Bot and rejects overlapping bindings', async () => {
+  vi.stubEnv('TEST_NATIVE_PROXY', sentinel)
+  vi.stubEnv('TEST_NATIVE_ALPHA', alphaToken)
+  const directory = await mkdtemp(join(tmpdir(), 'mais-shared-admins-'))
+  const alpha = await startNative(alphaToken, 'dsh=alpha-session')
+  let hub: Awaited<ReturnType<typeof startHubServer>> | undefined
+  try {
+    const usersFile = join(directory, 'users.yaml')
+    const users = new UserStore(usersFile)
+    users.createUser({ username: 'alice', password: 'test-password', role: 'admin' })
+    const sisu = users.createUser({ username: 'sisu', password: 'test-password', role: 'admin' })
+    users.createUser({ username: 'bob', password: 'test-password', role: 'admin' })
+    const host = { username: 'alice', userCreatedAt: users.getUser('alice')!.createdAt, routeId: alphaId, mainSessionId: alphaSession, origin: alpha.origin, tokenEnv: 'TEST_NATIVE_ALPHA' }
+    const config = resolveHubConfig({ usersFile, port: 0, nativeWeb: {
+      proxySecretEnv: 'TEST_NATIVE_PROXY', publicOrigin,
+      accounts: [{ ...host, sharedAdmins: [{ username: 'sisu', userCreatedAt: sisu.createdAt }] }],
+    } })
+    hub = await startHubServer(config)
+    const base = hub.url
+    const login = async (username: string) => {
+      const response = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, password: 'test-password' }) })
+      return response.headers.get('set-cookie')!.split(';')[0]!
+    }
+    const entry = async (cookie: string) => (await fetch(`${base}/api/mais-bot/native-web`, { headers: { cookie } })).json()
+    const sisuCookie = await login('sisu')
+    expect(await entry(sisuCookie)).toEqual({ url: alphaPath })
+    expect(await (await fetch(`${base}/api/mais-bot/native-web/session?routeId=${alphaId}`, { headers: { cookie: sisuCookie } })).json()).toEqual({ sessionId: alphaSession })
+    expect((await fetch(`${base}/_mais_internal/native-web`, { headers: { cookie: sisuCookie, 'x-mais-native-proxy': sentinel, 'x-mais-native-route': alphaId } })).status).toBe(204)
+    expect(await entry(await login('bob'))).toEqual({ url: null })
+
+    const other = { ...host, username: 'bob', userCreatedAt: users.getUser('bob')!.createdAt, routeId: betaId, mainSessionId: betaSession, origin: 'http://127.0.0.1:4099', tokenEnv: 'TEST_NATIVE_BETA', sharedAdmins: [{ username: 'sisu', userCreatedAt: sisu.createdAt }] }
+    expect(() => createNativeWebAccess(resolveHubConfig({ nativeWeb: {
+      proxySecretEnv: 'TEST_NATIVE_PROXY', publicOrigin, accounts: [{ ...host, sharedAdmins: [{ username: 'sisu', userCreatedAt: sisu.createdAt }] }, other],
+    } }), { TEST_NATIVE_PROXY: sentinel, TEST_NATIVE_ALPHA: alphaToken, TEST_NATIVE_BETA: betaToken })).toThrow(/sharedAdmins/)
+  } finally {
+    await hub?.close()
+    await close(alpha.server)
+    await rm(directory, { recursive: true, force: true })
+  }
+})
