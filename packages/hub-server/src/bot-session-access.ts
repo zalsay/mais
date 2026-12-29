@@ -167,8 +167,44 @@ interface SessionRoster {
   readonly manageFromWeb?: boolean
 }
 
+export const builtinBotRosterId = (runtimeOwner: string): string => `${builtinPrefix}${sha256Hex(runtimeOwner)}`
+
+export function subBotPromptPrefix(grant: Pick<BotSessionGrant, 'subBot'>): string {
+  return grant.subBot ? `角色：${grant.subBot.role}\n角色指令：\n${grant.subBot.instructions}\n\n本次任务：\n` : ''
+}
+
+export interface GrantDispatchOptions {
+  readonly allowOfflineOutbox?: boolean
+  readonly skipWhenBusy?: boolean
+  readonly sessionIdOverride?: string
+}
+
+export interface GrantDispatchResult {
+  readonly status: number
+  readonly body: Record<string, unknown>
+}
+
+export interface BotSessionAccessHandle {
+  readonly ledger?: BotDispatchLedger
+  readonly listBuiltinGrants: (runtimeOwner: string) => BotSessionGrant[]
+  readonly findBuiltinGrant: (runtimeOwner: string, target: { readonly shareId: string }) => BotSessionGrant | undefined
+  readonly isBuiltinGrantAllowed: (runtimeOwner: string, grant: BotSessionGrant, action: 'read' | 'send') => boolean
+  readonly serializeBuiltinGrant: (grant: BotSessionGrant) => {
+    shareId: string; serverId: string; sessionId: string; label: string; alias?: string
+    online: boolean; canSend: boolean; acceptsOfflinePrompts?: boolean; role?: string; source: 'web'
+  }
+  readonly dispatchBuiltinGrant: (
+    runtimeOwner: string,
+    share: string,
+    rawBody: unknown,
+    reauthorize: () => boolean,
+    options?: GrantDispatchOptions,
+  ) => Promise<GrantDispatchResult>
+  readonly setHostSessionGuard: (guard: ((sessionId: string) => boolean) | undefined) => void
+}
+
 export async function registerBotSessionRoutes(app: FastifyInstance, config: HubServerConfig, registry: NodeRegistry,
-  authorizeOwner: OwnerAuthorizer, authorizeToolsOwner: OwnerAuthorizer): Promise<void> {
+  authorizeOwner: OwnerAuthorizer, authorizeToolsOwner: OwnerAuthorizer): Promise<BotSessionAccessHandle> {
   const bots = access.parse(config.botSessionAccess ?? [])
   if (bots.length && !config.usersFile?.trim() && config.webTokenDigests.length === 0) {
     throw new Error('Bot session access requires authentication on the Hub web/API endpoints')
@@ -200,6 +236,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       : undefined
   if (ledger) app.addHook('onClose', async () => ledger.close())
   const creating = new Set<string>()
+  let hostSessionGuard: ((sessionId: string) => boolean) | undefined
 
   function grants(bot: SessionRoster): BotSessionGrant[] {
     const fromConfig = bot.sessions
@@ -233,61 +270,76 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     }
   }
 
-  async function sendToGrant(bot: SessionRoster, grant: BotSessionGrant, rawBody: unknown, reply: FastifyReply, reauthorize: () => boolean) {
-    if (grant.canSend !== true) return reply.code(403).send({ error: 'bot_session_read_only', message: '此共享会话未授权发送消息。' })
-    if (!canSend(grant)) return reply.code(403).send({ error: 'sub_bots_disabled', message: '这台服务器已关闭子 Bot 派单。' })
+  async function executeGrantDispatch(
+    bot: SessionRoster,
+    grant: BotSessionGrant,
+    rawBody: unknown,
+    reauthorize: () => boolean,
+    options: GrantDispatchOptions = {},
+  ): Promise<GrantDispatchResult | undefined> {
+    if (grant.canSend !== true) return { status: 403, body: { error: 'bot_session_read_only', message: '此共享会话未授权发送消息。' } }
+    if (!canSend(grant)) return { status: 403, body: { error: 'sub_bots_disabled', message: '这台服务器已关闭子 Bot 派单。' } }
     const body = sendBody.safeParse(rawBody)
-    if (!body.success) return reply.code(400).send({ error: 'invalid_message', message: '仅支持普通文本和合法请求 ID，不能发送斜杠命令或指定派送模式。' })
-    if (!ledger) return reply.code(503).send({ error: 'dispatch_ledger_unavailable' })
-    const attempt = { ...grant, botId: bot.id, requestId: body.data.requestId ?? randomUUID(), text: body.data.text }
-    const promptText = grant.subBot
-      ? `角色：${grant.subBot.role}\n角色指令：\n${grant.subBot.instructions}\n\n本次任务：\n${attempt.text}`
-      : attempt.text
+    if (!body.success) return { status: 400, body: { error: 'invalid_message', message: '仅支持普通文本和合法请求 ID，不能发送斜杠命令或指定派送模式。' } }
+    if (!ledger) return { status: 503, body: { error: 'dispatch_ledger_unavailable' } }
+    const targetSessionId = options.sessionIdOverride ?? grant.sessionId
+    const attempt = { ...grant, sessionId: targetSessionId, botId: bot.id, requestId: body.data.requestId ?? randomUUID(), text: body.data.text }
+    const promptText = subBotPromptPrefix(grant) + attempt.text
     let claimed = false
     let accepted = false
     try {
       const existing = ledger.lookup(attempt)
-      if (existing) return lookupReply(reply, grant.shareId, attempt.requestId, existing)
+      if (existing) return existingReceiptResult(grant.shareId, attempt.requestId, existing)
       const conn = registry.getConnection(grant.serverId)
       if (!conn) {
-        if (!registry.supportsOfflinePrompts(grant.serverId)) {
-          return reply.code(503).send({ error: 'node_offline', message: '远程节点离线。' })
+        if (options.allowOfflineOutbox === false || !registry.supportsOfflinePrompts(grant.serverId)) {
+          return { status: 503, body: { error: 'node_offline', message: '远程节点离线。' } }
         }
-        if (!reauthorize()) return
-        if (!isAllowed(bot, grant, 'send')) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话授权已撤销或已过期。' })
+        if (!reauthorize()) return undefined
+        if (!isAllowed(bot, grant, 'send')) return { status: 404, body: { error: 'bot_session_not_found', message: '会话授权已撤销或已过期。' } }
         const claim = ledger.claim(attempt)
-        if (claim.kind !== 'new') return lookupReply(reply, grant.shareId, attempt.requestId, claim)
+        if (claim.kind !== 'new') return existingReceiptResult(grant.shareId, attempt.requestId, claim)
         claimed = true
-        registry.enqueuePrompt(grant.serverId, grant.sessionId, promptText, claim.dispatchId)
+        registry.enqueuePrompt(grant.serverId, targetSessionId, promptText, claim.dispatchId)
         accepted = true
       } else {
         const signal = AbortSignal.timeout(8000)
         const known = await untilAbort(registry.listAllSessions(grant.serverId), signal)
         if (known.errors.length || registry.getConnection(grant.serverId) !== conn) throw new Error('Remote list unavailable')
-        if (!known.items.some(item => item.sessionId === grant.sessionId)) return reply.code(404).send({ error: 'shared_session_missing', message: '原远程会话不存在。' })
-        if (!reauthorize()) return
-        if (!isAllowed(bot, grant, 'send')) return reply.code(404).send({ error: 'bot_session_not_found', message: '会话授权已撤销或已过期。' })
-        if (conn.hasCoordinatorPrompt(grant.sessionId)) return reply.code(409).send({ error: 'session_busy', message: '该会话正在为主 Agent 执行任务。' })
+        const knownSession = known.items.find(item => item.sessionId === targetSessionId)
+        if (!knownSession) return { status: 404, body: { error: 'shared_session_missing', message: '原远程会话不存在。' } }
+        if (!reauthorize()) return undefined
+        if (!isAllowed(bot, grant, 'send')) return { status: 404, body: { error: 'bot_session_not_found', message: '会话授权已撤销或已过期。' } }
+        const sessionRunning = knownSession.running === true
+        if (conn.hasCoordinatorPrompt(targetSessionId) || (options.skipWhenBusy === true && sessionRunning)) {
+          return { status: 409, body: { error: 'session_busy', message: '该会话正在执行任务。' } }
+        }
         signal.throwIfAborted()
         const claim = ledger.claim(attempt)
-        if (claim.kind !== 'new') return lookupReply(reply, grant.shareId, attempt.requestId, claim)
+        if (claim.kind !== 'new') return existingReceiptResult(grant.shareId, attempt.requestId, claim)
         claimed = true
         const rpc = await untilAbort(conn.callRpc('session.prompt', {
-          sessionId: grant.sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }],
+          sessionId: targetSessionId, mode: 'queue', content: [{ type: 'text', text: promptText }],
         }, claim.dispatchId), signal)
         accepted = rpc.result.ok && (rpc.result.value as { accepted?: unknown } | null)?.accepted === true
       }
     } catch {
-      if (!claimed) return reply.code(503).send({ requestId: attempt.requestId, error: 'dispatch_unavailable', message: '本次没有发起入队，请使用原请求 ID 查询或重试。' })
+      if (!claimed) return { status: 503, body: { requestId: attempt.requestId, error: 'dispatch_unavailable', message: '本次没有发起入队，请使用原请求 ID 查询或重试。' } }
     }
     try {
       ledger.finish(attempt, accepted ? 'accepted' : 'unconfirmed')
       const receipt = ledger.read(attempt)
-      if (receipt) return replyForReceipt(reply, grant.shareId, receipt)
+      if (receipt) return receiptResult(grant.shareId, receipt)
     } catch {
       // The intent remains durable; don't report confirmed success without a durable receipt.
     }
-    return replyForReceipt(reply, grant.shareId, { requestId: attempt.requestId, status: 'unconfirmed', updatedAt: Date.now() })
+    return receiptResult(grant.shareId, { requestId: attempt.requestId, status: 'unconfirmed', updatedAt: Date.now() })
+  }
+
+  async function sendToGrant(bot: SessionRoster, grant: BotSessionGrant, rawBody: unknown, reply: FastifyReply, reauthorize: () => boolean) {
+    const result = await executeGrantDispatch(bot, grant, rawBody, reauthorize)
+    if (!result) return
+    return reply.code(result.status).send(result.body)
   }
 
   const prefix = '/api/mais-bot'
@@ -300,7 +352,19 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       void reply.code(503).send({ error: 'dispatch_ledger_unavailable', message: 'Mais Bot 会话存储不可用。' })
       return
     }
-    return { id: `${builtinPrefix}${sha256Hex(owner)}`, sessions: [], manageFromWeb: true }
+    return { id: builtinBotRosterId(owner), sessions: [], manageFromWeb: true }
+  }
+
+  function rosterForOwner(runtimeOwner: string): SessionRoster {
+    return { id: builtinBotRosterId(runtimeOwner), sessions: [], manageFromWeb: true }
+  }
+
+  function rejectsGroupHostCaller(request: FastifyRequest, reply: FastifyReply, native: boolean): boolean {
+    if (!native || !hostSessionGuard) return false
+    const caller = request.headers['x-mais-agent-session']
+    if (typeof caller !== 'string' || !caller || !hostSessionGuard(caller)) return false
+    void reply.code(403).send({ error: 'group_host_direct_send_forbidden', message: '群聊主持会话请通过 mais_group_call 提交点名计划，不要直接派单。' })
+    return true
   }
 
   function registerJoinedRoutes(path: string, authorize: OwnerAuthorizer, native: boolean) {
@@ -333,6 +397,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
       return { botId: 'mais-bot', sessions }
     })
     app.post<{ Params: { shareId: string } }>(`${path}/:shareId/messages`, { bodyLimit: 32_000 }, async (request, reply) => {
+      if (rejectsGroupHostCaller(request, reply, native)) return
       const bot = roster(request, reply)
       if (!bot) return
       const parsedShare = shareId.safeParse(request.params.shareId)
@@ -444,6 +509,7 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
   })
 
   app.post('/api/native-tools/bots', { bodyLimit: 12_000 }, async (request, reply) => {
+    if (rejectsGroupHostCaller(request, reply, true)) return
     const bot = authorizeBuiltInRoster(request, reply, authorizeToolsOwner)
     if (!bot || !ledger) return
     const body = createBotBody.safeParse(request.body)
@@ -650,16 +716,20 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     return readFromGrant(allowed.bot, allowed.grant, request.query, reply, () => true)
   })
 
-  function replyForReceipt(reply: FastifyReply, shareId: string, receipt: DispatchReceipt) {
+  function receiptResult(shareId: string, receipt: DispatchReceipt): GrantDispatchResult {
     const result = { shareId, ...receipt, accepted: receipt.status === 'accepted' }
-    if (receipt.status === 'accepted') return reply.code(202).send(result)
-    if (receipt.status === 'sending') return reply.code(409).send({ ...result, error: 'dispatch_pending', message: '正在确认原请求是否入队。' })
-    return reply.code(502).send({ ...result, error: 'remote_send_unconfirmed', message: '未确认是否入队；请核对原会话，不要自动重试。' })
+    if (receipt.status === 'accepted') return { status: 202, body: result }
+    if (receipt.status === 'sending') return { status: 409, body: { ...result, error: 'dispatch_pending', message: '正在确认原请求是否入队。' } }
+    return { status: 502, body: { ...result, error: 'remote_send_unconfirmed', message: '未确认是否入队；请核对原会话，不要自动重试。' } }
   }
 
-  function lookupReply(reply: FastifyReply, shareId: string, requestId: string, lookup: NonNullable<ReturnType<BotDispatchLedger['lookup']>>) {
-    if (lookup.kind === 'conflict') return reply.code(409).send({ requestId, error: 'request_id_conflict', message: '该请求 ID 已绑定其他内容或会话。' })
-    return replyForReceipt(reply, shareId, lookup.receipt)
+  function existingReceiptResult(
+    shareId: string,
+    requestId: string,
+    outcome: { readonly kind: 'conflict' } | { readonly kind: 'existing'; readonly receipt: DispatchReceipt },
+  ): GrantDispatchResult {
+    if (outcome.kind === 'conflict') return { status: 409, body: { requestId, error: 'request_id_conflict', message: '该请求 ID 已绑定其他内容或会话。' } }
+    return receiptResult(shareId, outcome.receipt)
   }
 
   function dispatchReceipt(bot: SessionRoster, grant: BotSessionGrant, requestId: string, reply: FastifyReply) {
@@ -681,4 +751,24 @@ export async function registerBotSessionRoutes(app: FastifyInstance, config: Hub
     if (!access) return
     return sendToGrant(access.bot, access.grant, request.body, reply, () => true)
   })
+
+  return {
+    ledger,
+    listBuiltinGrants: (runtimeOwner) => grants(rosterForOwner(runtimeOwner)),
+    findBuiltinGrant: (runtimeOwner, target) => {
+      if (!shareId.safeParse(target.shareId).success) return undefined
+      return grants(rosterForOwner(runtimeOwner)).find(entry => entry.shareId === target.shareId && active(entry))
+    },
+    isBuiltinGrantAllowed: (runtimeOwner, grant, action) => isAllowed(rosterForOwner(runtimeOwner), grant, action),
+    serializeBuiltinGrant: (grant) => serializeGrant(grant),
+    dispatchBuiltinGrant: async (runtimeOwner, share, rawBody, reauthorize, options) => {
+      if (!shareId.safeParse(share).success) return { status: 400, body: { error: 'invalid_share_id' } }
+      const bot = rosterForOwner(runtimeOwner)
+      const grant = grants(bot).find(entry => entry.shareId === share && active(entry))
+      if (!grant) return { status: 404, body: { error: 'bot_session_not_found', message: '会话未加入 Mais Bot 或授权已过期。' } }
+      const result = await executeGrantDispatch(bot, grant, rawBody, reauthorize, options)
+      return result ?? { status: 503, body: { error: 'dispatch_authorization_lost' } }
+    },
+    setHostSessionGuard: (guard) => { hostSessionGuard = guard },
+  }
 }

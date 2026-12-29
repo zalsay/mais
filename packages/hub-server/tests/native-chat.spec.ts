@@ -12,6 +12,7 @@ import { CoordinatorJournal } from '../src/coordinator-journal.js'
 interface MockDshHarness {
   baseUrl: string
   respondPayloads: Array<{ method: string; args: Record<string, unknown> }>
+  uploads: Array<{ sessionId: string | null; name: string | null; contentType: string | undefined; cookie: string | undefined; bytes: Buffer }>
   sendEventsFrame: (frame: Record<string, unknown>) => void
   sendFollowFrame: (frame: Record<string, unknown>) => void
   close: () => Promise<void>
@@ -26,6 +27,7 @@ async function startMockDsh(options?: {
   initialUserQuestions?: { active: Array<{ callId: string; state: 'open' | 'continued'; questions: Array<{ id: string; question: string }> }> }
 }): Promise<MockDshHarness & { sendStateFrame: (frame: Record<string, unknown>) => void; sendProjFrame: (frame: Record<string, unknown>) => void }> {
   const respondPayloads: Array<{ method: string; args: Record<string, unknown> }> = []
+  const uploads: MockDshHarness['uploads'] = []
   let eventsStreamId = ''
   let stateStreamId = ''
   let projStreamId = ''
@@ -55,6 +57,20 @@ async function startMockDsh(options?: {
         return
       }
       res.writeHead(404).end('not found')
+      return
+    }
+    if (url.pathname === '/api/session/uploadFileBinary') {
+      const uploadChunks: Buffer[] = []
+      for await (const c of req) uploadChunks.push(c as Buffer)
+      uploads.push({
+        sessionId: url.searchParams.get('sessionId'),
+        name: url.searchParams.get('name'),
+        contentType: req.headers['content-type'],
+        cookie: req.headers.cookie,
+        bytes: Buffer.concat(uploadChunks),
+      })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, value: { receiptId: `rcpt-${uploads.length}`, file: { name: url.searchParams.get('name') } } }))
       return
     }
     const chunks: Buffer[] = []
@@ -270,6 +286,7 @@ async function startMockDsh(options?: {
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     respondPayloads,
+    uploads,
     sendEventsFrame: (value) => {
       activeSocket?.send(JSON.stringify({ type: 'item', streamId: eventsStreamId, value }))
     },
@@ -710,6 +727,86 @@ describe('native-chat Ask-User & Approval bridge', () => {
         args: { sessionId: 'sess-main', requestId: 'req-steer-1', mode: 'steer', content: [{ type: 'text', text: '直接插话' }] },
       },
     ])
+  })
+
+  it('admits inline images and uploads files to receipts before calling session/prompt', async () => {
+    const dsh = await startMockDsh({ initialRunning: false })
+    cleanups.push(dsh.close)
+
+    const app = Fastify()
+    registerNativeChatRoutes(app, () => 'sisu', () => ({
+      baseUrl: dsh.baseUrl,
+      token: 'secret',
+      sessionId: 'sess-main',
+    }))
+    await app.listen({ host: '127.0.0.1', port: 0 })
+    cleanups.push(() => app.close())
+    const hubAddr = app.server.address() as { port: number }
+    const hubUrl = `http://127.0.0.1:${hubAddr.port}`
+
+    const pngB64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64')
+    const fileBytes = Buffer.from('hello file attachment', 'utf8')
+    const fileB64 = fileBytes.toString('base64')
+
+    const withBoth = await fetch(`${hubUrl}/api/mais-bot/chat/prompt`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        requestId: 'req-att-1',
+        text: '带附件文字',
+        mode: 'steer',
+        attachments: [
+          { kind: 'image', name: 'shot.png', mimeType: 'image/png', size: 8, dataBase64: pngB64 },
+          { kind: 'file', name: 'notes.txt', mimeType: 'text/plain', size: fileBytes.byteLength, dataBase64: fileB64 },
+        ],
+      }),
+    })
+    expect(withBoth.status).toBe(202)
+    expect(dsh.uploads).toHaveLength(1)
+    expect(dsh.uploads[0]).toMatchObject({
+      sessionId: 'sess-main',
+      name: 'notes.txt',
+      contentType: 'application/octet-stream',
+      cookie: expect.stringContaining('dsh_auth='),
+    })
+    expect(dsh.uploads[0]!.bytes.equals(fileBytes)).toBe(true)
+    expect(dsh.respondPayloads.at(-1)).toEqual({
+      method: 'session/prompt',
+      args: {
+        sessionId: 'sess-main',
+        requestId: 'req-att-1',
+        mode: 'steer',
+        content: [
+          { type: 'image', mediaType: 'image/png', data: pngB64, name: 'shot.png' },
+          { type: 'file', receiptId: 'rcpt-1' },
+          { type: 'text', text: '带附件文字' },
+        ],
+      },
+    })
+
+    const onlyImage = await fetch(`${hubUrl}/api/mais-bot/chat/prompt`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        requestId: 'req-att-2',
+        attachments: [{ kind: 'image', name: 'only.png', mimeType: 'image/png', size: 8, dataBase64: pngB64 }],
+      }),
+    })
+    expect(onlyImage.status).toBe(202)
+    expect(dsh.respondPayloads.at(-1)?.args).toMatchObject({
+      mode: 'queue',
+      content: [{ type: 'image', mediaType: 'image/png', data: pngB64, name: 'only.png' }],
+    })
+
+    const badMime = await fetch(`${hubUrl}/api/mais-bot/chat/prompt`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        requestId: 'req-att-bad',
+        attachments: [{ kind: 'image', name: 'x.bmp', mimeType: 'image/bmp', size: 4, dataBase64: 'AAECAw==' }],
+      }),
+    })
+    expect(badMime.status).toBe(400)
   })
 
   it('hydrates goal projection, streams observeProjections updates, and mutates via /chat/goal', async () => {

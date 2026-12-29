@@ -33,6 +33,14 @@ export interface MaisBotSessionAccess {
   session?: MaisBotJoinedSession
 }
 
+export interface ExternalApiKeyInfo {
+  readonly id: string
+  readonly name: string
+  readonly prefix: string
+  readonly createdAt: string
+  readonly lastUsedAt?: string
+}
+
 export interface MaisBotJoinedSession {
   shareId: string
   serverId: string
@@ -42,6 +50,7 @@ export interface MaisBotJoinedSession {
   online: boolean
   canSend: boolean
   acceptsOfflinePrompts?: boolean
+  role?: string
   source: 'config' | 'web'
 }
 
@@ -380,6 +389,24 @@ export class HubClient {
 
   async deleteApiKey(id: string): Promise<void> {
     await this.requestJson(`/api/api-keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  }
+
+  async listExternalApiKeys(): Promise<{ available: boolean; keys: ExternalApiKeyInfo[] }> {
+    return this.requestJson('/api/external-api-keys')
+  }
+
+  async createExternalApiKey(payload: { name: string }): Promise<{ apiKey: string; key: ExternalApiKeyInfo }> {
+    return this.requestJson('/api/external-api-keys', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async deleteExternalApiKey(id: string): Promise<void> {
+    await this.requestJson(`/api/external-api-keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     })
   }

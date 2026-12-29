@@ -84,15 +84,17 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
   const pluginUpdateApi = base.href.replace(/\/+$/, '') + '/api/native-tools/acp-plugin-update-notifications'
   const recentBotsApi = base.href.replace(/\/+$/, '') + '/api/native-tools/recent-bots'
   const allSessionsApi = base.href.replace(/\/+$/, '') + '/api/native-tools/all-sessions'
+  const groupCallApi = base.href.replace(/\/+$/, '') + '/api/native-tools/group-call'
 
   async function request(path: string, signal: AbortSignal,
-    body?: { text: string; requestId: string } | { serverId: string; name: string; role: string; instructions: string }): Promise<object> {
+    body?: { text: string; requestId: string } | { serverId: string; name: string; role: string; instructions: string },
+    extraHeaders: Record<string, string> = {}): Promise<object> {
     const message = body && 'requestId' in body ? body : undefined
     const create = body !== undefined && message === undefined
     try {
       const response = await fetch(`${api}${path}`, {
         method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
-        headers: { authorization: `Bearer ${token}`, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) },
+        headers: { authorization: `Bearer ${token}`, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}), ...extraHeaders },
         ...(body ? { body: JSON.stringify(body) } : {}),
       })
       if (!response.ok && !joined) {
@@ -213,6 +215,75 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
       },
     })
     tools.register({
+      name: 'mais_group_call',
+      description: '仅用于 Hub 发起的群聊主持回合：提交本批要点名的团队成员及具体问题。memberId 必须来自该回合提示给出的可点名名单。Hub 会校验发言范围并统一派发；成功后本轮工具结束主持输出。普通私聊不要调用。需要复核他人回复时把对应群消息 ID 放进 quoteMessageIds。',
+      parameters: parameters({
+        note: { type: 'string', maxLength: 1000, description: '可选：给用户看的简短分工或追问说明（纯文本）' },
+        calls: {
+          type: 'array', minItems: 1, maxItems: 30,
+          items: {
+            type: 'object',
+            properties: {
+              memberId: { type: 'string', minLength: 1, maxLength: 128, description: '群成员 memberId（来自主持提示的名单）' },
+              question: { type: 'string', minLength: 1, maxLength: 4000, description: '交给该成员的具体问题或复核任务' },
+              quoteMessageIds: { type: 'array', maxItems: 10, items: { type: 'string', minLength: 1, maxLength: 128 }, description: '可选：本群已有群消息 ID，作为引用材料' },
+            },
+            required: ['memberId', 'question'],
+            additionalProperties: false,
+          },
+        },
+      }, ['calls']),
+      output,
+      execute: async (args, exec) => {
+        const params = input(args, ['calls', 'note'])
+        if (params.note !== undefined && (typeof params.note !== 'string' || params.note.length > 1000)) {
+          throw new Error('note 必须是最多 1000 字符的字符串。')
+        }
+        if (!Array.isArray(params.calls) || params.calls.length < 1 || params.calls.length > 30) {
+          throw new Error('calls 必须是 1–30 项的数组。')
+        }
+        const calls = params.calls.map(item => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('每项点名必须是对象。')
+          const row = input(item, ['memberId', 'question', 'quoteMessageIds'])
+          if (typeof row.memberId !== 'string' || !row.memberId.trim() || row.memberId.length > 128) throw new Error('memberId 格式无效。')
+          if (typeof row.question !== 'string' || !row.question.trim() || row.question.trim().length > 4000) throw new Error('question 必须为 1–4000 字符。')
+          if (row.quoteMessageIds !== undefined && (!Array.isArray(row.quoteMessageIds) || row.quoteMessageIds.length > 10
+            || row.quoteMessageIds.some(id => typeof id !== 'string' || !id || id.length > 128))) {
+            throw new Error('quoteMessageIds 格式无效。')
+          }
+          return {
+            memberId: row.memberId.trim(),
+            question: row.question.trim(),
+            ...(row.quoteMessageIds !== undefined ? { quoteMessageIds: [...new Set(row.quoteMessageIds as string[])] } : {}),
+          }
+        })
+        const sessionId = exec.agent?.id === undefined ? '' : String(exec.agent.id)
+        if (!sessionId) throw new Error('当前运行环境未提供会话身份，无法调用 mais_group_call。')
+        let response: Response
+        try {
+          response = await fetch(groupCallApi, {
+            method: 'POST', redirect: 'error', signal: AbortSignal.any([exec.signal, AbortSignal.timeout(30_000)]),
+            headers: {
+              authorization: `Bearer ${token}`, accept: 'application/json', 'content-type': 'application/json',
+              'x-mais-agent-session': sessionId,
+            },
+            body: JSON.stringify({ calls, ...(params.note !== undefined ? { note: params.note } : {}) }),
+          })
+        } catch {
+          exec.signal.throwIfAborted()
+          throw new Error('群聊点名请求未完成确认；不要换 requestId 盲目重试，请先在群里核对是否已生成点名卡。')
+        }
+        const value = await readJson(response)
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Mais group call response')
+        if (response.ok) {
+          exec.concludeTurn()
+          return value
+        }
+        if ('error' in value && typeof value.error === 'string') return value
+        throw new Error(`群聊点名被 Hub 拒绝（HTTP ${response.status}）。`)
+      },
+    })
+    tools.register({
       name: 'mais_list_all_sessions',
       description: '列出所有节点上的会话列表（工作台“所有会话/全部会话”，默认只含顶层会话、不含子代理，按更新时间倒序）。返回标题、服务器、运行状态、更新时间及已加入项的 shareId；离线或读取失败的节点单独列在 offlineServers、errors 中。',
       parameters: parameters({
@@ -263,7 +334,7 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
       if (typeof serverId !== 'string' || typeof name !== 'string' || typeof role !== 'string' || typeof instructions !== 'string') {
         throw new Error('请指定服务器、助理名称、角色标签和具体指令。')
       }
-      return request('', exec.signal, { serverId, name, role, instructions })
+      return request('', exec.signal, { serverId, name, role, instructions }, exec.agent?.id === undefined ? {} : { 'x-mais-agent-session': String(exec.agent.id) })
     },
   })
   tools.register({
@@ -290,7 +361,8 @@ export function apply(ctx: Context, config: BotToolsConfig): void {
       const params = input(args, ['shareId', 'text', 'requestId'])
       const text = typeof params.text === 'string' ? params.text.trim() : ''
       if (!text || text.length > 4000 || text.startsWith('/')) throw new Error('仅支持 1–4000 字符的普通文本，不支持斜杠命令。')
-      return request(`/${sharedId(params)}/messages`, exec.signal, { text, requestId: params.requestId === undefined ? randomUUID() : requestId(params.requestId) })
+      return request(`/${sharedId(params)}/messages`, exec.signal, { text, requestId: params.requestId === undefined ? randomUUID() : requestId(params.requestId) },
+        exec.agent?.id === undefined ? {} : { 'x-mais-agent-session': String(exec.agent.id) })
     },
   })
 }

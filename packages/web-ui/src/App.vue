@@ -126,6 +126,10 @@ function openRawSessionFromBot(serverId: string, sessionId: string): void {
   void store.openSession(serverId, sessionId)
 }
 
+function returnToGroupChat(): void {
+  setViewMode('bot')
+}
+
 function openNewSession(serverId?: string): void {
   newSessionServerId.value = serverId
   showNewSession.value = true
@@ -279,6 +283,15 @@ onUnmounted(() => {
       />
 
       <main :inert="coordinatorOpen" class="dot-canvas relative flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div
+          v-if="store.groupChat?.activeGroupId"
+          class="flex items-center justify-between border-b border-studio-border bg-studio-panel px-4 py-1.5 text-xs"
+        >
+          <span class="text-studio-muted">正在查看会话，群聊进度已保留</span>
+          <button type="button" class="font-medium text-studio-accent hover:underline" @click="returnToGroupChat">
+            返回群聊
+          </button>
+        </div>
         <SessionChatView v-if="store.activeSession" />
         <AgentCardsCanvas v-else :anchor-el="leftPanelRef?.anchorEl ?? null" @new-session="openNewSession" @open-coordinator="openCoordinator" />
       </main>

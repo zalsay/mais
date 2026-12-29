@@ -4,6 +4,7 @@ import { NodeRegistry } from './node-registry.js'
 
 export * from './config.js'
 export * from './api-key-store.js'
+export * from './external-api-key-store.js'
 export * from './node-store.js'
 export * from './user-store.js'
 export * from './node-connection.js'

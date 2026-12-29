@@ -20,6 +20,14 @@ interface SteerBubble {
   steerError?: string
 }
 
+export interface NativePromptAttachment {
+  readonly kind: 'image' | 'file'
+  readonly name: string
+  readonly mimeType: string
+  readonly size: number
+  readonly dataBase64: string
+}
+
 export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, isCurrentAccount: () => boolean = () => true) {
   const durable = ref<NativeMessage[]>([])
   const pendingMessages = ref<Array<NativeMessage & { requestId: string; baselineSeq: number }>>([])
@@ -353,7 +361,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
 
   async function mutate(
     action: 'prompt' | 'cancel',
-    body: { text?: string; requestId?: string; mode?: 'queue' | 'steer' },
+    body: { text?: string; requestId?: string; mode?: 'queue' | 'steer'; attachments?: readonly NativePromptAttachment[] },
   ): Promise<void> {
     const url = endpoint.value
     if (!url || !isValid(url) || unauthorized) return
@@ -396,9 +404,14 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     }
   }
 
-  function submit(text: string, requestId: string, mode: 'queue' | 'steer' = 'queue') {
+  function submit(
+    text: string,
+    requestId: string,
+    mode: 'queue' | 'steer' = 'queue',
+    attachments: readonly NativePromptAttachment[] = [],
+  ) {
     const trimmed = text.trim()
-    if (!trimmed) return
+    if (!trimmed && attachments.length === 0) return
     if (running.value) {
       pendingQueue.value = [
         ...pendingQueue.value.filter(item => item.requestId !== requestId),
@@ -422,10 +435,26 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
           time: Date.now(),
           requestId,
           baselineSeq,
+          ...(attachments.length
+            ? {
+              attachments: attachments.map(att => ({
+                kind: att.kind,
+                name: att.name,
+                mimeType: att.mimeType,
+                size: att.size,
+                ...(att.kind === 'image' ? { previewUrl: `data:${att.mimeType};base64,${att.dataBase64}` } : {}),
+              })),
+            }
+            : {}),
         },
       ]
     }
-    return mutate('prompt', { text: trimmed, requestId, mode })
+    return mutate('prompt', {
+      ...(trimmed ? { text: trimmed } : {}),
+      requestId,
+      mode,
+      ...(attachments.length ? { attachments: attachments.map(({ kind, name, mimeType, size, dataBase64 }) => ({ kind, name, mimeType, size, dataBase64 })) } : {}),
+    })
   }
   function cancel() { if (running.value && !cancelRequested.value) return mutate('cancel', {}) }
 

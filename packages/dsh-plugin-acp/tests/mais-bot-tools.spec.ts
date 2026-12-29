@@ -63,7 +63,7 @@ it('registers joined session, Bot creation and Todo tools with account-scoped HT
   const { tools, execute } = mount({ mode: 'joined' }, credential)
   expect([...tools.keys()]).toEqual([
     'mais_list_tasks', 'mais_create_task', 'mais_update_task', 'mais_notify_acp_plugin_update',
-    'mais_list_recent_bots', 'mais_list_all_sessions',
+    'mais_list_recent_bots', 'mais_group_call', 'mais_list_all_sessions',
     'mais_list_bots', 'create_bot', 'mais_read_session', 'mais_send_message',
   ])
   expect(tools.get('mais_send_message')?.parameters).toMatchObject({ required: ['shareId', 'text'], additionalProperties: false })
@@ -93,6 +93,36 @@ it('registers joined session, Bot creation and Todo tools with account-scoped HT
     expect(new Headers(options.headers).get('authorization')).toBe(`Bearer ${credential}`)
   }
   expect(JSON.parse(String(fetchMock.mock.calls[1]![1].body))).toEqual(assistant)
+})
+
+it('binds mais_group_call to DSH agent session identity and concludes turn only on Hub acceptance', async () => {
+  const credential = 'account-tools-fixture-'.repeat(3)
+  const { tools } = mount({ mode: 'joined' }, credential)
+  const tool = tools.get('mais_group_call')!
+  const concludeTurn = vi.fn()
+  const ctx = { signal: new AbortController().signal, agent: { id: 'session-host-1' }, concludeTurn } as unknown as ToolRunContext
+
+  const acceptedFetch = vi.fn(async () => Response.json({ ok: true, acceptedCount: 1, callIds: ['call-1'] }))
+  vi.stubGlobal('fetch', acceptedFetch)
+  const ok = await tool.execute({ note: '分工', calls: [{ memberId: 'm1', question: '能发布吗？' }] }, ctx)
+  expect(ok).toMatchObject({ ok: true, acceptedCount: 1 })
+  expect(concludeTurn).toHaveBeenCalledTimes(1)
+  expect(acceptedFetch.mock.calls[0]![0]).toBe('https://mais.example/dsh-hub/api/native-tools/group-call')
+  expect(new Headers(acceptedFetch.mock.calls[0]![1]!.headers).get('x-mais-agent-session')).toBe('session-host-1')
+  expect(JSON.parse(String(acceptedFetch.mock.calls[0]![1]!.body))).toEqual({ note: '分工', calls: [{ memberId: 'm1', question: '能发布吗？' }] })
+
+  concludeTurn.mockClear()
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'member_out_of_user_scope', message: '超出用户限定范围' }, { status: 400 })))
+  const rejected = await tool.execute({ calls: [{ memberId: 'other', question: '越权' }] }, ctx)
+  expect(rejected).toMatchObject({ error: 'member_out_of_user_scope' })
+  expect(concludeTurn).not.toHaveBeenCalled()
+
+  vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network down') }))
+  await expect(tool.execute({ calls: [{ memberId: 'm1', question: '再问' }] }, ctx)).rejects.toThrow(/核对是否已生成点名卡/)
+  expect(concludeTurn).not.toHaveBeenCalled()
+
+  await expect(tool.execute({ calls: [{ memberId: 'm1', question: 'hi' }] }, exec)).rejects.toThrow(/会话身份/)
+  expect(concludeTurn).not.toHaveBeenCalled()
 })
 
 it('invokes ACP plugin update notifications through native-tools auth and surfaces server errors', async () => {

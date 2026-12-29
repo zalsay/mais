@@ -89,6 +89,14 @@ export interface MaisApnsConfig {
   readonly stateFile: string
 }
 
+export interface GroupChatConfig {
+  readonly file?: string
+  readonly batchWaitMs?: number
+  readonly collectWindowMs?: number
+  readonly hostTurnTimeoutMs?: number
+  readonly pollIntervalMs?: number
+}
+
 export interface HubServerConfig {
   readonly host: string
   readonly port: number
@@ -111,6 +119,7 @@ export interface HubServerConfig {
   readonly apns?: MaisApnsConfig
   readonly botSessionAccess: readonly BotSessionAccess[]
   readonly botDispatchLedgerFile?: string
+  readonly groupChat?: GroupChatConfig
   /** Optional JSON file path for persisting dynamically added/removed forward and trusted nodes. */
   readonly nodesFile?: string
   /** Optional JSON file path for the durable per-node prompt outbox. */
@@ -122,6 +131,8 @@ export interface HubServerConfig {
   /** Optional YAML file path for persistent node registration API keys (`api-keys.yaml`). */
   readonly apiKeysFile?: string
   readonly apiKeyCopyKeyFile?: string
+  /** Optional YAML file for external group-chat API keys (`msk_...`). Defaults beside usersFile. */
+  readonly externalApiKeysFile?: string
   readonly webhookConnectors: readonly MaisWebhookConnectorConfig[]
 }
 
@@ -145,12 +156,14 @@ export interface RawHubConfigFile {
   apns?: MaisApnsConfig
   botSessionAccess?: BotSessionAccess[]
   botDispatchLedgerFile?: string
+  groupChat?: GroupChatConfig
   nodesFile?: string
   nodePromptOutboxFile?: string
   usersFile?: string
   authSessionsFile?: string
   apiKeysFile?: string
   apiKeyCopyKeyFile?: string
+  externalApiKeysFile?: string
   webhookConnectors?: MaisWebhookConnectorConfig[]
 }
 
@@ -197,12 +210,24 @@ export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
     apns: raw.apns,
     botSessionAccess: raw.botSessionAccess ?? [],
     botDispatchLedgerFile: raw.botDispatchLedgerFile,
+    groupChat: raw.groupChat && (raw.groupChat.file || raw.groupChat.batchWaitMs !== undefined
+      || raw.groupChat.collectWindowMs !== undefined || raw.groupChat.hostTurnTimeoutMs !== undefined
+      || raw.groupChat.pollIntervalMs !== undefined)
+      ? {
+          ...(raw.groupChat.file?.trim() ? { file: raw.groupChat.file.trim() } : {}),
+          ...(raw.groupChat.batchWaitMs !== undefined ? { batchWaitMs: raw.groupChat.batchWaitMs } : {}),
+          ...(raw.groupChat.collectWindowMs !== undefined ? { collectWindowMs: raw.groupChat.collectWindowMs } : {}),
+          ...(raw.groupChat.hostTurnTimeoutMs !== undefined ? { hostTurnTimeoutMs: raw.groupChat.hostTurnTimeoutMs } : {}),
+          ...(raw.groupChat.pollIntervalMs !== undefined ? { pollIntervalMs: raw.groupChat.pollIntervalMs } : {}),
+        }
+      : undefined,
     nodesFile: raw.nodesFile,
     nodePromptOutboxFile: raw.nodePromptOutboxFile,
     usersFile,
     authSessionsFile,
     apiKeysFile: raw.apiKeysFile,
     apiKeyCopyKeyFile: raw.apiKeyCopyKeyFile?.trim() || undefined,
+    externalApiKeysFile: raw.externalApiKeysFile?.trim() || undefined,
     webhookConnectors: raw.webhookConnectors ?? [],
   }
 }
@@ -226,6 +251,7 @@ export function loadHubConfigFromEnv(configPath?: string): HubServerConfig {
     usersFile: process.env['DSH_HUB_USERS_FILE'] ?? fileRaw.usersFile ?? './data/users.yaml',
     authSessionsFile: process.env['DSH_HUB_AUTH_SESSIONS_FILE'] ?? fileRaw.authSessionsFile,
     apiKeysFile: process.env['DSH_HUB_API_KEYS_FILE'] ?? fileRaw.apiKeysFile ?? './data/api-keys.yaml',
+    externalApiKeysFile: process.env['DSH_HUB_EXTERNAL_API_KEYS_FILE'] ?? fileRaw.externalApiKeysFile,
     webDistDir: process.env['DSH_HUB_WEB_DIST'] ?? fileRaw.webDistDir,
     webTokens: [
       ...(fileRaw.webTokens ?? []),

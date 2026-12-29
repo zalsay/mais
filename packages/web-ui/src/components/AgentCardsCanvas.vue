@@ -1434,11 +1434,13 @@ watch(
                 {{ group.groups.length }} 组 · {{ group.sessionCount }} 个会话
               </span>
               <button
-                v-if="group.sessionCount === 0 && group.nodeStatus === 'online'"
                 type="button"
-                :disabled="startingServerId === group.serverId"
-                class="mobile-tap inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-studio-accent text-studio-on-accent text-[11px] font-semibold hover:opacity-90 disabled:opacity-60 transition-opacity cursor-pointer"
-                @click="startConversation(group)"
+                class="mobile-tap inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-studio-accent text-studio-on-accent text-[11px] font-semibold hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-opacity cursor-pointer shrink-0"
+                :disabled="group.nodeStatus !== 'online' || Boolean(startingServerId)"
+                :title="group.nodeStatus !== 'online' ? '节点离线，暂无法开启新对话' : `在 ${group.serverName} 开启新对话`"
+                :aria-label="`开启新对话 · ${group.serverName}`"
+                :data-node-new-session="group.serverId"
+                @click.stop="startConversation(group)"
               >
                 <span
                   aria-hidden="true"
@@ -1447,8 +1449,15 @@ watch(
                 >
                   {{ startingServerId === group.serverId ? 'progress_activity' : 'chat_add_on' }}
                 </span>
-                <span>{{ startingServerId === group.serverId ? '发起中…' : '发起对话' }}</span>
+                <span>{{ startingServerId === group.serverId ? '开启中…' : '开启新对话' }}</span>
               </button>
+              <span
+                v-if="startError?.serverId === group.serverId"
+                role="alert"
+                class="w-full text-[11px] text-rose-300 truncate"
+              >
+                {{ startError.message }}
+              </span>
             </div>
           </div>
 
@@ -1494,7 +1503,7 @@ watch(
               <button
                 v-if="group.nodeStatus === 'online'"
                 type="button"
-                :disabled="startingServerId === group.serverId"
+                :disabled="Boolean(startingServerId)"
                 class="mobile-tap inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-studio-accent text-studio-on-accent text-xs font-semibold hover:opacity-90 disabled:opacity-60 transition-opacity shrink-0 cursor-pointer"
                 @click="startConversation(group)"
               >
@@ -1505,7 +1514,7 @@ watch(
                 >
                   {{ startingServerId === group.serverId ? 'progress_activity' : 'chat_add_on' }}
                 </span>
-                <span>{{ startingServerId === group.serverId ? '发起中…' : '发起对话' }}</span>
+                <span>{{ startingServerId === group.serverId ? '开启中…' : '开启新对话' }}</span>
               </button>
             </div>
 

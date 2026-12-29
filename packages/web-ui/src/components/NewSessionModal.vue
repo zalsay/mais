@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 import type { AgentPresetItem, DirectoryListing } from '../types.js'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
@@ -18,6 +18,11 @@ const listing = ref<DirectoryListing | null>(null)
 const loadingDir = ref(false)
 const creating = ref(false)
 const errorMsg = ref('')
+const mkdirOpen = ref(false)
+const mkdirName = ref('')
+const mkdirBusy = ref(false)
+const mkdirError = ref('')
+const mkdirInputEl = ref<HTMLInputElement | null>(null)
 
 const onlineNodes = computed(() => store.nodes.filter(n => n.status === 'online'))
 
@@ -40,8 +45,53 @@ function onServerSelect(nextServerId: string): void {
   void onServerChange()
 }
 
+function cancelMkdirForm(): void {
+  mkdirOpen.value = false
+  mkdirName.value = ''
+  mkdirError.value = ''
+}
+
+function toggleMkdirForm(): void {
+  if (mkdirBusy.value) return
+  if (mkdirOpen.value) {
+    cancelMkdirForm()
+    return
+  }
+  mkdirOpen.value = true
+  mkdirName.value = ''
+  mkdirError.value = ''
+  void nextTick(() => mkdirInputEl.value?.focus())
+}
+
+async function submitCreateDirectory(): Promise<void> {
+  if (mkdirBusy.value) return
+  const name = mkdirName.value.trim()
+  const parent = cwd.value.trim() || listing.value?.path || ''
+  if (!selectedServerId.value || !parent) {
+    mkdirError.value = '请先选择父目录。'
+    return
+  }
+  if (!name || name === '.' || name === '..' || /[/\\]/.test(name)) {
+    mkdirError.value = '请输入单层目录名（不能包含 / 或 \\，也不能是 . 或 ..）。'
+    return
+  }
+  mkdirBusy.value = true
+  mkdirError.value = ''
+  try {
+    const res = await store.createRemoteDirectory(selectedServerId.value, parent, name)
+    const createdPath = res?.path?.trim() || `${parent.replace(/\/+$/, '')}/${name}`
+    cancelMkdirForm()
+    await loadDirectory(createdPath)
+  } catch (err) {
+    mkdirError.value = err instanceof Error ? err.message : '新建目录失败'
+  } finally {
+    mkdirBusy.value = false
+  }
+}
+
 async function loadDirectory(path?: string): Promise<void> {
   if (!selectedServerId.value) return
+  if (!mkdirBusy.value) cancelMkdirForm()
   if (selectedNode.value && !selectedNode.value.dshCapabilities) {
     dirSupported.value = false
     listing.value = null
@@ -65,6 +115,7 @@ async function loadDirectory(path?: string): Promise<void> {
 
 async function onServerChange(): Promise<void> {
   if (!selectedServerId.value) return
+  cancelMkdirForm()
   dirSupported.value = Boolean(selectedNode.value?.dshCapabilities ?? true)
   presetsSupported.value = Boolean(selectedNode.value?.dshCapabilities ?? true)
   await Promise.all([
@@ -81,6 +132,7 @@ async function onServerChange(): Promise<void> {
 watch(() => props.open, (isOpen) => {
   if (!isOpen) return
   errorMsg.value = ''
+  cancelMkdirForm()
   const firstOnline = onlineNodes.value[0]?.serverId ?? ''
   const preferred = props.initialServerId && onlineNodes.value.some(n => n.serverId === props.initialServerId)
     ? props.initialServerId
@@ -160,6 +212,56 @@ async function submit(): Promise<void> {
           >
             浏览
           </button>
+          <button
+            v-if="dirSupported"
+            type="button"
+            class="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-studio-border bg-studio-panel text-xs text-studio-ink hover:border-studio-accent/50 disabled:opacity-60 shrink-0"
+            :class="{ 'border-studio-accent/70 text-studio-accent': mkdirOpen }"
+            :disabled="mkdirBusy"
+            :aria-expanded="mkdirOpen"
+            aria-label="新建目录"
+            data-mkdir-toggle
+            @click="toggleMkdirForm"
+          >
+            <span aria-hidden="true" class="material-symbols-outlined text-sm">create_new_folder</span>
+            <span>新建目录</span>
+          </button>
+        </div>
+
+        <div v-if="dirSupported && mkdirOpen" class="rounded-xl border border-studio-border/80 bg-studio-panel/60 p-2.5 flex flex-col gap-2" data-mkdir-form>
+          <div class="text-[11px] text-studio-muted font-mono break-all">父目录：{{ cwd || listing?.path }}</div>
+          <div class="flex items-center gap-2">
+            <input
+              ref="mkdirInputEl"
+              v-model="mkdirName"
+              type="text"
+              maxlength="120"
+              placeholder="新目录名称（如 project-a）"
+              aria-label="新目录名称"
+              class="min-w-0 flex-1 rounded-lg border border-studio-border aurora-surface px-2.5 py-1.5 font-mono text-xs text-studio-ink focus:border-studio-accent focus:outline-none"
+              :disabled="mkdirBusy"
+              @input="mkdirError = ''"
+              @keydown.enter.prevent="submitCreateDirectory"
+              @keydown.esc.prevent="cancelMkdirForm"
+            />
+            <button
+              type="button"
+              class="px-3 py-1.5 rounded-lg bg-studio-accent text-studio-on-accent text-xs font-semibold hover:opacity-90 disabled:opacity-50 shrink-0"
+              :disabled="mkdirBusy || !mkdirName.trim()"
+              @click="submitCreateDirectory"
+            >
+              {{ mkdirBusy ? '创建中…' : '创建' }}
+            </button>
+            <button
+              type="button"
+              class="px-2.5 py-1.5 rounded-lg border border-studio-border text-xs text-studio-muted hover:text-studio-ink shrink-0"
+              :disabled="mkdirBusy"
+              @click="cancelMkdirForm"
+            >
+              取消
+            </button>
+          </div>
+          <p v-if="mkdirError" role="alert" class="text-xs text-rose-300 break-words">{{ mkdirError }}</p>
         </div>
 
         <div v-if="dirSupported && listing" class="rounded-xl border border-studio-border bg-studio-bg/70 p-2.5 max-h-44 overflow-y-auto flex flex-col gap-1">

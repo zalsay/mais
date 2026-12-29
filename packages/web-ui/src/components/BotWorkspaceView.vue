@@ -24,6 +24,9 @@ import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
 import { maisNativeChatEndpoint, type NativeQuestionAnswerEntry } from '../api/maisNativeChat.js'
 import { maisBotModelButtonTitle, maisBotModelSelector, maisBotModelStatusText } from '../utils/maisBotModel.js'
 import { useResizableSidebar } from '../utils/resizableSidebar.js'
+import GroupCreateModal from './GroupCreateModal.vue'
+import GroupChatView from './GroupChatView.vue'
+import { maisGroupsEndpoint } from '../api/groupChat.js'
 
 const props = withDefaults(defineProps<{
   desktopRosterOpen?: boolean
@@ -52,8 +55,105 @@ const syncMobileViewport = () => {
 }
 
 const selectedBotKey = ref<'main' | string>('main')
+const activeGroupId = computed(() => store.groupChat.activeGroupId)
 const legacyMainChat = computed(() => store.maisNativeWeb.kind === 'legacy')
 const nativeMainChat = computed(() => store.maisNativeWeb.kind === 'native')
+const canUseGroupChat = computed(() => nativeMainChat.value && Boolean(maisGroupsEndpoint(store.hubBaseUrl)))
+watch(canUseGroupChat, (ready) => {
+  if (ready) void store.groupChat.refreshGroups()
+}, { immediate: true })
+const groupCreateOpen = ref(false)
+const groupMenuId = ref<string>()
+const groupMenuPos = ref<{ top?: string; bottom?: string; right: string } | null>(null)
+const activeSideMenuGroup = computed(() => groupMenuId.value ? store.groupChat.groups.find(g => g.groupId === groupMenuId.value) : undefined)
+const groupRenamingId = ref<string>()
+const groupRenameDraft = ref('')
+const groupRenameBusy = ref(false)
+const groupRenameError = ref('')
+
+function closeGroupMenu(): void {
+  groupMenuId.value = undefined
+  groupMenuPos.value = null
+}
+
+function toggleGroupMenu(groupId: string, event: MouseEvent): void {
+  if (groupMenuId.value === groupId) {
+    closeGroupMenu()
+    return
+  }
+  closeSideMenu()
+  sideTopMenuOpen.value = false
+  const rect = (event.currentTarget as HTMLElement | null)?.getBoundingClientRect()
+  if (rect && typeof window !== 'undefined') {
+    const spaceBelow = window.innerHeight - rect.bottom
+    const openUp = spaceBelow < 180 && rect.top > spaceBelow
+    groupMenuPos.value = {
+      right: `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`,
+      ...(openUp
+        ? { bottom: `${Math.max(8, Math.round(window.innerHeight - rect.top + 4))}px` }
+        : { top: `${Math.round(rect.bottom + 4)}px` }),
+    }
+  } else {
+    groupMenuPos.value = null
+  }
+  groupMenuId.value = groupId
+}
+
+function selectGroup(groupId: string): void {
+  selectedBotKey.value = 'main'
+  detailsOpen.value = false
+  plusMenuOpen.value = false
+  plusSubMenu.value = null
+  closeGroupMenu()
+  closeSideMenu()
+  rosterOpenMobile.value = false
+  void store.groupChat.openGroup(groupId)
+}
+
+function openGroupCreateModal(): void {
+  closeGroupMenu()
+  groupCreateOpen.value = true
+}
+
+function openGroupCreateFromPlus(): void {
+  plusMenuOpen.value = false
+  plusSubMenu.value = null
+  groupCreateOpen.value = true
+}
+
+function startGroupRename(groupId: string, currentName: string): void {
+  closeGroupMenu()
+  groupRenamingId.value = groupId
+  groupRenameDraft.value = currentName
+  groupRenameError.value = ''
+}
+
+async function submitGroupRename(groupId: string): Promise<void> {
+  const name = groupRenameDraft.value.trim()
+  if (!name || name.length > 60 || groupRenameBusy.value) return
+  groupRenameBusy.value = true
+  groupRenameError.value = ''
+  try {
+    await store.groupChat.renameGroup(groupId, name)
+    groupRenamingId.value = undefined
+  } catch (err) {
+    groupRenameError.value = err instanceof Error ? err.message : '无法修改群名'
+  } finally {
+    groupRenameBusy.value = false
+  }
+}
+
+function toggleGroupPinFromMenu(): void {
+  const target = activeSideMenuGroup.value
+  closeGroupMenu()
+  if (target) void store.groupChat.togglePin(target)
+}
+
+function onGroupCreated(groupId: string): void {
+  selectedBotKey.value = 'main'
+  rosterOpenMobile.value = false
+  void store.groupChat.openGroup(groupId)
+}
 const mainDefaultModelEndpoint = computed(() => nativeMainChat.value ? maisNativeChatEndpoint(store.hubBaseUrl) : undefined)
 const mainChatAvailable = computed(() => legacyMainChat.value || nativeMainChat.value)
 const previewImage = ref<{ src: string; alt: string } | null>(null)
@@ -101,6 +201,8 @@ const composerEl = ref<HTMLTextAreaElement | null>(null)
 const scrollContainerEl = ref<HTMLElement | null>(null)
 const showScrollToBottom = ref(false)
 const plusMenuOpen = ref(false)
+const plusSubMenu = ref<'bots' | 'quick' | null>(null)
+watch(plusMenuOpen, open => { if (!open) plusSubMenu.value = null })
 const fileInputEl = ref<HTMLInputElement | null>(null)
 const imageInputEl = ref<HTMLInputElement | null>(null)
 
@@ -190,6 +292,16 @@ const joinedBots = computed<JoinedBotItem[]>(() =>
 )
 
 const allJoinedBotsCount = computed(() => store.maisBotSessions.length)
+const botsExpanded = ref(false)
+const COLLAPSED_BOT_COUNT = 3
+const visibleJoinedBots = computed(() =>
+  botsExpanded.value || searchQuery.value.trim() ? joinedBots.value : joinedBots.value.slice(0, COLLAPSED_BOT_COUNT),
+)
+watch(selectedBotKey, (key) => {
+  if (!key || key === 'main') return
+  const idx = joinedBots.value.findIndex(b => b.key === key)
+  if (idx >= COLLAPSED_BOT_COUNT) botsExpanded.value = true
+}, { immediate: true })
 
 const hasHydratedRoster = ref(
   store.hubConnected
@@ -531,17 +643,38 @@ function ensureJoinedBotModels(): void {
   }
 }
 
+function blurMobileComposer(): void {
+  composerEl.value?.blur()
+  if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur()
+  }
+}
+
+function openMobilePlusMenu(): void {
+  blurMobileComposer()
+  plusMenuOpen.value = true
+}
+
+function closeMobilePlusMenu(): void {
+  blurMobileComposer()
+  plusMenuOpen.value = false
+}
+
 function insertCoordinatorMention(bot: JoinedBotItem): void {
+  plusSubMenu.value = null
   plusMenuOpen.value = false
   const prefix = draftText.value && !/\s$/.test(draftText.value) ? ' ' : ''
   draftText.value = `${draftText.value}${prefix}@${bot.displayName} `
-  void nextTick(() => composerEl.value?.focus())
+  if (isMobileViewport.value) blurMobileComposer()
+  else void nextTick(() => composerEl.value?.focus())
 }
 
 function insertQuickStartPrompt(prompt: string): void {
+  plusSubMenu.value = null
   plusMenuOpen.value = false
   draftText.value = prompt
-  void nextTick(() => composerEl.value?.focus())
+  if (isMobileViewport.value) blurMobileComposer()
+  else void nextTick(() => composerEl.value?.focus())
 }
 
 function formatMessageTime(ts?: number): string {
@@ -585,7 +718,10 @@ function isThoughtActive(message: {
 }
 
 async function selectBot(key: 'main' | string): Promise<void> {
+  if (store.groupChat.activeGroupId) store.groupChat.closeGroup()
   selectedBotKey.value = key
+  plusMenuOpen.value = false
+  plusSubMenu.value = null
   rosterOpenMobile.value = false
   removeError.value = ''
   modelError.value = ''
@@ -743,7 +879,7 @@ async function dispatchCurrentBotPrompt(
 ): Promise<void> {
   const effectiveMode = mode ?? 'queue'
   if (selectedBotKey.value === 'main') {
-    if (nativeMainChat.value) await store.sendNativeMainMessage(text, effectiveMode)
+    if (nativeMainChat.value) await store.sendNativeMainMessage(text, effectiveMode, outgoingAttachments)
     else void store.sendCoordinatorDispatch(text)
     return
   }
@@ -826,7 +962,7 @@ async function submitMessage(explicitMode?: 'queue' | 'steer'): Promise<void> {
   if (!text && !hasAtt) return
   if (!canSendToCurrent.value) return
 
-  const outgoingAttachments = selectedBotKey.value === 'main' ? [] : clearAttachments()
+  const outgoingAttachments = clearAttachments()
   draftText.value = ''
   await dispatchCurrentBotPrompt(text, outgoingAttachments, explicitMode)
 }
@@ -970,6 +1106,7 @@ let sideRenameAbort: AbortController | undefined
 function closeSideMenu(): void {
   sideMenuKey.value = undefined
   sideMenuPos.value = null
+  closeGroupMenu()
 }
 
 function toggleSideMenu(key: string, event: MouseEvent): void {
@@ -1182,11 +1319,15 @@ async function cancelJoinedQuestion(): Promise<void> {
 
 function handleOutsidePointerDown(event: PointerEvent): void {
   const target = event.target instanceof Element ? event.target : null
-  if (plusMenuOpen.value && (!target || !target.closest('[data-bot-plus-menu]'))) {
+  if (plusMenuOpen.value && (!target || (!target.closest('[data-bot-plus-menu]') && !target.closest('.mobile-bottom-sheet')))) {
+    if (isMobileViewport.value) blurMobileComposer()
     plusMenuOpen.value = false
   }
   if (sideMenuKey.value && (!target || !target.closest('[data-side-row-menu]'))) {
     closeSideMenu()
+  }
+  if (groupMenuId.value && (!target || !target.closest('[data-group-row-menu]'))) {
+    closeGroupMenu()
   }
   if (sideTopMenuOpen.value && (!target || !target.closest('[data-side-top-menu]'))) {
     sideTopMenuOpen.value = false
@@ -1268,6 +1409,7 @@ onBeforeUnmount(() => {
   }
   document.removeEventListener('pointerdown', handleOutsidePointerDown, true)
   accessAbort?.abort()
+  store.groupChat.stopStream()
   clearAttachments()
 })
 </script>
@@ -1404,7 +1546,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="bt-tile"
-            :aria-current="selectedBotKey === 'main' ? 'page' : undefined"
+            :aria-current="selectedBotKey === 'main' && !activeGroupId ? 'page' : undefined"
             @click="selectBot('main')"
           >
             <span class="bt-tile-ava">
@@ -1467,7 +1609,7 @@ onBeforeUnmount(() => {
 
         <template v-else>
           <div
-            v-for="bot in joinedBots"
+            v-for="bot in visibleJoinedBots"
             :key="bot.key"
             class="bt-row-wrap"
             :class="{ 'is-menu-open': sideMenuKey === bot.key }"
@@ -1496,7 +1638,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="bt-row"
-            :aria-current="selectedBotKey === bot.key ? 'page' : undefined"
+            :aria-current="selectedBotKey === bot.key && !activeGroupId ? 'page' : undefined"
             @click="selectBot(bot.key)"
           >
             <span
@@ -1543,6 +1685,81 @@ onBeforeUnmount(() => {
           </template>
           </div>
         </template>
+
+        <button
+          v-if="joinedBots.length > COLLAPSED_BOT_COUNT"
+          type="button"
+          data-bots-expand-toggle
+          class="mx-3 my-1 flex items-center justify-start gap-1 rounded-lg px-3 py-1.5 pl-4 text-xs text-studio-muted hover:bg-studio-panel/60 hover:text-studio-ink"
+          :aria-expanded="botsExpanded"
+          @click="botsExpanded = !botsExpanded"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined text-sm">{{ botsExpanded ? 'expand_less' : 'expand_more' }}</span>
+          <span>{{ botsExpanded ? '收起' : '展开' }}</span>
+        </button>
+
+        <!-- Group chats section pinned to bottom with divider (pinned first, lastActivityAt desc) -->
+        <div v-if="canUseGroupChat" class="bt-group-section mt-2 border-t border-studio-border pt-1 pb-1" data-group-section>
+          <div class="flex items-center justify-between px-3 pb-3 pt-2 text-[11px] text-studio-muted">
+            <span>群聊</span>
+            <button type="button" class="rounded p-0.5 hover:text-studio-ink" aria-label="新建群聊" title="新建群聊" @click="openGroupCreateModal">
+              <span class="material-symbols-outlined text-base">add</span>
+            </button>
+          </div>
+          <div v-if="store.groupChat.groupsLoading && !store.groupChat.groups.length" class="px-4 py-1 text-xs text-studio-muted">正在加载群聊…</div>
+          <div v-for="group in store.groupChat.groups" :key="group.groupId" class="bt-row-wrap" :class="{ 'is-menu-open': groupMenuId === group.groupId }">
+            <div v-if="groupRenamingId === group.groupId" class="bt-side-rename">
+              <input
+                v-model="groupRenameDraft"
+                type="text"
+                class="bt-panel-rename-input"
+                maxlength="60"
+                aria-label="群名称"
+                :disabled="groupRenameBusy"
+                @keydown.enter.prevent="submitGroupRename(group.groupId)"
+                @keydown.esc.prevent="groupRenamingId = undefined"
+              />
+              <div class="bt-panel-rename-actions">
+                <button type="button" class="bt-panel-rename-btn is-primary" :disabled="groupRenameBusy" @click="submitGroupRename(group.groupId)">保存</button>
+                <button type="button" class="bt-panel-rename-btn" @click="groupRenamingId = undefined">取消</button>
+              </div>
+              <div v-if="groupRenameError" class="bt-panel-rename-error">{{ groupRenameError }}</div>
+            </div>
+            <template v-else>
+              <button
+                type="button"
+                class="bt-row"
+                :aria-current="activeGroupId === group.groupId ? 'page' : undefined"
+                @click="selectGroup(group.groupId)"
+              >
+                <span class="bt-ava flex items-center justify-center bg-studio-panel text-studio-accent">
+                  <span aria-hidden="true" class="material-symbols-outlined text-xl">forum</span>
+                </span>
+                <span class="bt-row-body">
+                  <span class="bt-row-name">
+                    <span class="bt-row-title">{{ group.name }}</span>
+                    <span v-if="group.pinned" class="bt-tag">置顶</span>
+                  </span>
+                  <span class="text-[11px] text-studio-muted">
+                    {{ group.activeRound && group.activeRound.total > 0 ? `已回复 ${group.activeRound.replied}/${group.activeRound.total}` : `${group.members.length} 位成员` }}
+                  </span>
+                </span>
+              </button>
+              <div data-group-row-menu class="bt-row-menu" @keydown.esc.stop="closeGroupMenu">
+                <button
+                  type="button"
+                  class="bt-row-more"
+                  aria-label="群聊更多操作"
+                  title="更多操作"
+                  :aria-expanded="groupMenuId === group.groupId"
+                  @click.stop="toggleGroupMenu(group.groupId, $event)"
+                >
+                  <span aria-hidden="true" class="material-symbols-outlined">more_horiz</span>
+                </button>
+              </div>
+            </template>
+          </div>
+        </div>
       </div>
 
       <!-- DS Bot .dsb-side-foot -->
@@ -1558,7 +1775,7 @@ onBeforeUnmount(() => {
     <!-- Center DS Bot Conversation Canvas (.dsb-main) -->
     <div class="dsb-main dot-canvas" :style="mainThemeStyle" :inert="isMobileViewport && rosterOpenMobile">
       <!-- Unified cc-sandbox Mobile Top Bar (md:hidden, 52px + safe-area-top) -->
-      <header class="mobile-topbar mobile-topbar--overlay md:hidden">
+      <header v-if="!activeGroupId" class="mobile-topbar mobile-topbar--overlay md:hidden">
         <div class="mobile-topbar__side">
           <button
             type="button"
@@ -1624,6 +1841,7 @@ onBeforeUnmount(() => {
       <!-- Desktop Bot Header merged into TopHeader (#top-header-bot-slot) -->
       <Teleport defer to="#top-header-bot-slot">
         <div
+          v-if="!activeGroupId"
           class="dsb-top-bot-header hidden md:flex items-center gap-2 min-w-0"
           :style="selectedBotKey !== 'main' ? mainThemeStyle : undefined"
         >
@@ -1674,6 +1892,15 @@ onBeforeUnmount(() => {
         </div>
       </Teleport>
 
+      <GroupChatView
+        v-if="activeGroupId"
+        :key="activeGroupId"
+        :group-id="activeGroupId"
+        @open-raw-session="(serverId, sessionId) => emit('openRawSession', serverId, sessionId)"
+        @open-roster="rosterOpenMobile = true"
+        @back-to-main="selectBot('main')"
+      />
+      <template v-else>
       <MaisNativeChatEntry v-if="selectedBotKey === 'main' && !mainChatAvailable"
         :state="store.maisNativeWeb" @retry="store.refreshMaisNativeWeb()" />
 
@@ -2214,7 +2441,7 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="dsb-plus-btn"
-                    :aria-label="selectedBotKey === 'main' ? '插入 @ 提及或快速指令' : '添加附件'"
+                    :aria-label="selectedBotKey === 'main' ? '添加附件或提及 Bot' : '添加附件'"
                     :disabled="!canSendToCurrent"
                     @click="plusMenuOpen = !plusMenuOpen"
                   >
@@ -2222,28 +2449,79 @@ onBeforeUnmount(() => {
                   </button>
                   <div v-if="plusMenuOpen && !isMobileViewport" class="dsb-cmenu">
                     <template v-if="selectedBotKey === 'main'">
-                      <div v-if="joinedBots.length > 0" class="px-2 py-1 text-[11px] font-medium text-studio-muted">@ 提及团队 Bot</div>
                       <button
-                        v-for="bot in joinedBots"
-                        :key="`desk-mention-${bot.key}`"
                         type="button"
-                        class="dsb-cmenu-row"
-                        @click="insertCoordinatorMention(bot)"
+                        class="dsb-cmenu-row dsb-cmenu-parent"
+                        :class="{ 'dsb-cmenu-active': plusSubMenu === 'bots' }"
+                        aria-haspopup="menu"
+                        :aria-expanded="plusSubMenu === 'bots'"
+                        @mouseenter="plusSubMenu = 'bots'"
+                        @click="plusSubMenu = plusSubMenu === 'bots' ? null : 'bots'"
                       >
                         <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">alternate_email</span>
-                        <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">{{ bot.displayName }}</span></span>
+                        <span class="dsb-cmenu-text flex-1"><span class="dsb-cmenu-title">Bot 机器人</span></span>
+                        <span aria-hidden="true" class="dsb-cmenu-caret material-symbols-outlined ui-icon-sm">chevron_right</span>
                       </button>
-                      <div class="px-2 py-1 text-[11px] font-medium text-studio-muted">快速指令</div>
                       <button
-                        v-for="item in mainQuickStarts"
-                        :key="`desk-qs-${item}`"
                         type="button"
-                        class="dsb-cmenu-row"
-                        @click="insertQuickStartPrompt(item)"
+                        class="dsb-cmenu-row dsb-cmenu-parent"
+                        :class="{ 'dsb-cmenu-active': plusSubMenu === 'quick' }"
+                        aria-haspopup="menu"
+                        :aria-expanded="plusSubMenu === 'quick'"
+                        @mouseenter="plusSubMenu = 'quick'"
+                        @click="plusSubMenu = plusSubMenu === 'quick' ? null : 'quick'"
                       >
                         <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">bolt</span>
-                        <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">{{ item }}</span></span>
+                        <span class="dsb-cmenu-text flex-1"><span class="dsb-cmenu-title">快速指令</span></span>
+                        <span aria-hidden="true" class="dsb-cmenu-caret material-symbols-outlined ui-icon-sm">chevron_right</span>
                       </button>
+                      <template v-if="nativeMainChat">
+                        <div class="dsb-cmenu-sep" role="separator"></div>
+                        <button type="button" class="dsb-cmenu-row" @mouseenter="plusSubMenu = null" @click="openGroupCreateFromPlus">
+                          <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">forum</span>
+                          <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">新建群聊</span></span>
+                        </button>
+                        <button type="button" class="dsb-cmenu-row" @mouseenter="plusSubMenu = null" @click="plusMenuOpen = false; imageInputEl?.click()">
+                          <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">image</span>
+                          <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">上传图片</span></span>
+                        </button>
+                        <button type="button" class="dsb-cmenu-row" @mouseenter="plusSubMenu = null" @click="plusMenuOpen = false; fileInputEl?.click()">
+                          <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">attach_file</span>
+                          <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">上传文件</span></span>
+                        </button>
+                      </template>
+                      <div
+                        v-if="plusSubMenu"
+                        class="dsb-cmenu dsb-cmenu-flyout"
+                        role="menu"
+                        :aria-label="plusSubMenu === 'bots' ? 'Bot 列表' : '快速指令列表'"
+                      >
+                        <template v-if="plusSubMenu === 'bots'">
+                          <div v-if="joinedBots.length === 0" class="px-2 py-1.5 text-xs text-studio-muted">暂无可提及的 Bot</div>
+                          <button
+                            v-for="bot in joinedBots"
+                            :key="`desk-mention-${bot.key}`"
+                            type="button"
+                            class="dsb-cmenu-row"
+                            @click="insertCoordinatorMention(bot)"
+                          >
+                            <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">alternate_email</span>
+                            <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">{{ bot.displayName }}</span></span>
+                          </button>
+                        </template>
+                        <template v-else>
+                          <button
+                            v-for="item in mainQuickStarts"
+                            :key="`desk-qs-${item}`"
+                            type="button"
+                            class="dsb-cmenu-row"
+                            @click="insertQuickStartPrompt(item)"
+                          >
+                            <span class="dsb-cmenu-lead material-symbols-outlined ui-icon-sm">bolt</span>
+                            <span class="dsb-cmenu-text"><span class="dsb-cmenu-title">{{ item }}</span></span>
+                          </button>
+                        </template>
+                      </div>
                     </template>
                     <template v-else>
                       <button type="button" class="dsb-cmenu-row" @click="plusMenuOpen = false; imageInputEl?.click()">
@@ -2443,9 +2721,12 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="dsb-plus-btn dsb-plus-btn--mobile"
-                    :aria-label="selectedBotKey === 'main' ? '插入 @ 提及或快速指令' : '添加附件'"
+                    :aria-label="selectedBotKey === 'main' ? '添加附件或提及 Bot' : '添加附件'"
                     :disabled="!canSendToCurrent"
-                    @click="plusMenuOpen = true"
+                    tabindex="-1"
+                    @mousedown.prevent
+                    @touchstart.prevent="openMobilePlusMenu"
+                    @click="openMobilePlusMenu"
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">add</span>
                   </button>
@@ -2601,26 +2882,93 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
+      </template>
     </div>
 
-    <!-- Mobile Plus Bottom Sheet (Main Bot: @ mentions & quick starts; Sub Bot: image/file upload) -->
+    <!-- Mobile Plus Bottom Sheet (Main Bot: two-level @Bot / quick starts / uploads; Sub Bot: image/file upload) -->
     <Teleport to="body">
       <div
         v-if="plusMenuOpen && isMobileViewport"
         class="mobile-sheet-scrim"
-        @click.self="plusMenuOpen = false"
+        @click.self="closeMobilePlusMenu"
       >
         <div role="dialog" aria-modal="true" :aria-label="selectedBotKey === 'main' ? '快速操作' : '添加附件'" class="mobile-bottom-sheet">
           <div class="mobile-sheet-handle" aria-hidden="true" />
           <div class="flex items-center justify-between px-4 py-2">
-            <span class="text-sm font-semibold text-studio-ink">{{ selectedBotKey === 'main' ? '提及或快速指令' : '添加内容' }}</span>
-            <button type="button" aria-label="关闭添加菜单" class="mobile-header-disc" @click="plusMenuOpen = false">
+            <div class="flex items-center gap-2">
+              <button
+                v-if="selectedBotKey === 'main' && plusSubMenu"
+                type="button"
+                aria-label="返回上一级"
+                class="mobile-header-disc"
+                tabindex="-1"
+                @mousedown.prevent
+                @click="plusSubMenu = null"
+              >
+                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">arrow_back</span>
+              </button>
+              <span class="text-sm font-semibold text-studio-ink">{{ selectedBotKey === 'main' ? (plusSubMenu === 'bots' ? 'Bot 机器人' : plusSubMenu === 'quick' ? '快速指令' : '添加内容') : '添加内容' }}</span>
+            </div>
+            <button type="button" aria-label="关闭添加菜单" class="mobile-header-disc" tabindex="-1" @mousedown.prevent @click="closeMobilePlusMenu">
               <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">close</span>
             </button>
           </div>
-          <div v-if="selectedBotKey === 'main'" class="mobile-scroll-hidden max-h-[60dvh] overflow-y-auto px-4 pb-4 pt-1 flex flex-col gap-3">
-            <div v-if="joinedBots.length > 0" class="flex flex-col gap-1">
-              <div class="px-1 text-[11px] font-medium text-studio-muted">@ 提及已加入 Bot</div>
+          <div v-if="selectedBotKey === 'main'" class="mobile-scroll-hidden max-h-[60dvh] overflow-y-auto px-4 pb-4 pt-1 flex flex-col gap-2">
+            <template v-if="plusSubMenu === null">
+              <button
+                type="button"
+                class="flex min-h-[46px] items-center justify-between gap-3 rounded-xl border border-studio-border/60 bg-studio-bg/50 px-3 py-2 text-left text-sm text-studio-ink active:opacity-80"
+                @click="plusSubMenu = 'bots'"
+              >
+                <span class="flex items-center gap-2.5">
+                  <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm text-studio-accent">alternate_email</span>
+                  <span class="font-medium">Bot 机器人</span>
+                </span>
+                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm text-studio-muted">chevron_right</span>
+              </button>
+              <button
+                type="button"
+                class="flex min-h-[46px] items-center justify-between gap-3 rounded-xl border border-studio-border/60 bg-studio-bg/50 px-3 py-2 text-left text-sm text-studio-ink active:opacity-80"
+                @click="plusSubMenu = 'quick'"
+              >
+                <span class="flex items-center gap-2.5">
+                  <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm text-studio-accent">bolt</span>
+                  <span class="font-medium">快速指令</span>
+                </span>
+                <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm text-studio-muted">chevron_right</span>
+              </button>
+              <template v-if="nativeMainChat">
+                <button
+                  type="button"
+                  class="flex min-h-[46px] items-center gap-2.5 rounded-xl border border-studio-border/60 bg-studio-bg/50 px-3 py-2 text-left text-sm text-studio-ink active:opacity-80"
+                  @mousedown.prevent
+                  @click="openGroupCreateFromPlus"
+                >
+                  <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm text-studio-accent">forum</span>
+                  <span class="font-medium">新建群聊</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex min-h-[46px] items-center gap-2.5 rounded-xl border border-studio-border/60 bg-studio-bg/50 px-3 py-2 text-left text-sm text-studio-ink active:opacity-80"
+                  @mousedown.prevent
+                  @click="closeMobilePlusMenu(); imageInputEl?.click()"
+                >
+                  <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm text-studio-accent">image</span>
+                  <span class="font-medium">上传图片</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex min-h-[46px] items-center gap-2.5 rounded-xl border border-studio-border/60 bg-studio-bg/50 px-3 py-2 text-left text-sm text-studio-ink active:opacity-80"
+                  @mousedown.prevent
+                  @click="closeMobilePlusMenu(); fileInputEl?.click()"
+                >
+                  <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm text-studio-accent">attach_file</span>
+                  <span class="font-medium">上传文件</span>
+                </button>
+              </template>
+            </template>
+            <template v-else-if="plusSubMenu === 'bots'">
+              <div v-if="joinedBots.length === 0" class="px-1 py-2 text-xs text-studio-muted">暂无可提及的 Bot</div>
               <button
                 v-for="bot in joinedBots"
                 :key="`mob-mention-${bot.key}`"
@@ -2639,9 +2987,8 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="shrink-0 text-xs text-studio-muted">{{ bot.serverName }}</span>
               </button>
-            </div>
-            <div class="flex flex-col gap-1">
-              <div class="px-1 text-[11px] font-medium text-studio-muted">快速指令</div>
+            </template>
+            <template v-else>
               <button
                 v-for="item in mainQuickStarts"
                 :key="`mob-qs-${item}`"
@@ -2652,7 +2999,7 @@ onBeforeUnmount(() => {
                 <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm text-studio-accent">bolt</span>
                 <span class="min-w-0 flex-1 truncate">{{ item }}</span>
               </button>
-            </div>
+            </template>
           </div>
           <div v-else class="grid grid-cols-2 gap-3 px-4 pb-4 pt-1">
             <button
@@ -2955,6 +3302,30 @@ onBeforeUnmount(() => {
         <span>{{ removeBusy ? '处理中…' : '从 Mais Bot 移除' }}</span>
       </button>
     </div>
+
+    <div
+      v-if="activeSideMenuGroup && groupMenuPos"
+      data-group-row-menu
+      role="menu"
+      class="studio-dropdown-panel bt-row-dropdown bt-row-dropdown--fixed"
+      :style="groupMenuPos"
+      @keydown.esc.stop="closeGroupMenu"
+    >
+      <button type="button" role="menuitem" class="bt-row-dropdown-item" @click="toggleGroupPinFromMenu">
+        <span aria-hidden="true" class="material-symbols-outlined">push_pin</span>
+        <span>{{ activeSideMenuGroup.pinned ? '取消置顶' : '置顶群聊' }}</span>
+      </button>
+      <button type="button" role="menuitem" class="bt-row-dropdown-item" @click="startGroupRename(activeSideMenuGroup.groupId, activeSideMenuGroup.name)">
+        <span aria-hidden="true" class="material-symbols-outlined">edit</span>
+        <span>修改群名</span>
+      </button>
+    </div>
+
+    <GroupCreateModal
+      :open="groupCreateOpen"
+      @close="groupCreateOpen = false"
+      @created="onGroupCreated"
+    />
   </section>
 </template>
 
@@ -4493,6 +4864,34 @@ onBeforeUnmount(() => {
 
 .dsb-cmenu-lead {
   color: var(--bt-ink-2);
+}
+
+.dsb-cmenu-parent {
+  width: 100%;
+}
+
+.dsb-cmenu-active {
+  background: var(--bt-hover);
+}
+
+.dsb-cmenu-caret {
+  color: var(--bt-ink-2);
+  font-size: 16px;
+}
+
+.dsb-cmenu-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--bt-line-2);
+}
+
+.dsb-cmenu-flyout {
+  left: calc(100% + 6px);
+  bottom: -6px;
+  min-width: 210px;
+  max-width: 320px;
+  max-height: 320px;
+  overflow-y: auto;
 }
 
 .dsb-composer-input {

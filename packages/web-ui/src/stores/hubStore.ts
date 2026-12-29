@@ -17,13 +17,15 @@ import {
   HubApiError,
   HubClient,
   resolveEffectiveBaseUrl,
+  type ExternalApiKeyInfo,
   type MaisBotJoinedSession,
   type MaisBotSessionAccess,
   type MaisBotSessionTarget,
 } from '../api/hubClient.js'
 import { fetchMaisNativeWeb, maisNativeWebEndpoint, type MaisNativeWebState } from '../api/maisNativeWeb.js'
 import { maisNativeChatEndpoint, parseNativeGoal } from '../api/maisNativeChat.js'
-import { useMaisNativeChat } from './maisNativeChat.js'
+import { useMaisNativeChat, type NativePromptAttachment } from './maisNativeChat.js'
+import { useGroupChat } from './groupChat.js'
 import type {
   AgentPresetItem,
   AskQuestionItem,
@@ -692,6 +694,8 @@ export const useHubStore = defineStore('hub', () => {
   const usersList = ref<PublicUserView[]>([])
   const apiKeys = ref<ApiKeyInfo[]>([])
   const configApiKeyCount = ref(0)
+  const externalApiKeys = ref<ExternalApiKeyInfo[]>([])
+  const externalApiKeysAvailable = ref(true)
 
   const client = new HubClient({ baseUrl: hubBaseUrl.value, token: webToken.value }, notifyNodeOffline, handleAuthExpired)
   let stopEvents: (() => void) | undefined
@@ -741,6 +745,10 @@ export const useHubStore = defineStore('hub', () => {
   const maisNativeWeb = ref<MaisNativeWebState>({ kind: 'pending' })
   const nativeChat = reactive(useMaisNativeChat(computed(() => maisNativeWeb.value.kind === 'native'
     ? maisNativeChatEndpoint(hubBaseUrl.value) : undefined), nativeWebAuthMatchesStorage))
+  const groupChat = reactive(useGroupChat(hubBaseUrl))
+  watch(() => currentUser.value?.username, (username, previous) => {
+    if (previous !== undefined && username !== previous) groupChat.closeGroup()
+  })
   const legacyMainMessages = computed(() => [...coordinatorMessages.value, ...coordinatorRemoteMessages.value]
     .sort((a, b) => a.time - b.time || a.id.localeCompare(b.id, undefined, { numeric: true })))
   const mainChatMessages = computed<readonly CoordinatorMessage[]>(() => maisNativeWeb.value.kind === 'native'
@@ -3040,6 +3048,10 @@ export const useHubStore = defineStore('hub', () => {
     return client.callRpc<DirectoryListing>(serverId, 'host.listDirectory', path ? { path } : {})
   }
 
+  async function createRemoteDirectory(serverId: string, path: string, name: string): Promise<{ path: string }> {
+    return client.callRpc<{ path: string }>(serverId, 'host.createDirectory', { path, name })
+  }
+
   async function fetchServerPresets(serverId: string): Promise<AgentPresetItem[]> {
     const res = await client.callRpc<{ presets: AgentPresetItem[] }>(serverId, 'agentPreset.list', {})
     return res.presets ?? []
@@ -3173,6 +3185,23 @@ export const useHubStore = defineStore('hub', () => {
   async function deleteApiKey(id: string): Promise<void> {
     await client.deleteApiKey(id)
     apiKeys.value = apiKeys.value.filter(k => k.id !== id)
+  }
+
+  async function fetchExternalApiKeys(): Promise<void> {
+    const res = await client.listExternalApiKeys()
+    externalApiKeysAvailable.value = res.available
+    externalApiKeys.value = res.keys
+  }
+
+  async function createExternalApiKey(name: string): Promise<{ apiKey: string; key: ExternalApiKeyInfo }> {
+    const created = await client.createExternalApiKey({ name })
+    await fetchExternalApiKeys()
+    return created
+  }
+
+  async function deleteExternalApiKey(id: string): Promise<void> {
+    await client.deleteExternalApiKey(id)
+    externalApiKeys.value = externalApiKeys.value.filter(k => k.id !== id)
   }
 
   async function rotateApiKey(id: string, expectedPrefix: string): Promise<{ apiKey: string; info: ApiKeyInfo }> {
@@ -3639,8 +3668,9 @@ export const useHubStore = defineStore('hub', () => {
     coordinatorRemoteMessages,
     mainChatMessages,
     nativeChat,
-    sendNativeMainMessage: (text: string, mode: 'queue' | 'steer' = 'queue') =>
-      nativeChat.submit(text, newCoordinatorRequestId(), mode),
+    groupChat,
+    sendNativeMainMessage: (text: string, mode: 'queue' | 'steer' = 'queue', attachments: readonly NativePromptAttachment[] = []) =>
+      nativeChat.submit(text, newCoordinatorRequestId(), mode, attachments),
     coordinatorBusy,
     coordinatorTasks,
     coordinatorTasksLoading,
@@ -3688,6 +3718,7 @@ export const useHubStore = defineStore('hub', () => {
     renameActiveSession,
     createNewSession,
     listRemoteDirectory,
+    createRemoteDirectory,
     fetchServerPresets,
     exportActiveSession,
     addForwardServer,
@@ -3701,6 +3732,11 @@ export const useHubStore = defineStore('hub', () => {
     getApiKeyForCopy: (id: string) => client.getApiKeyForCopy(id),
     rotateApiKey,
     deleteApiKey,
+    externalApiKeys,
+    externalApiKeysAvailable,
+    fetchExternalApiKeys,
+    createExternalApiKey,
+    deleteExternalApiKey,
     revokeNodeTrust,
     setMaisBotSessionMembership,
     renameMaisBotSession,

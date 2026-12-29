@@ -8,6 +8,7 @@ import {
   useAppearanceSettings,
 } from '../utils/appearance.js'
 import AddNodePanel from './AddNodePanel.vue'
+import ExternalApiKeyPanel from './ExternalApiKeyPanel.vue'
 import HubSettingsPanel from './HubSettingsPanel.vue'
 import MaisBotModelSettings from './MaisBotModelSettings.vue'
 import ServerManagePanel from './ServerManagePanel.vue'
@@ -34,7 +35,7 @@ const emit = defineEmits<{
 const store = useHubStore()
 const { settings, resetTypography, resetEditingTheme, resetAllAppearance } = useAppearanceSettings()
 
-type CenterSection = 'appearance' | 'mais-bot' | 'servers' | 'add-node' | 'connection' | 'security' | 'users'
+type CenterSection = 'appearance' | 'mais-bot' | 'servers' | 'add-node' | 'connection' | 'external-api' | 'security' | 'users'
 const activeSection = ref<CenterSection>('appearance')
 const localMobileSubOpen = ref(false)
 const mobileDetailOpen = computed({
@@ -78,6 +79,9 @@ const navItems = computed(() => {
     { id: 'connection', label: '连接设置', icon: 'tune' },
   ]
   if (store.currentUser) items.splice(1, 0, { id: 'mais-bot', label: 'Mais Bot 模型', icon: 'smart_toy' })
+  if (store.currentUser) {
+    items.push({ id: 'external-api', label: '外部 API Key', icon: 'key' })
+  }
   if (store.currentUser || store.userAuthEnabled) {
     items.push({ id: 'security', label: '账号与安全', icon: 'shield_person' })
   }
@@ -643,6 +647,9 @@ async function handleLogout(): Promise<void> {
 
         <!-- Hub Connection Settings Section -->
         <HubSettingsPanel v-else-if="activeSection === 'connection'" />
+
+        <!-- External Group-Chat API Keys Section -->
+        <ExternalApiKeyPanel v-else-if="activeSection === 'external-api'" />
 
         <!-- Account Security Section -->
         <div v-else-if="activeSection === 'security'" class="max-w-xl mx-auto flex flex-col gap-6">

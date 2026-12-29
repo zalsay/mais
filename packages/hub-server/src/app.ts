@@ -22,8 +22,10 @@ import {
   type WebSocketLike,
 } from '@dsh-hub/protocol'
 import { ApiKeyStore, type VerifiedApiKeyPrincipal } from './api-key-store.js'
+import { ExternalApiKeyStore, extractExternalApiKey, hasExternalApiKeyCredential } from './external-api-key-store.js'
 import { registerBotSessionRoutes } from './bot-session-access.js'
 import type { HubServerConfig } from './config.js'
+import { registerGroupChatRoutes, type GroupIdentity } from './group-chat.js'
 import { CoordinatorContextError, CoordinatorError } from './coordinator.js'
 import { MAIS_MEMORY_KEY } from './coordinator-journal.js'
 import { createCoordinator } from './coordinator-runtime.js'
@@ -281,6 +283,9 @@ export async function buildHubApp(
   const coordinator = coordination?.coordinator
   const userStore = new UserStore(config.usersFile)
   const apiKeyStore = new ApiKeyStore(config.apiKeysFile, config.apiKeyCopyKeyFile)
+  const externalApiKeyStore = new ExternalApiKeyStore(
+    config.externalApiKeysFile?.trim() || (config.usersFile ? `${config.usersFile}.external-api-keys.yaml` : undefined),
+  )
   const sessionManager = new AuthSessionManager(undefined, config.authSessionsFile)
   const staticRoot = resolveStaticRoot(config.webDistDir)
   const acpPluginUpdateInFlight = new Set<string>()
@@ -917,7 +922,111 @@ export async function buildHubApp(
     if (owner && isCurrentOwner(owner)) return owner
     void reply.code(401).send({ error: 'unauthorized', message: 'Mais Bot 工具令牌无效。' })
   }
-  await registerBotSessionRoutes(app, config, registry, personalOwner, authorizeNativeTools)
+  const botSessionAccess = await registerBotSessionRoutes(app, config, registry, personalOwner, authorizeNativeTools)
+
+  function groupIdentityOf(request: FastifyRequest, reply: FastifyReply): GroupIdentity | undefined {
+    void reply.header('cache-control', 'no-store')
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok) return undefined
+    const session = auth.session
+    if (!session) {
+      void reply.code(401).send({ error: 'user_session_required', message: '请使用个人账户登录后使用群聊。' })
+      return undefined
+    }
+    const current = userStore.getUser(session.username)
+    if (!current || current.createdAt !== session.userCreatedAt || !isCurrentOwner(nativeWebOwner(current.username, current.createdAt))) {
+      void reply.code(401).send({ error: 'unauthorized' })
+      return undefined
+    }
+    const runtimeOwner = nativeOwnerForSession(session)
+    if (!runtimeOwner) {
+      void reply.code(403).send({ error: 'native_web_unassigned', message: '当前账号未绑定主 Bot 运行时。' })
+      return undefined
+    }
+    return {
+      creatorOwner: nativeWebOwner(current.username, current.createdAt),
+      runtimeOwner,
+      label: current.displayName || current.username,
+    }
+  }
+
+  function groupIdentityForUsername(username: string): GroupIdentity | undefined {
+    const current = userStore.getUser(username)
+    if (!current || !isCurrentOwner(nativeWebOwner(current.username, current.createdAt))) return undefined
+    const owner = nativeWebOwner(current.username, current.createdAt)
+    const shared = current.role === 'admin' ? nativeWeb?.sharedOwner(owner) : undefined
+    const runtimeOwner = (shared && isCurrentOwner(shared)) ? shared : owner
+    return {
+      creatorOwner: owner,
+      runtimeOwner,
+      label: current.displayName || current.username,
+    }
+  }
+
+  function groupOrExternalIdentityOf(request: FastifyRequest, reply: FastifyReply): GroupIdentity | undefined {
+    if (!hasExternalApiKeyCredential(request.headers)) return groupIdentityOf(request, reply)
+    void reply.header('cache-control', 'no-store')
+    const record = externalApiKeyStore.verify(extractExternalApiKey(request.headers) ?? '')
+    if (!record) {
+      void reply.code(401).send({ error: 'invalid_api_key', message: '外部 API Key 无效或已撤销。' })
+      return undefined
+    }
+    const base = groupIdentityForUsername(record.username)
+    if (!base) {
+      void reply.code(401).send({ error: 'invalid_api_key', message: 'API Key 绑定的账号不可用。' })
+      return undefined
+    }
+    return { ...base, label: `${base.label}（API·${record.name.slice(0, 16)}）` }
+  }
+
+  await registerGroupChatRoutes(app, {
+    config,
+    registry,
+    botAccess: botSessionAccess,
+    runtimeFor: owner => nativeWeb?.runtime(owner),
+    identityOf: groupOrExternalIdentityOf,
+    authorizeToolsOwner: authorizeNativeTools,
+  })
+
+  // Key management requires an interactive login session (an external API key cannot mint or revoke keys).
+  const externalKeyManagerSession = (request: FastifyRequest, reply: FastifyReply): { username: string; creatorOwner: string } | undefined => {
+    const identity = groupIdentityOf(request, reply)
+    if (!identity) return undefined
+    const auth = authenticateWebCaller(request, reply, config, userStore, sessionManager)
+    if (!auth.ok || !auth.session) return undefined
+    return { username: auth.session.username, creatorOwner: identity.creatorOwner }
+  }
+
+  app.get('/api/external-api-keys', async (request, reply) => {
+    const session = externalKeyManagerSession(request, reply)
+    if (!session) return
+    return { available: externalApiKeyStore.enabled, keys: externalApiKeyStore.listForCreator(session.creatorOwner) }
+  })
+
+  app.post('/api/external-api-keys', async (request, reply) => {
+    const session = externalKeyManagerSession(request, reply)
+    if (!session) return
+    if (!externalApiKeyStore.enabled) {
+      return reply.code(503).send({ error: 'external_api_keys_disabled', message: '未配置 usersFile 或 externalApiKeysFile，无法持久化外部 API Key。' })
+    }
+    const parsed = z.strictObject({ name: z.string().trim().min(1).max(60) }).safeParse(request.body)
+    if (!parsed.success) return reply.code(400).send({ error: 'invalid_external_api_key', message: '请填写 1–60 字符的 Key 名称。' })
+    const { apiKey, info } = externalApiKeyStore.create({
+      name: parsed.data.name,
+      username: session.username,
+      creatorOwner: session.creatorOwner,
+    })
+    return reply.code(201).send({ apiKey, key: info })
+  })
+
+  app.delete<{ Params: { id: string } }>('/api/external-api-keys/:id', async (request, reply) => {
+    const session = externalKeyManagerSession(request, reply)
+    if (!session) return
+    if (!externalApiKeyStore.deleteForCreator(request.params.id, session.creatorOwner)) {
+      return reply.code(404).send({ error: 'external_api_key_not_found', message: 'API Key 不存在或已删除。' })
+    }
+    return { ok: true }
+  })
 
   function taskJournal(reply: FastifyReply) {
     const journal = coordination?.journal

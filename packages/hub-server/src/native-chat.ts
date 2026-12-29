@@ -234,6 +234,40 @@ function isDshAttachmentMime(raw: unknown): string | undefined {
   return mimeType && DSH_ATTACHMENT_MIMES.has(mimeType) ? mimeType : undefined
 }
 
+async function uploadNativePromptFile(
+  client: DshNativeClient,
+  sessionId: string,
+  name: string,
+  bytes: Buffer,
+  signal: AbortSignal,
+): Promise<string> {
+  const cookie = await client.proxyCookie(signal)
+  const url = new URL(`${client.baseUrl}/api/session/uploadFileBinary`)
+  url.searchParams.set('sessionId', sessionId)
+  url.searchParams.set('name', name)
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/octet-stream',
+      ...(cookie ? { cookie } : {}),
+    },
+    body: new Uint8Array(bytes),
+    signal,
+  })
+  if (!response.ok) throw new Error(`附件上传失败（HTTP ${response.status}）。`)
+  const result = await response.json() as {
+    ok?: boolean
+    value?: { receiptId?: unknown }
+    error?: { message?: unknown }
+  }
+  const receiptId = result.value?.receiptId
+  if (!result.ok || typeof receiptId !== 'string' || !receiptId) {
+    const detail = typeof result.error?.message === 'string' ? result.error.message : undefined
+    throw new Error(detail || '附件上传未返回有效凭证。')
+  }
+  return receiptId
+}
+
 function isNativeImageBlockMime(raw: unknown): string | undefined {
   const mimeType = isAllowedImageMime(typeof raw === 'string' ? raw : undefined)
   return mimeType
@@ -946,7 +980,7 @@ export function registerNativeChatRoutes(
     }
   })
 
-  app.post('/api/mais-bot/chat/prompt', { bodyLimit: 100_000 }, async (request, reply) => {
+  app.post('/api/mais-bot/chat/prompt', { bodyLimit: 32 * 1024 * 1024 }, async (request, reply) => {
     const target = bound(request, reply)
     if (!target) return reply
     const parsed = z.strictObject({
@@ -954,9 +988,16 @@ export function registerNativeChatRoutes(
       text: z.string().trim().min(1).max(16000).optional(),
       mode: z.enum(['queue', 'steer']).optional(),
       taskId: z.uuid().optional(),
-    }).refine(body => body.text !== undefined || body.taskId !== undefined).safeParse(request.body)
+      attachments: z.array(z.strictObject({
+        kind: z.enum(['image', 'file']),
+        name: z.string().min(1).max(255),
+        mimeType: z.string().min(1).max(128),
+        size: z.number().int().nonnegative().max(15 * 1024 * 1024),
+        dataBase64: z.string().min(1).max(22 * 1024 * 1024),
+      })).max(8).optional(),
+    }).refine(body => body.text !== undefined || body.taskId !== undefined || (body.attachments?.length ?? 0) > 0).safeParse(request.body)
     if (!parsed.success) {
-      return reply.code(400).send({ error: 'invalid_prompt', message: '请输入 1–16000 字符的消息。' })
+      return reply.code(400).send({ error: 'invalid_prompt', message: '请输入 1–16000 字符的消息或添加附件。' })
     }
     try {
       const { taskId, text } = parsed.data
@@ -973,11 +1014,42 @@ export function registerNativeChatRoutes(
         const context = JSON.stringify({ taskId, title: task.title, details: task.details, ...(text ? { userReply: text } : {}) })
         prompt = (text ? todoReplyPrompt : todoOptionsPrompt) + context
       }
+      const content: Array<Record<string, unknown>> = []
+      for (const att of parsed.data.attachments ?? []) {
+        const bytes = Buffer.from(att.dataBase64, 'base64')
+        if (bytes.byteLength === 0 || bytes.byteLength > 15 * 1024 * 1024) {
+          return reply.code(400).send({ error: 'invalid_attachment', message: `附件 "${att.name}" 为空或超过 15 MB 限制。` })
+        }
+        if (att.kind === 'image') {
+          const imageMime = isDshAttachmentMime(att.mimeType)
+          if (!imageMime) {
+            return reply.code(400).send({ error: 'invalid_attachment', message: '仅支持 PNG、JPEG、WebP 或 GIF 图片。' })
+          }
+          content.push({ type: 'image', mediaType: imageMime, data: att.dataBase64, name: att.name })
+        } else {
+          try {
+            const receiptId = await uploadNativePromptFile(
+              target.client,
+              target.runtime.sessionId,
+              att.name,
+              bytes,
+              AbortSignal.timeout(30_000),
+            )
+            content.push({ type: 'file', receiptId })
+          } catch (error) {
+            return reply.code(502).send({
+              error: 'attachment_upload_failed',
+              message: error instanceof Error ? error.message : '附件上传失败，请重试。',
+            })
+          }
+        }
+      }
+      if (prompt) content.push({ type: 'text', text: prompt })
       const ack = await target.client.call<{ accepted?: boolean }>('session/prompt', {
         sessionId: target.runtime.sessionId,
         requestId: taskId ? todoRequestPrefix + randomUUID() : parsed.data.requestId,
         mode: parsed.data.mode ?? 'queue',
-        content: [{ type: 'text', text: prompt }],
+        content,
       }, AbortSignal.timeout(12_000))
       if (ack.accepted !== true) return unavailable(reply)
       return reply.code(202).send({ accepted: true })
