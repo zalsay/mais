@@ -37,6 +37,8 @@ struct WorkspaceView: View {
   var onInChatChanged: (Bool) -> Void = { _ in }
   let expire: () -> Void
 
+  @AppStorage("mais.workspace.groupsExpanded") private var groupsExpanded = true
+  @AppStorage("mais.workspace.joinedExpanded") private var joinedExpanded = true
   @State private var selectedTab: WorkspaceTab = .maisBot
   @State private var botsLoaded = false
   @State private var nodes: [HubNode] = []
@@ -335,7 +337,7 @@ struct WorkspaceView: View {
 
     if groupsAvailable {
       groupsSection()
-        .padding(.bottom, 24)
+        .padding(.bottom, groupsExpanded ? 24 : 16)
     }
 
     if !botsLoaded && !loaded && snapshot.visibleRecent.isEmpty && snapshot.visibleJoined.isEmpty && groups.isEmpty && notice == nil {
@@ -505,6 +507,27 @@ struct WorkspaceView: View {
     }
   }
 
+  private func sectionCollapseButton(isExpanded: Binding<Bool>, sectionName: String) -> some View {
+    Button {
+      withAnimation(.easeInOut(duration: 0.2)) {
+        isExpanded.wrappedValue.toggle()
+      }
+    } label: {
+      HStack(spacing: 3) {
+        Text(isExpanded.wrappedValue ? "收起" : "展开")
+          .font(.system(size: 12.5, weight: .medium))
+        Image(systemName: isExpanded.wrappedValue ? "chevron.up" : "chevron.down")
+          .font(.system(size: 10.5, weight: .semibold))
+      }
+      .foregroundStyle(MaisTheme.ink3)
+      .padding(.horizontal, 6)
+      .frame(height: 26)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(isExpanded.wrappedValue ? "收起\(sectionName)" : "展开\(sectionName)")
+  }
+
   private func groupsSection() -> some View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
@@ -515,88 +538,94 @@ struct WorkspaceView: View {
           .font(.system(size: 12.5, weight: .medium).monospacedDigit())
           .foregroundStyle(MaisTheme.ink3)
         Spacer()
-        Button {
-          showCreateGroup = true
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: "plus")
-              .font(.system(size: 11, weight: .bold))
-            Text("新建")
-              .font(.system(size: 12, weight: .semibold))
+        HStack(spacing: 8) {
+          Button {
+            showCreateGroup = true
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: "plus")
+                .font(.system(size: 11, weight: .bold))
+              Text("新建")
+                .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(MaisTheme.lavender)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(MaisTheme.accentSoft, in: Capsule())
+            .overlay {
+              Capsule().strokeBorder(MaisTheme.accentBorder, lineWidth: 0.5)
+            }
           }
-          .foregroundStyle(MaisTheme.lavender)
-          .padding(.horizontal, 10)
-          .frame(height: 26)
-          .background(MaisTheme.accentSoft, in: Capsule())
-          .overlay {
-            Capsule().strokeBorder(MaisTheme.accentBorder, lineWidth: 0.5)
-          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("新建群聊")
+
+          sectionCollapseButton(isExpanded: $groupsExpanded, sectionName: "群聊")
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("新建群聊")
       }
       .padding(.horizontal, 18)
 
-      if !groups.isEmpty {
-        VStack(alignment: .leading, spacing: 0) {
-          ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-            if index > 0 {
-              MaisHairline().padding(.leading, 68)
+      if groupsExpanded {
+        if !groups.isEmpty {
+          VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+              if index > 0 {
+                MaisHairline().padding(.leading, 68)
+              }
+              groupRow(group)
             }
-            groupRow(group)
           }
-        }
-      } else if let groupsError {
-        HStack(spacing: 10) {
-          Image(systemName: "exclamationmark.triangle")
-            .foregroundStyle(MaisTheme.amber)
-          Text("群聊加载失败：\(groupsError)")
-            .font(.system(size: 13))
-            .foregroundStyle(MaisTheme.ink2)
-          Spacer(minLength: 6)
-          Button("重试") { Task { await loadGroups() } }
-            .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
-        }
-        .padding(12)
-        .maisCard(radius: 14)
-        .padding(.horizontal, 18)
-        .padding(.top, 4)
-      } else if !groupsLoaded {
-        HStack(spacing: 10) {
-          ProgressView().controlSize(.small).tint(MaisTheme.lavender)
-          Text("正在加载…")
-            .font(.system(size: 13.5))
-            .foregroundStyle(MaisTheme.ink3)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
-      } else {
-        HStack(spacing: 12) {
-          MaisIconTile(
-            size: 38,
-            radius: 11,
-            symbol: "person.3.fill",
-            tint: MaisTheme.lavender,
-            fill: MaisTheme.accentTint
-          )
-          VStack(alignment: .leading, spacing: 2) {
-            Text("暂无群聊")
-              .font(.system(size: 14.5, weight: .semibold))
-              .foregroundStyle(MaisTheme.ink)
-            Text("邀请多位 Bot 协同分工、讨论与总结")
-              .font(.system(size: 12.5))
+        } else if let groupsError {
+          HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+              .foregroundStyle(MaisTheme.amber)
+            Text("群聊加载失败：\(groupsError)")
+              .font(.system(size: 13))
+              .foregroundStyle(MaisTheme.ink2)
+            Spacer(minLength: 6)
+            Button("重试") { Task { await loadGroups() } }
+              .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
+          }
+          .padding(12)
+          .maisCard(radius: 14)
+          .padding(.horizontal, 18)
+          .padding(.top, 4)
+        } else if !groupsLoaded {
+          HStack(spacing: 10) {
+            ProgressView().controlSize(.small).tint(MaisTheme.lavender)
+            Text("正在加载…")
+              .font(.system(size: 13.5))
               .foregroundStyle(MaisTheme.ink3)
           }
-          Spacer(minLength: 6)
-          Button("新建群聊") {
-            showCreateGroup = true
+          .padding(.horizontal, 18)
+          .padding(.vertical, 12)
+        } else {
+          HStack(spacing: 12) {
+            MaisIconTile(
+              size: 38,
+              radius: 11,
+              symbol: "person.3.fill",
+              tint: MaisTheme.lavender,
+              fill: MaisTheme.accentTint
+            )
+            VStack(alignment: .leading, spacing: 2) {
+              Text("暂无群聊")
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(MaisTheme.ink)
+              Text("邀请多位 Bot 协同分工、讨论与总结")
+                .font(.system(size: 12.5))
+                .foregroundStyle(MaisTheme.ink3)
+            }
+            Spacer(minLength: 6)
+            Button("新建群聊") {
+              showCreateGroup = true
+            }
+            .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
           }
-          .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
+          .padding(12)
+          .maisCard(radius: 16)
+          .padding(.horizontal, 18)
+          .padding(.top, 4)
         }
-        .padding(12)
-        .maisCard(radius: 16)
-        .padding(.horizontal, 18)
-        .padding(.top, 4)
       }
     }
   }
@@ -694,70 +723,73 @@ struct WorkspaceView: View {
           .font(.system(size: 12.5, weight: .medium).monospacedDigit())
           .foregroundStyle(MaisTheme.ink3)
         Spacer()
+        sectionCollapseButton(isExpanded: $joinedExpanded, sectionName: "已加入 Mais Bot")
       }
       .padding(.horizontal, 18)
 
-      if !items.isEmpty {
-        VStack(alignment: .leading, spacing: 0) {
-          ForEach(Array(items.enumerated()), id: \.element.id) { index, bot in
-            if index > 0 {
-              MaisHairline().padding(.leading, 68)
+      if joinedExpanded {
+        if !items.isEmpty {
+          VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, bot in
+              if index > 0 {
+                MaisHairline().padding(.leading, 68)
+              }
+              joinedRow(bot, snapshot: snapshot)
             }
-            joinedRow(bot, snapshot: snapshot)
           }
-        }
-      } else if let joinedError {
-        HStack(spacing: 10) {
-          Image(systemName: "exclamationmark.triangle")
-            .foregroundStyle(MaisTheme.amber)
-          Text("已加入的会话加载失败：\(joinedError)")
-            .font(.system(size: 13))
-            .foregroundStyle(MaisTheme.ink2)
-          Spacer(minLength: 6)
-          Button("重试") { Task { await loadJoinedBots() } }
+        } else if let joinedError {
+          HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+              .foregroundStyle(MaisTheme.amber)
+            Text("已加入的会话加载失败：\(joinedError)")
+              .font(.system(size: 13))
+              .foregroundStyle(MaisTheme.ink2)
+            Spacer(minLength: 6)
+            Button("重试") { Task { await loadJoinedBots() } }
+              .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
+          }
+          .padding(12)
+          .maisCard(radius: 14)
+          .padding(.horizontal, 18)
+          .padding(.top, 4)
+        } else if !botsLoaded {
+          HStack(spacing: 10) {
+            ProgressView().controlSize(.small).tint(MaisTheme.lavender)
+            Text("正在加载…")
+              .font(.system(size: 13.5))
+              .foregroundStyle(MaisTheme.ink3)
+          }
+          .padding(.horizontal, 18)
+          .padding(.vertical, 16)
+        } else {
+          VStack(spacing: 10) {
+            MaisIconTile(
+              size: 40,
+              radius: 12,
+              symbol: "sparkles",
+              tint: MaisTheme.lavender,
+              fill: MaisTheme.accentTint
+            )
+            Text("暂无已加入的会话")
+              .font(.system(size: 15, weight: .semibold))
+              .foregroundStyle(MaisTheme.ink)
+            Text("前往「节点」进入对话，在右上角菜单中选择「加入到 Mais Bot」")
+              .font(.system(size: 13))
+              .foregroundStyle(MaisTheme.ink3)
+              .multilineTextAlignment(.center)
+            Button("前往节点") {
+              selectedTab = .nodes
+            }
             .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
-        }
-        .padding(12)
-        .maisCard(radius: 14)
-        .padding(.horizontal, 18)
-        .padding(.top, 4)
-      } else if !botsLoaded {
-        HStack(spacing: 10) {
-          ProgressView().controlSize(.small).tint(MaisTheme.lavender)
-          Text("正在加载…")
-            .font(.system(size: 13.5))
-            .foregroundStyle(MaisTheme.ink3)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
-      } else {
-        VStack(spacing: 10) {
-          MaisIconTile(
-            size: 40,
-            radius: 12,
-            symbol: "sparkles",
-            tint: MaisTheme.lavender,
-            fill: MaisTheme.accentTint
-          )
-          Text("暂无已加入的会话")
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(MaisTheme.ink)
-          Text("前往「节点」进入对话，在右上角菜单中选择「加入到 Mais Bot」")
-            .font(.system(size: 13))
-            .foregroundStyle(MaisTheme.ink3)
-            .multilineTextAlignment(.center)
-          Button("前往节点") {
-            selectedTab = .nodes
+            .padding(.top, 2)
           }
-          .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
-          .padding(.top, 2)
+          .frame(maxWidth: .infinity)
+          .padding(.horizontal, 18)
+          .padding(.vertical, 24)
+          .maisCard(radius: 16)
+          .padding(.horizontal, 18)
+          .padding(.top, 4)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 18)
-        .padding(.vertical, 24)
-        .maisCard(radius: 16)
-        .padding(.horizontal, 18)
-        .padding(.top, 4)
       }
     }
   }
