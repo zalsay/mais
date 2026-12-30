@@ -297,6 +297,7 @@ struct JoinedBotSession: Decodable, Identifiable, Hashable {
   let alias: String?
   let online: Bool
   let canSend: Bool
+  let role: String?
 
   var id: String { "\(serverId)::\(sessionId)" }
   var displayName: String {

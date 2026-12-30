@@ -627,7 +627,7 @@ struct ChatScreen: View {
   }
 }
 
-private struct PopGestureEnabler: UIViewControllerRepresentable {
+struct PopGestureEnabler: UIViewControllerRepresentable {
   func makeCoordinator() -> Coordinator { Coordinator() }
 
   func makeUIViewController(context: Context) -> Controller {
@@ -1055,23 +1055,7 @@ private struct MessageBubble: View, Equatable {
     VStack(alignment: .leading, spacing: 10) {
       attachmentViews
       if !message.text.isEmpty {
-        ForEach(Array(MarkdownBlockCache.blocks(for: message.text).enumerated()), id: \.offset) { _, block in
-          if block.code {
-            CodeBlockView(code: block.text, language: block.language)
-          } else if let attributed = block.attributed {
-            Text(attributed)
-              .font(.system(size: 15.5))
-              .lineSpacing(4)
-              .foregroundStyle(MaisTheme.ink)
-              .textSelection(.enabled)
-          } else {
-            Text(block.text)
-              .font(.system(size: 15.5))
-              .lineSpacing(4)
-              .foregroundStyle(MaisTheme.ink)
-              .textSelection(.enabled)
-          }
-        }
+        MaisMarkdownBlocks(text: message.text)
       }
       if !streaming {
         turnFooter
@@ -1152,7 +1136,34 @@ private struct MessageBubble: View, Equatable {
   }
 }
 
-private struct CodeBlockView: View {
+struct MaisMarkdownBlocks: View {
+  let text: String
+  var fontSize: CGFloat = 15.5
+  var lineSpacing: CGFloat = 4
+  var foregroundColor: Color = MaisTheme.ink
+
+  var body: some View {
+    ForEach(Array(MarkdownBlockCache.blocks(for: text).enumerated()), id: \.offset) { _, block in
+      if block.code {
+        CodeBlockView(code: block.text, language: block.language)
+      } else if let attributed = block.attributed {
+        Text(attributed)
+          .font(.system(size: fontSize))
+          .lineSpacing(lineSpacing)
+          .foregroundStyle(foregroundColor)
+          .textSelection(.enabled)
+      } else {
+        Text(block.text)
+          .font(.system(size: fontSize))
+          .lineSpacing(lineSpacing)
+          .foregroundStyle(foregroundColor)
+          .textSelection(.enabled)
+      }
+    }
+  }
+}
+
+struct CodeBlockView: View {
   let code: String
   let language: String?
   @State private var copied = false

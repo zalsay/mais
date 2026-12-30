@@ -288,8 +288,8 @@ struct HubClient {
     }
   }
 
-  func events() async throws -> URLSession.AsyncBytes {
-    var request = try request("mais-bot/chat/events")
+  func ndjson(_ path: String, query: [URLQueryItem] = []) async throws -> URLSession.AsyncBytes {
+    var request = try request(path, query: query)
     request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
     let (bytes, response) = try await Self.streamingNetwork.bytes(for: request)
     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
@@ -304,6 +304,10 @@ struct HubClient {
     }
     guard response.mimeType == "application/x-ndjson" else { throw URLError(.cannotParseResponse) }
     return bytes
+  }
+
+  func events() async throws -> URLSession.AsyncBytes {
+    try await ndjson("mais-bot/chat/events")
   }
 
   func socket() throws -> URLSessionWebSocketTask {

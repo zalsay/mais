@@ -12,6 +12,11 @@ struct WorkspaceView: View {
     let title: String
   }
 
+  private struct GroupDestination: Hashable {
+    let groupId: String
+    let name: String
+  }
+
   private struct Snapshot {
     let nodeByID: [String: HubNode]
     let joinedByID: [String: JoinedBotSession]
@@ -40,8 +45,16 @@ struct WorkspaceView: View {
   @State private var recentBots: [RecentBotRecord] = []
   @State private var joinedBotList: [JoinedBotSession] = []
   @State private var joinedError: String?
+  @State private var groups: [GroupListItem] = []
+  @State private var groupsAvailable = true
+  @State private var groupsLoaded = false
+  @State private var groupsError: String?
   @State private var recentMutationEpoch = 0
   @State private var openDestination: SessionDestination?
+  @State private var openGroup: GroupDestination?
+  @State private var showCreateGroup = false
+  @State private var renamingGroup: GroupListItem?
+  @State private var renameDraft = ""
   @State private var loading: Set<String> = []
   @State private var errors: [String: String] = [:]
   @State private var pending: [String: Set<String>] = [:]
@@ -51,6 +64,8 @@ struct WorkspaceView: View {
   @State private var retry = 0
 
   private var api: NodeClient { NodeClient(client: client) }
+  private var groupApi: GroupChatClient { GroupChatClient(client: client) }
+  private var isInChat: Bool { openDestination != nil || openGroup != nil }
 
   private var greetingText: String {
     let hour = Calendar.current.component(.hour, from: Date())
@@ -101,7 +116,7 @@ struct WorkspaceView: View {
       visibleRecent: visibleRecent,
       onlineCount: onlineCount,
       runningCount: runningCount,
-      maisBotCount: uniqueIDs.count
+      maisBotCount: uniqueIDs.count + (groupsAvailable ? groups.count : 0)
     )
   }
 
@@ -176,14 +191,63 @@ struct WorkspaceView: View {
         )
       }
     }
-    .onChange(of: openDestination != nil) { inChat in
+    .navigationDestination(isPresented: Binding(
+      get: { openGroup != nil },
+      set: { presented in
+        if !presented {
+          openGroup = nil
+          Task { await loadGroups() }
+        }
+      }
+    )) {
+      if let targetGroup = openGroup {
+        GroupChatView(
+          groupId: targetGroup.groupId,
+          initialName: targetGroup.name,
+          client: client,
+          active: active,
+          nodes: nodes,
+          joinedBots: joinedBotList,
+          onRefreshJoinedBots: { await loadJoinedBots() },
+          onGroupChanged: { Task { await loadGroups() } },
+          expire: expire
+        )
+      }
+    }
+    .sheet(isPresented: $showCreateGroup) {
+      GroupCreateSheet(
+        client: client,
+        nodes: nodes,
+        joinedBots: joinedBotList,
+        onRefreshJoinedBots: { await loadJoinedBots() },
+        onCreated: { created in
+          Task { await loadGroups() }
+          openGroup = GroupDestination(groupId: created.groupId, name: created.name)
+        }
+      )
+    }
+    .alert("修改群名", isPresented: Binding(
+      get: { renamingGroup != nil },
+      set: { if !$0 { renamingGroup = nil } }
+    )) {
+      TextField("输入群名（1–60 字符）", text: $renameDraft)
+      Button("取消", role: .cancel) { renamingGroup = nil }
+      Button("保存") {
+        guard let target = renamingGroup else { return }
+        renamingGroup = nil
+        let next = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !next.isEmpty, next.count <= 60 else { return }
+        Task { await renameGroup(target.groupId, to: next) }
+      }
+    }
+    .onChange(of: isInChat) { inChat in
       onInChatChanged(inChat)
     }
     .refreshable {
       await refreshAll()
     }
-    .task(id: active && openDestination == nil ? retry : nil) {
-      if active && openDestination == nil { await follow() }
+    .task(id: active && !isInChat ? retry : nil) {
+      if active && !isInChat { await follow() }
     }
   }
 
@@ -247,7 +311,8 @@ struct WorkspaceView: View {
     await loadNodes()
     async let recentRefresh: Void = loadRecentBots()
     async let joinedRefresh: Void = loadJoinedBots()
-    _ = await (recentRefresh, joinedRefresh)
+    async let groupsRefresh: Void = loadGroups()
+    _ = await (recentRefresh, joinedRefresh, groupsRefresh)
     botsLoaded = true
     for node in nodes where node.online && expanded.contains(node.id) {
       await load(node)
@@ -268,7 +333,12 @@ struct WorkspaceView: View {
         .padding(.bottom, 24)
     }
 
-    if !botsLoaded && !loaded && snapshot.visibleRecent.isEmpty && snapshot.visibleJoined.isEmpty && notice == nil {
+    if groupsAvailable {
+      groupsSection()
+        .padding(.bottom, 24)
+    }
+
+    if !botsLoaded && !loaded && snapshot.visibleRecent.isEmpty && snapshot.visibleJoined.isEmpty && groups.isEmpty && notice == nil {
       ProgressView()
         .tint(MaisTheme.lavender)
         .frame(maxWidth: .infinity)
@@ -306,7 +376,7 @@ struct WorkspaceView: View {
             MaisDotMatrix(
               size: 11,
               color: MaisTheme.cyan,
-              active: active && openDestination == nil
+              active: active && !isInChat
             )
             Text("\(snapshot.runningCount) 运行中")
               .font(.system(size: 13.5, weight: .medium).monospacedDigit())
@@ -431,6 +501,184 @@ struct WorkspaceView: View {
         removeRecent(record)
       } label: {
         Label("从最近移除", systemImage: "xmark.circle")
+      }
+    }
+  }
+
+  private func groupsSection() -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Text("群聊")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(MaisTheme.ink2)
+        Text("\(groups.count)")
+          .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+          .foregroundStyle(MaisTheme.ink3)
+        Spacer()
+        Button {
+          showCreateGroup = true
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "plus")
+              .font(.system(size: 11, weight: .bold))
+            Text("新建")
+              .font(.system(size: 12, weight: .semibold))
+          }
+          .foregroundStyle(MaisTheme.lavender)
+          .padding(.horizontal, 10)
+          .frame(height: 26)
+          .background(MaisTheme.accentSoft, in: Capsule())
+          .overlay {
+            Capsule().strokeBorder(MaisTheme.accentBorder, lineWidth: 0.5)
+          }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("新建群聊")
+      }
+      .padding(.horizontal, 18)
+
+      if !groups.isEmpty {
+        VStack(alignment: .leading, spacing: 0) {
+          ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+            if index > 0 {
+              MaisHairline().padding(.leading, 68)
+            }
+            groupRow(group)
+          }
+        }
+      } else if let groupsError {
+        HStack(spacing: 10) {
+          Image(systemName: "exclamationmark.triangle")
+            .foregroundStyle(MaisTheme.amber)
+          Text("群聊加载失败：\(groupsError)")
+            .font(.system(size: 13))
+            .foregroundStyle(MaisTheme.ink2)
+          Spacer(minLength: 6)
+          Button("重试") { Task { await loadGroups() } }
+            .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
+        }
+        .padding(12)
+        .maisCard(radius: 14)
+        .padding(.horizontal, 18)
+        .padding(.top, 4)
+      } else if !groupsLoaded {
+        HStack(spacing: 10) {
+          ProgressView().controlSize(.small).tint(MaisTheme.lavender)
+          Text("正在加载…")
+            .font(.system(size: 13.5))
+            .foregroundStyle(MaisTheme.ink3)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+      } else {
+        HStack(spacing: 12) {
+          MaisIconTile(
+            size: 38,
+            radius: 11,
+            symbol: "person.3.fill",
+            tint: MaisTheme.lavender,
+            fill: MaisTheme.accentTint
+          )
+          VStack(alignment: .leading, spacing: 2) {
+            Text("暂无群聊")
+              .font(.system(size: 14.5, weight: .semibold))
+              .foregroundStyle(MaisTheme.ink)
+            Text("邀请多位 Bot 协同分工、讨论与总结")
+              .font(.system(size: 12.5))
+              .foregroundStyle(MaisTheme.ink3)
+          }
+          Spacer(minLength: 6)
+          Button("新建群聊") {
+            showCreateGroup = true
+          }
+          .buttonStyle(MaisButtonStyle(kind: .tintedPrimary, size: .small, pill: true))
+        }
+        .padding(12)
+        .maisCard(radius: 16)
+        .padding(.horizontal, 18)
+        .padding(.top, 4)
+      }
+    }
+  }
+
+  private func groupRow(_ group: GroupListItem) -> some View {
+    let activeRound = group.activeRound
+    let isRoundActive = activeRound.map { GroupChatLabels.isActiveRound($0.status) } ?? false
+    return Button {
+      openGroup = GroupDestination(groupId: group.groupId, name: group.name)
+    } label: {
+      HStack(spacing: 12) {
+        MaisIconTile(
+          size: 38,
+          radius: 11,
+          symbol: "person.3.fill",
+          tint: MaisTheme.lavender,
+          fill: MaisTheme.accentTint,
+          statusColor: isRoundActive ? MaisTheme.cyan : nil
+        )
+
+        VStack(alignment: .leading, spacing: 2.5) {
+          HStack(spacing: 5) {
+            Text(group.name)
+              .font(.system(size: 16, weight: .semibold))
+              .foregroundStyle(MaisTheme.ink)
+              .lineLimit(1)
+            if group.pinned {
+              Image(systemName: "pin.fill")
+                .font(.system(size: 10.5))
+                .foregroundStyle(MaisTheme.lavender)
+            }
+          }
+
+          HStack(spacing: 4) {
+            if let round = activeRound, isRoundActive {
+              Text(GroupChatLabels.roundStatus(round.status))
+                .fontWeight(.medium)
+                .foregroundStyle(MaisTheme.cyan)
+              if round.total > 0 {
+                Text("·").foregroundStyle(MaisTheme.ink3)
+                Text("已回复 \(round.replied)/\(round.total)")
+                  .foregroundStyle(MaisTheme.cyan)
+                  .monospacedDigit()
+              }
+            } else {
+              Text("\(group.activeMemberCount) 位成员")
+                .foregroundStyle(MaisTheme.ink2)
+              Text("·").foregroundStyle(MaisTheme.ink3)
+              Text(MaisRelativeTime.string(fromMs: group.lastActivityAt))
+                .foregroundStyle(MaisTheme.ink3)
+            }
+          }
+          .font(.system(size: 13))
+          .lineLimit(1)
+        }
+
+        Spacer(minLength: 6)
+
+        if isRoundActive {
+          MaisDotMatrix(size: 13, color: MaisTheme.cyan, active: active && !isInChat)
+        } else {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(MaisTheme.ink3)
+        }
+      }
+      .padding(.horizontal, 18)
+      .padding(.vertical, 12)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(WorkspaceRowPressStyle())
+    .contextMenu {
+      Button {
+        Task { await toggleGroupPin(group) }
+      } label: {
+        Label(group.pinned ? "取消置顶" : "置顶群聊", systemImage: group.pinned ? "pin.slash" : "pin")
+      }
+      Button {
+        renameDraft = group.name
+        renamingGroup = group
+      } label: {
+        Label("修改群名", systemImage: "pencil")
       }
     }
   }
@@ -572,7 +820,7 @@ struct WorkspaceView: View {
         Spacer(minLength: 6)
 
         if isRunning {
-          MaisDotMatrix(size: 13, color: MaisTheme.cyan, active: active && openDestination == nil)
+          MaisDotMatrix(size: 13, color: MaisTheme.cyan, active: active && !isInChat)
         } else if isPending {
           Circle().fill(MaisTheme.lavender).frame(width: 8, height: 8)
         } else if !isOnline {
@@ -766,7 +1014,7 @@ struct WorkspaceView: View {
               if isPending {
                 Circle().fill(MaisTheme.lavender).frame(width: 8, height: 8)
               } else if session.running {
-                MaisDotMatrix(size: 12, color: MaisTheme.cyan, active: active && openDestination == nil)
+                MaisDotMatrix(size: 12, color: MaisTheme.cyan, active: active && !isInChat)
               } else {
                 Image(systemName: "chevron.right")
                   .font(.system(size: 11, weight: .semibold))
@@ -960,13 +1208,60 @@ struct WorkspaceView: View {
     }
   }
 
+  private func loadGroups() async {
+    do {
+      let result = try await groupApi.listGroups()
+      try Task.checkCancellation()
+      groupsAvailable = result.available
+      groups = result.groups
+      groupsLoaded = true
+      groupsError = nil
+    } catch {
+      guard !Task.isCancelled else { return }
+      if (error as? HubFailure)?.status == 401 { expire() }
+      else {
+        groupsLoaded = true
+        groupsError = error.localizedDescription
+      }
+    }
+  }
+
+  private func toggleGroupPin(_ group: GroupListItem) async {
+    do {
+      let updated = try await groupApi.patchGroup(groupId: group.groupId, pinned: !group.pinned)
+      if let index = groups.firstIndex(where: { $0.groupId == group.groupId }) {
+        let existing = groups[index]
+        groups[index] = GroupListItem(from: updated.group, members: updated.members, activeRound: existing.activeRound)
+        groups = GroupChatClient.sortGroups(groups)
+      }
+    } catch {
+      if (error as? HubFailure)?.status == 401 { expire() }
+      else { groupsError = error.localizedDescription }
+    }
+  }
+
+  private func renameGroup(_ groupId: String, to name: String) async {
+    do {
+      let updated = try await groupApi.patchGroup(groupId: groupId, name: name)
+      if let index = groups.firstIndex(where: { $0.groupId == groupId }) {
+        let existing = groups[index]
+        groups[index] = GroupListItem(from: updated.group, members: updated.members, activeRound: existing.activeRound)
+        groups = GroupChatClient.sortGroups(groups)
+      }
+    } catch {
+      if (error as? HubFailure)?.status == 401 { expire() }
+      else { groupsError = error.localizedDescription }
+    }
+  }
+
   private func follow() async {
     var backoffSeconds = 1
     while !Task.isCancelled {
       async let nodesRefresh: Void = loadNodes()
       async let recentRefresh: Void = loadRecentBots()
       async let joinedRefresh: Void = loadJoinedBots()
-      _ = await (nodesRefresh, recentRefresh, joinedRefresh)
+      async let groupsRefresh: Void = loadGroups()
+      _ = await (nodesRefresh, recentRefresh, joinedRefresh, groupsRefresh)
       botsLoaded = true
       guard !Task.isCancelled, notice == nil else { return }
       do {
