@@ -600,7 +600,7 @@ onBeforeUnmount(() => {
           @click="onCallRowClick(call)"
         >
           <div class="min-w-0 flex-1">
-            <div class="font-medium text-studio-ink">@{{ call.memberLabel }} <span class="ml-1 font-normal text-studio-muted">{{ call.role || '' }}</span></div>
+            <div class="text-sm font-bold text-studio-ink">@{{ call.memberLabel }} <span class="ml-1 text-xs font-normal text-studio-muted">{{ call.role || '' }}</span></div>
             <div class="mt-0.5 line-clamp-2 text-studio-muted">{{ call.question }}</div>
           </div>
           <span class="shrink-0 rounded-full border border-studio-border px-2 py-0.5 text-[11px]" :class="{ 'text-emerald-500 border-emerald-500/40': call.status === 'replied', 'text-amber-400': call.status === 'unconfirmed' || call.status === 'timeout' }">
@@ -676,7 +676,7 @@ onBeforeUnmount(() => {
                     <div class="flex items-start justify-between gap-3">
                       <div class="min-w-0 flex-1">
                         <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                          <span class="font-semibold text-studio-accent">@{{ call.memberLabel }}</span>
+                          <span class="text-sm font-bold text-studio-ink">@{{ call.memberLabel }}</span>
                           <span v-if="call.role" class="rounded bg-studio-bg px-1.5 py-0.5 text-[10px] text-studio-muted">{{ call.role }}</span>
                         </div>
                         <p class="mt-1 text-sm leading-relaxed text-studio-ink">{{ call.question }}</p>
@@ -788,7 +788,7 @@ onBeforeUnmount(() => {
                 @touchcancel.passive="cancelLongPress"
               >
                 <div class="mb-1 flex flex-wrap items-center gap-1.5 text-xs">
-                  <span class="font-medium" :class="message.authorKind === 'host' ? 'text-studio-accent' : 'text-studio-ink'">{{ message.authorKind === 'host' ? `主 Bot · ${message.authorLabel}` : message.authorLabel }}</span>
+                  <span data-group-sender-name class="inline-flex items-center rounded-lg px-2 py-0.5 text-base font-bold leading-6" :class="message.authorKind === 'host' ? 'bg-studio-accent text-white' : 'bg-studio-accent-soft text-studio-ink ring-1 ring-studio-accent/35'">{{ message.authorKind === 'host' ? `主 Bot · ${message.authorLabel}` : message.authorLabel }}</span>
                   <span v-if="message.roleLabel" class="rounded bg-studio-panel px-1.5 py-0.5 text-[10px] text-studio-muted">{{ message.roleLabel }}</span>
                   <span v-if="message.late" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-400">补充</span>
                   <span class="text-[11px] text-studio-muted">{{ formatTime(message.createdAt) }}</span>

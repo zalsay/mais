@@ -491,7 +491,9 @@ describe('group chat UI source contracts', () => {
     expect(src).toContain('继续等')
     expect(src).not.toContain('session/cancel')
 
-    // Member bubbles: role, time, question preview, late badge, markdown and long-press/context follow-up.
+    // Member bubbles: prominent sender name badge, role, time, question preview, late badge, markdown and long-press/context follow-up.
+    expect(src).toContain('data-group-sender-name')
+    expect(src).toContain('text-base font-bold leading-6')
     expect(src).toContain('message.roleLabel')
     expect(src).toContain('message.questionPreview')
     expect(src).toContain('message.late')
