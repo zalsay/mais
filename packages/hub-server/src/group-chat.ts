@@ -83,9 +83,17 @@ interface ActiveHostTurn {
 interface StreamConn {
   lastSent: number
   readonly creatorOwner: string
+  readonly runtimeOwner: string
   readonly stream: PassThrough
   closed: boolean
   close: () => void
+}
+
+function canAccessGroup(
+  group: GroupRecord,
+  identity: Pick<GroupIdentity, 'creatorOwner' | 'runtimeOwner'>,
+): boolean {
+  return group.creatorOwner === identity.creatorOwner || group.runtimeOwner === identity.runtimeOwner
 }
 
 function originAllowed(request: FastifyRequest): boolean {
@@ -1115,8 +1123,8 @@ export class GroupChatEngine {
     })
   }
 
-  listGroupsFor(creatorOwner: string): Array<Record<string, unknown>> {
-    return this.store.listGroupsByCreator(creatorOwner).map((group) => {
+  listGroupsFor(identity: Pick<GroupIdentity, 'creatorOwner' | 'runtimeOwner'>): Array<Record<string, unknown>> {
+    return this.store.listGroupsForIdentity(identity.creatorOwner, identity.runtimeOwner).map((group) => {
       const members = this.store.listMembers(group.groupId)
       const active = this.store.getActiveHostRound(group.groupId)
       const calls = active ? this.store.listCallsForRound(active.roundId) : []
@@ -1417,16 +1425,29 @@ export class GroupChatEngine {
 
   // ---------------- NDJSON event streams ----------------
 
-  registerStream(group: GroupRecord, creatorOwner: string, afterId: number, reply: FastifyReply, request: FastifyRequest): FastifyReply {
+  registerStream(
+    group: GroupRecord,
+    identity: Pick<GroupIdentity, 'creatorOwner' | 'runtimeOwner'>,
+    afterId: number,
+    reply: FastifyReply,
+    request: FastifyRequest,
+  ): FastifyReply {
     let count = 0
     for (const conns of this.streamsByGroup.values()) {
-      for (const conn of conns) if (!conn.closed && conn.creatorOwner === creatorOwner) count++
+      for (const conn of conns) if (!conn.closed && conn.creatorOwner === identity.creatorOwner) count++
     }
     if (count >= 12) {
       return reply.code(429).send({ error: 'group_stream_limit', message: '同时打开的群事件流过多。' })
     }
     const stream = new PassThrough()
-    const conn: StreamConn = { lastSent: afterId, creatorOwner, stream, closed: false, close: () => {} }
+    const conn: StreamConn = {
+      lastSent: afterId,
+      creatorOwner: identity.creatorOwner,
+      runtimeOwner: identity.runtimeOwner,
+      stream,
+      closed: false,
+      close: () => {},
+    }
     conn.close = () => {
       if (conn.closed) return
       conn.closed = true
@@ -1459,7 +1480,7 @@ export class GroupChatEngine {
     const group = this.group(groupId)
     for (const conn of [...set]) {
       if (conn.closed) continue
-      if (!group || group.creatorOwner !== conn.creatorOwner) {
+      if (!group || !canAccessGroup(group, conn)) {
         conn.close()
         continue
       }
@@ -1541,7 +1562,7 @@ export async function registerGroupChatRoutes(app: FastifyInstance, deps: GroupC
       return undefined
     }
     const group = engine.store.getGroup(request.params.groupId)
-    if (!group || group.creatorOwner !== identity.creatorOwner) {
+    if (!group || !canAccessGroup(group, identity)) {
       void reply.code(404).send({ error: 'group_not_found', message: '群聊不存在。' })
       return undefined
     }
@@ -1563,7 +1584,7 @@ export async function registerGroupChatRoutes(app: FastifyInstance, deps: GroupC
   app.get(prefix, async (request, reply) => {
     const identity = authIdentity(request, reply)
     if (!identity) return
-    return { available: true, groups: engine.listGroupsFor(identity.creatorOwner) }
+    return { available: true, groups: engine.listGroupsFor(identity) }
   })
 
   app.post(prefix, { bodyLimit: 32_000 }, async (request, reply) => {
@@ -1844,7 +1865,7 @@ export async function registerGroupChatRoutes(app: FastifyInstance, deps: GroupC
     if (!group) return
     const query = z.object({ after: z.coerce.number().int().nonnegative().default(0) }).safeParse(request.query)
     if (!query.success) return reply.code(400).send({ error: 'invalid_after_cursor' })
-    return engine.registerStream(group, identity.creatorOwner, query.data.after, reply, request)
+    return engine.registerStream(group, identity, query.data.after, reply, request)
   })
 
   app.post('/api/native-tools/group-call', { bodyLimit: 64_000 }, async (request, reply) => {

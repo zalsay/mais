@@ -327,6 +327,7 @@ export class GroupChatStore {
         updated_at INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_mais_groups_creator ON mais_groups (creator_owner, pinned DESC, last_activity_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_mais_groups_runtime ON mais_groups (runtime_owner, pinned DESC, last_activity_at DESC);
 
       CREATE TABLE IF NOT EXISTS mais_group_members (
         member_id TEXT PRIMARY KEY,
@@ -570,6 +571,14 @@ export class GroupChatStore {
   listGroupsByCreator(creatorOwner: string): GroupRecord[] {
     return this.all('SELECT * FROM mais_groups WHERE creator_owner = ? ORDER BY pinned DESC, last_activity_at DESC, created_at DESC', creatorOwner)
       .map(mapGroup)
+  }
+
+  listGroupsForIdentity(creatorOwner: string, runtimeOwner: string): GroupRecord[] {
+    return this.all(
+      'SELECT * FROM mais_groups WHERE creator_owner = ? OR runtime_owner = ? ORDER BY pinned DESC, last_activity_at DESC, created_at DESC',
+      creatorOwner,
+      runtimeOwner,
+    ).map(mapGroup)
   }
 
   createGroup(group: GroupRecord, members: readonly NewMemberInput[]): { group: GroupRecord; members: GroupMemberRecord[] } {

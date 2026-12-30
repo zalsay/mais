@@ -1022,23 +1022,43 @@ it('recovers across Hub restart without duplicate dispatch, keeps group host acr
   expect(f.memberPrompts.length).toBe(promptsBeforeRestart + 1) // scopeKind host never dispatched to member
 })
 
-it('isolates groups by creator even with sharedAdmins, stops collection on revoke/remove, supports dedicated context and pure ACP', async () => {
+it('shares groups across sharedAdmins under the same runtimeOwner while isolating other accounts, stops collection on revoke/remove, supports dedicated context and pure ACP', async () => {
   const f = await createFixture({ withPureAcp: true, batchWaitMs: 8000 })
   const share = await f.joinBot('host', 'node-a', 's-backend')
   // shared admin joins bot into the shared runtime roster (same shareId scope for shared runtime owner).
   const sharedShare = await f.joinBot('shared', 'node-a', 's-qa')
   expect(sharedShare).toBeTruthy()
 
+  const hostCreated = await f.api('host', 'POST', '/api/mais-bot/groups', { name: '宿主机主账号的群', members: [{ shareId: share }] })
+  expect(hostCreated.status).toBe(201)
+  const hostGroup = hostCreated.body['group'] as { groupId: string; hostSessionId: string }
+
   const created = await f.api('shared', 'POST', '/api/mais-bot/groups', { name: '共享管理员的群', members: [{ shareId: sharedShare }] })
   expect(created.status).toBe(201)
   const group = created.body['group'] as { groupId: string; hostSessionId: string }
 
-  // Host account (host runtime owner) cannot open shared admin's group even by direct ID; nor can other account.
-  for (const who of ['host', 'other']) {
-    expect((await f.api(who, 'GET', `/api/mais-bot/groups/${group.groupId}`)).status).toBe(404)
-    expect((await f.api(who, 'GET', `/api/mais-bot/groups/${group.groupId}/messages`)).status).toBe(404)
-    expect((await f.api(who, 'POST', `/api/mais-bot/groups/${group.groupId}/messages`, { clientMessageId: 'hack', text: 'x' })).status).toBe(404)
-    expect((await f.api(who, 'GET', `/api/mais-bot/groups/${group.groupId}/events`)).status).toBe(404)
+  // Host and shared admin share the same runtimeOwner, so both list and read each other's groups.
+  const sharedList = await f.api('shared', 'GET', '/api/mais-bot/groups')
+  expect(sharedList.status).toBe(200)
+  const sharedGroupIds = (sharedList.body['groups'] as Array<{ groupId: string }>).map(g => g.groupId)
+  expect(sharedGroupIds).toContain(hostGroup.groupId)
+  expect(sharedGroupIds).toContain(group.groupId)
+  expect((await f.api('shared', 'GET', `/api/mais-bot/groups/${hostGroup.groupId}`)).status).toBe(200)
+  expect((await f.api('shared', 'GET', `/api/mais-bot/groups/${hostGroup.groupId}/messages`)).status).toBe(200)
+
+  const hostList = await f.api('host', 'GET', '/api/mais-bot/groups')
+  expect(hostList.status).toBe(200)
+  const hostGroupIds = (hostList.body['groups'] as Array<{ groupId: string }>).map(g => g.groupId)
+  expect(hostGroupIds).toContain(hostGroup.groupId)
+  expect(hostGroupIds).toContain(group.groupId)
+  expect((await f.api('host', 'GET', `/api/mais-bot/groups/${group.groupId}`)).status).toBe(200)
+
+  // Unrelated account remains strictly isolated (404) for both host's and shared admin's groups.
+  for (const targetId of [hostGroup.groupId, group.groupId]) {
+    expect((await f.api('other', 'GET', `/api/mais-bot/groups/${targetId}`)).status).toBe(404)
+    expect((await f.api('other', 'GET', `/api/mais-bot/groups/${targetId}/messages`)).status).toBe(404)
+    expect((await f.api('other', 'POST', `/api/mais-bot/groups/${targetId}/messages`, { clientMessageId: 'hack', text: 'x' })).status).toBe(404)
+    expect((await f.api('other', 'GET', `/api/mais-bot/groups/${targetId}/events`)).status).toBe(404)
   }
 
   // Owner (shared admin) can create round, then revoke grant -> late reply is not collected.
