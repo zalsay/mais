@@ -4,6 +4,7 @@ import { effectScope, ref } from 'vue'
 import { createPinia, disposePinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  activeMentionToken, extractMentionedMemberIds, filterMentionCandidates,
   groupReplyProgress, maisGroupsEndpoint, mergeGroupMessages, scopePreviewText, upsertGroupCalls,
   type GroupCall, type GroupInfo, type GroupListItem, type GroupMember, type GroupMessage, type GroupRound,
 } from '../src/api/groupChat.js'
@@ -472,7 +473,9 @@ describe('group chat UI source contracts', () => {
     expect(src).toContain('mobileCardOpen = !mobileCardOpen')
 
     // Composer: pure textarea, structured deletable chips above it, scope preview and @ picker.
-    expect(src).toContain('placeholder="交给主 Bot 分工，或 @ 指定成员"')
+    expect(src).toContain('placeholder="交给主 Bot 分工，或输入 @ 选择成员"')
+    expect(src).toContain('extractMentionedMemberIds(text, activeMembers.value)')
+    expect(src).toContain('data-mention-menu')
     expect(src).not.toContain('contenteditable')
     expect(src.indexOf('chipMemberIds')).toBeLessThan(src.indexOf('<textarea'))
     expect(src).toContain('memberChipLabel')
@@ -493,6 +496,8 @@ describe('group chat UI source contracts', () => {
 
     // Member bubbles: prominent sender name badge, role, time, question preview, late badge, markdown and long-press/context follow-up.
     expect(src).toContain('data-group-sender-name')
+    expect(src).toContain("message.authorKind === 'host' ? 'Mais' : message.authorLabel")
+    expect(src).not.toContain('主 Bot · ${message.authorLabel}')
     expect(src).toContain('text-base font-bold leading-6')
     expect(src).toContain('message.roleLabel')
     expect(src).toContain('message.questionPreview')
@@ -585,5 +590,33 @@ describe('group chat UI source contracts', () => {
     expect(src).toContain('@click="botsExpanded = !botsExpanded"')
     // Plus menu mention list still renders full joinedBots.
     expect(src).toContain('v-for="bot in joinedBots"')
+  })
+})
+
+describe('@ 提及解析', () => {
+  const members = [
+    { memberId: 'm-be', label: '后端' },
+    { memberId: 'm-qa', label: '测试' },
+    { memberId: 'm-qa2', label: '测试助手', role: 'QA' },
+  ]
+
+  it('extracts hand-typed @成员名 with Chinese/ASCII boundaries in first-appearance order', () => {
+    expect(extractMentionedMemberIds('@后端，帮我看下这个接口', members)).toEqual(['m-be'])
+    expect(extractMentionedMemberIds('@测试助手 和 @后端 一起看下', members)).toEqual(['m-qa2', 'm-be'])
+    expect(extractMentionedMemberIds('@测试助手@后端', members)).toEqual(['m-qa2', 'm-be'])
+    expect(extractMentionedMemberIds('普通消息没有提及', members)).toEqual([])
+    expect(extractMentionedMemberIds('邮箱 user@example.com 不是提及', members)).toEqual([])
+    expect(extractMentionedMemberIds('@测试A（不存在的后缀）', members)).toEqual([])
+  })
+
+  it('detects active @ token at caret and filters mention candidates by label or role', () => {
+    const text = '请 @测试'
+    const tok = activeMentionToken(text, text.length)
+    expect(tok).toEqual({ start: 2, end: text.length, query: '测试' })
+    expect(activeMentionToken('a@te', 4)).toBeNull()
+    expect(activeMentionToken('没有提及', 4)).toBeNull()
+    expect(filterMentionCandidates('测试', members).map(m => m.memberId)).toEqual(['m-qa', 'm-qa2'])
+    expect(filterMentionCandidates('qa', members).map(m => m.memberId)).toEqual(['m-qa2'])
+    expect(filterMentionCandidates('', members)).toHaveLength(3)
   })
 })

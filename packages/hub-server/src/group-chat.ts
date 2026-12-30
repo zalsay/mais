@@ -319,10 +319,22 @@ export class GroupChatEngine {
       }
     }
 
-    // 2. Promote queued rounds or start planning turns when host is free.
+    // 2. Promote queued rounds, seed direct @-member calls, or start planning turns when host is free.
     const promoted = this.store.promoteNextQueuedRound(groupId)
-    if (promoted) this.kickHostTurnForRound(this.store.getRound(promoted.roundId)!, 'plan')
-    const activeRound = this.store.getActiveHostRound(groupId)
+    if (promoted && promoted.status === 'planning') {
+      this.kickHostTurnForRound(this.store.getRound(promoted.roundId)!, 'plan')
+    }
+    let activeRound = this.store.getActiveHostRound(groupId)
+    if (activeRound && activeRound.scopeKind === 'members' && activeRound.scopeMemberIds.length > 0
+      && activeRound.batch === 0 && !activeRound.activeHostTurnId
+      && (activeRound.status === 'planning' || activeRound.status === 'collecting')) {
+      if (activeRound.status === 'planning') {
+        activeRound = this.store.saveRound(activeRound.roundId, {
+          status: 'collecting', startedAt: activeRound.startedAt ?? now,
+        }) ?? activeRound
+      }
+      if (activeRound.status === 'collecting') this.ensureDirectMemberCalls(group, activeRound)
+    }
     if (activeRound && activeRound.status === 'planning' && !activeRound.activeHostTurnId) {
       this.kickHostTurnForRound(activeRound, 'plan')
     }
@@ -350,7 +362,7 @@ export class GroupChatEngine {
 
     // 6. Batch settlement -> claim follow-up-or-summary turn exactly once via CAS.
     const current = this.store.getRound(activeRound?.roundId ?? '')
-    if (current && current.groupId === groupId && current.status === 'collecting' && !current.activeHostTurnId) {
+    if (current && current.groupId === groupId && current.status === 'collecting' && current.batch > 0 && !current.activeHostTurnId) {
       const openCalls = this.store.listCallsForRound(current.roundId)
         .filter(call => call.status === 'pending' || call.status === 'waiting_idle' || call.status === 'dispatched')
       if (openCalls.length === 0) this.kickHostTurnForRound(current, 'followup_or_summary')
@@ -360,6 +372,25 @@ export class GroupChatEngine {
     for (const [key, callId] of this.inFlightBySession) {
       if (this.store.getCall(callId)?.status !== 'dispatched') this.inFlightBySession.delete(key)
     }
+  }
+
+  private ensureDirectMemberCalls(group: GroupRecord, round: GroupRoundRecord): void {
+    if (this.store.listCallsForRound(round.roundId).length > 0) return
+    const labels = round.scopeMemberIds
+      .map(memberId => this.store.getMember(memberId)?.label)
+      .filter((label): label is string => Boolean(label))
+    this.store.insertCallsWithCard({
+      groupId: group.groupId, roundId: round.roundId, batch: 1,
+      items: round.scopeMemberIds.map(memberId => ({
+        memberId, question: round.userText, quoteMessageIds: round.quoteMessageIds, origin: 'initial' as const,
+      })),
+      deadlineAt: Date.now() + this.batchWaitMs,
+      note: `已按 @ 指定直接派发给 ${labels.join('、')}，等待回复。`,
+      roleLabel: '点名',
+      origin: 'initial',
+      clearHostTurn: true,
+    })
+    this.scheduleTick(10)
   }
 
   private targetSessionIdFor(member: GroupMemberRecord): string {
@@ -930,7 +961,7 @@ export class GroupChatEngine {
     const scopeText = scopeKind === 'host'
       ? '用户本次只选 @主 Bot：请你直接回答，不要调用 mais_group_call 或派任何成员。'
       : scopeKind === 'members'
-        ? `用户本次已用 @ 限定发言范围为以下 memberId（只能从中选择点名，不能点范围外成员）：${allowedScopeIds?.join(', ') || '（空）'}。请把用户交给各人的问题分别写清楚。`
+        ? `用户本次用 @ 点名了以下成员（memberId）：${allowedScopeIds?.join(', ') || '（空）'}。你必须调用 mais_group_call 给上述每一位被点名成员分别派发具体任务（结合用户消息把交给各人的问题分别写清楚，禁止漏掉其中任何一位，也禁止跳过点名由你自己代答）；不得点名范围外的任何其他成员。`
         : scopeKind === 'all'
           ? `用户选择「全员回答」：请用 mais_group_call 给以下全部团队成员分别一个具体问题（不含主 Bot）：${allowedScopeIds?.join(', ') || '（空）'}。`
           : '用户未限定成员范围（auto）：简单问题你自己直接回复正文即可；涉及多个职责时用 mais_group_call 按需选人并给出各自的具体问题。'

@@ -737,7 +737,10 @@ export class GroupChatStore {
       if (existing) return { round: existing, deduped: true }
       const now = Date.now()
       const hasActive = this.getActiveHostRound(input.groupId) !== undefined
-      const status: GroupRoundStatus = input.queueIfBusy && hasActive ? 'queued' : 'planning'
+      const directMembers = input.scopeKind === 'members' && input.scopeMemberIds.length > 0
+      const status: GroupRoundStatus = input.queueIfBusy && hasActive
+        ? 'queued'
+        : (directMembers ? 'collecting' : 'planning')
       const roundId = `rnd_${randomUUID().replace(/-/g, '')}`
       const message = this.insertMessageRaw({
         groupId: input.groupId, authorKind: 'user', authorLabel: input.label, kind: 'text',
@@ -750,7 +753,7 @@ export class GroupChatStore {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, 0, 0, ?, ?, ?)`).run(
         roundId, input.groupId, input.clientMessageId, message.id, input.userText, input.scopeKind,
         JSON.stringify(input.scopeMemberIds), JSON.stringify(input.quoteMessageIds), status, now,
-        status === 'planning' ? now : null, now,
+        status === 'queued' ? null : now, now,
       )
       this.touchGroupRaw(input.groupId, now)
       this.emitMessageRaw(message.id, now)
@@ -766,7 +769,10 @@ export class GroupChatStore {
       const next = this.listQueuedRounds(groupId)[0]
       if (!next) return undefined
       const now = Date.now()
-      this.updateRoundRaw(next.roundId, { status: 'planning', startedAt: now }, now)
+      const nextStatus: GroupRoundStatus = next.scopeKind === 'members' && next.scopeMemberIds.length > 0
+        ? 'collecting'
+        : 'planning'
+      this.updateRoundRaw(next.roundId, { status: nextStatus, startedAt: now }, now)
       return this.getRound(next.roundId)
     })
   }

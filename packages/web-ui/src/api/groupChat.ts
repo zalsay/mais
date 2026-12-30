@@ -487,3 +487,59 @@ export function roundStatusLabel(status: GroupRoundStatus): string {
     case 'failed': return '已失败'
   }
 }
+
+const MENTION_TRAILING_BOUNDARY = /^[\s@，。！？、；：,.!?;:\][()（）【】]/
+
+export function extractMentionedMemberIds(
+  text: string,
+  members: readonly { memberId: string; label: string }[],
+): string[] {
+  const candidates = members
+    .filter(m => m.label.trim().length > 0)
+    .slice()
+    .sort((a, b) => b.label.length - a.label.length)
+  const result: string[] = []
+  const seen = new Set<string>()
+  let i = 0
+  while (i < text.length) {
+    if (text[i] !== '@') { i++; continue }
+    if (i > 0 && /[A-Za-z0-9_]/.test(text[i - 1]!)) { i++; continue }
+    let matched = false
+    for (const m of candidates) {
+      const tokenLen = m.label.length + 1
+      if (text.startsWith(m.label, i + 1)) {
+        const nextChar = text[i + tokenLen]
+        if (nextChar === undefined || MENTION_TRAILING_BOUNDARY.test(nextChar)) {
+          if (!seen.has(m.memberId)) {
+            seen.add(m.memberId)
+            result.push(m.memberId)
+          }
+          i += tokenLen
+          matched = true
+          break
+        }
+      }
+    }
+    if (!matched) i++
+  }
+  return result
+}
+
+export function activeMentionToken(text: string, caret: number): { start: number; end: number; query: string } | null {
+  const clamped = Math.max(0, Math.min(caret, text.length))
+  const before = text.slice(0, clamped)
+  const match = /@([^\s@]{0,30})$/.exec(before)
+  if (!match || match.index === undefined) return null
+  if (match.index > 0 && /[A-Za-z0-9_]/.test(text[match.index - 1]!)) return null
+  return { start: match.index, end: clamped, query: match[1] ?? '' }
+}
+
+export function filterMentionCandidates(
+  query: string,
+  members: readonly { memberId: string; label: string; role?: string }[],
+): Array<{ memberId: string; label: string; role?: string }> {
+  const q = query.trim().toLowerCase()
+  return members.filter(m =>
+    !q || m.label.toLowerCase().includes(q) || (m.role?.toLowerCase().includes(q) ?? false),
+  )
+}

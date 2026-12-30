@@ -711,20 +711,29 @@ it('enforces user @ scope atomically, host session identity, and blocks direct s
     clientMessageId: 'cm-a', text: '只让甲回答', scopeKind: 'members', memberIds: [mA],
   })
   expect(post.status).toBe(201)
+  expect((post.body['round'] as { status: string }).status).toBe('collecting')
+  await waitFor(() => expect(f.memberPrompts.length).toBe(1))
+  expect(f.hostPrompts.length).toBe(0)
+
+  // Scoped append_plan turn exercises mais_group_call member_out_of_user_scope enforcement.
+  const appended = await f.api('host', 'POST', `/api/mais-bot/groups/${groupId}/messages`, {
+    clientMessageId: 'cm-a-append', text: '补充只让乙', scopeKind: 'members', memberIds: [mB], append: true,
+  })
+  expect(appended.status).toBe(201)
   await waitFor(() => expect(f.hostPrompts.length).toBe(1))
 
   // Scope violation rejects whole plan; nothing partial is persisted.
   const rejected = await f.callGroupTool(hostSessionId, {
-    calls: [{ memberId: mA!, question: '甲回答' }, { memberId: mB!, question: '乙越权' }],
+    calls: [{ memberId: mB!, question: '乙回答' }, { memberId: mA!, question: '甲越权' }],
   })
   expect(rejected.status).toBe(400)
   expect(rejected.body['error']).toBe('member_out_of_user_scope')
-  expect((await f.getSnapshot('host', groupId)).calls).toHaveLength(0)
+  expect((await f.getSnapshot('host', groupId)).calls).toHaveLength(1)
 
   // Wrong caller session IDs and wrong account tool token are rejected.
-  expect((await f.callGroupTool(MAIN_SESSION, { calls: [{ memberId: mA!, question: '私聊越权' }] })).status).toBe(403)
-  expect((await f.callGroupTool(snap.members[0]!.sessionId, { calls: [{ memberId: mA!, question: '成员越权' }] })).status).toBe(403)
-  expect((await f.callGroupTool(hostSessionId, { calls: [{ memberId: mA!, question: '别账号令牌' }] }, f.secondToolsToken!)).status).toBe(403)
+  expect((await f.callGroupTool(MAIN_SESSION, { calls: [{ memberId: mB!, question: '私聊越权' }] })).status).toBe(403)
+  expect((await f.callGroupTool(snap.members[0]!.sessionId, { calls: [{ memberId: mB!, question: '成员越权' }] })).status).toBe(403)
+  expect((await f.callGroupTool(hostSessionId, { calls: [{ memberId: mB!, question: '别账号令牌' }] }, f.secondToolsToken!)).status).toBe(403)
 
   // Direct dispatch tools from group host session are blocked.
   const direct = await fetch(`${f.getHub().url}/api/native-tools/bots/${shareA}/messages`, {
@@ -735,21 +744,22 @@ it('enforces user @ scope atomically, host session identity, and blocks direct s
   expect(direct.status).toBe(403)
   expect((await direct.json())).toMatchObject({ error: 'group_host_direct_send_forbidden' })
 
-  // Host corrects within same turn: only mA.
-  const ok = await f.callGroupTool(hostSessionId, { calls: [{ memberId: mA!, question: '只问甲' }] })
+  // Host corrects within same turn: only mB.
+  const ok = await f.callGroupTool(hostSessionId, { calls: [{ memberId: mB!, question: '只问乙' }] })
   expect(ok.status).toBe(200)
   f.hostFinishIdle(hostSessionId)
-  await waitFor(() => expect(f.memberPrompts.length).toBe(1))
-  expect(f.memberPrompts[0]!.serverId).toBe('node-a')
-  expect(f.memberPrompts[0]!.sessionId).toBe(snap.members.find(m => m.memberId === mA)!.sessionId)
+  await waitFor(() => expect(f.memberPrompts.length).toBe(2))
+  expect(f.memberPrompts[1]!.serverId).toBe(snap.members.find(m => m.memberId === mB)!.serverId)
+  expect(f.memberPrompts[1]!.sessionId).toBe(snap.members.find(m => m.memberId === mB)!.sessionId)
 
-  // Reply to mA -> auto followup_or_summary prompt (allow follow-up). Host tries follow-up plan (allowed once), then summary.
-  f.replyAs('node-a', snap.members.find(m => m.memberId === mA)!.sessionId, '甲可以')
+  // Both reply -> auto followup_or_summary prompt (allow follow-up). Host tries follow-up plan (allowed once), then summary.
+  f.replyAs(snap.members.find(m => m.memberId === mB)!.serverId, snap.members.find(m => m.memberId === mB)!.sessionId, '乙可以')
+  f.replyAs('node-a', snap.members.find(m => m.memberId === mA)!.sessionId, '甲补充说明')
   await waitFor(() => expect(f.hostPrompts.length).toBe(2))
   const fu = await f.callGroupTool(hostSessionId, { calls: [{ memberId: mA!, question: '甲再确认一次' }] })
   expect(fu.status).toBe(200)
   f.hostFinishIdle(hostSessionId)
-  await waitFor(() => expect(f.memberPrompts.length).toBe(2))
+  await waitFor(() => expect(f.memberPrompts.length).toBe(3))
   f.replyAs('node-a', snap.members.find(m => m.memberId === mA)!.sessionId, '甲确认无误')
   await waitFor(() => expect(f.hostPrompts.length).toBe(3))
 
@@ -759,7 +769,7 @@ it('enforces user @ scope atomically, host session identity, and blocks direct s
   expect(extraFollowup.body['error']).toBe('auto_followup_exhausted')
   f.hostEmitText(hostSessionId, '结论：甲确认无误。')
   await waitFor(async () => (await f.getSnapshot('host', groupId)).rounds[0]!.status === 'completed')
-  expect(f.memberPrompts).toHaveLength(2)
+  expect(f.memberPrompts).toHaveLength(3)
 
   // Stale turn cannot call mais_group_call after round completed.
   expect((await f.callGroupTool(hostSessionId, { calls: [{ memberId: mA!, question: '过期轮次' }] })).status).toBe(409)
@@ -792,16 +802,8 @@ it('handles offline, busy waiting, summarize-now, late supplements and versioned
     clientMessageId: 'cm-s', text: '评估备份', scopeKind: 'members', memberIds: [offlineMember, qaMember, opsMember],
   })
   const cmRoundId = (cmPost.body['round'] as { roundId: string }).roundId
-  await waitFor(() => expect(f.hostPrompts.length).toBe(1))
-  const plan = await f.callGroupTool(hostSessionId, {
-    calls: [
-      { memberId: offlineMember, question: '离线问题' },
-      { memberId: qaMember, question: '测试回答' },
-      { memberId: opsMember, question: '运维回答' },
-    ],
-  })
-  expect(plan.status).toBe(200)
-  f.hostFinishIdle(hostSessionId)
+  expect((cmPost.body['round'] as { status: string }).status).toBe('collecting')
+  expect(f.hostPrompts).toHaveLength(0)
 
   // Offline skipped immediately (never sent), QA dispatched, Ops waits idle (no prompt yet).
   await waitFor(async () => {
@@ -814,7 +816,7 @@ it('handles offline, busy waiting, summarize-now, late supplements and versioned
   // User clicks 现在总结 before waiting full deadline -> stops Ops pending dispatch immediately and summarizes with QA missing.
   const sum = await f.api('host', 'POST', `/api/mais-bot/groups/${groupId}/rounds/${cmRoundId}/summarize`)
   expect([200, 202]).toContain(sum.status)
-  await waitFor(() => expect(f.hostPrompts.length).toBe(2))
+  await waitFor(() => expect(f.hostPrompts.length).toBe(1))
   f.hostEmitText(hostSessionId, '当前结论：运维仍在忙碌未回复，测试未开始；建议暂缓。')
   await waitFor(async () => (await f.getSnapshot('host', groupId)).rounds[0]!.summaryVersion === 1)
 
@@ -832,15 +834,11 @@ it('handles offline, busy waiting, summarize-now, late supplements and versioned
     clientMessageId: 'cm-late', text: '只问运维', scopeKind: 'members', memberIds: [opsMember],
   })
   const round2Id = (second.body['round'] as { roundId: string }).roundId
-  await waitFor(() => expect(f.hostPrompts.length).toBe(3))
-  const plan2 = await f.callGroupTool(hostSessionId, { calls: [{ memberId: opsMember, question: '备份完成了吗' }] })
-  expect(plan2.status).toBe(200)
-  f.hostFinishIdle(hostSessionId)
   await waitFor(() => expect(f.memberPrompts.some(p => p.sessionId === 's-ops')).toBe(true))
 
   // Summarize round2 early (0 member replies so far), then late reply arrives -> marked 补充, summary stays v1, manual update -> v2.
   await f.api('host', 'POST', `/api/mais-bot/groups/${groupId}/rounds/${round2Id}/summarize`)
-  await waitFor(() => expect(f.hostPrompts.length).toBe(4))
+  await waitFor(() => expect(f.hostPrompts.length).toBe(2))
   f.hostEmitText(hostSessionId, '第 1 版：运维尚未回复。')
   await waitFor(async () => (await f.getSnapshot('host', groupId)).rounds.find(r => r.roundId === round2Id)!.summaryVersion === 1)
 
@@ -856,7 +854,7 @@ it('handles offline, busy waiting, summarize-now, late supplements and versioned
 
   const upd = await f.api('host', 'POST', `/api/mais-bot/groups/${groupId}/rounds/${round2Id}/summarize`)
   expect(upd.status).toBe(202)
-  await waitFor(() => expect(f.hostPrompts.length).toBe(5))
+  await waitFor(() => expect(f.hostPrompts.length).toBe(3))
   f.hostEmitText(hostSessionId, '第 2 版：运维已补充确认备份完成。')
   await waitFor(async () => {
     const s = await f.getSnapshot('host', groupId)
@@ -972,9 +970,6 @@ it('recovers across Hub restart without duplicate dispatch, keeps group host acr
 
   // Simulate member call mixed turn -> unconfirmed (待核实), never substitutes other reply.
   await f.api('host', 'POST', `/api/mais-bot/groups/${groupId}/messages`, { clientMessageId: 'mix-1', text: '追问后端', scopeKind: 'members', memberIds: [(afterRestart.members[0]!).memberId] })
-  await waitFor(() => expect(f.hostPrompts.length).toBeGreaterThanOrEqual(3))
-  await f.callGroupTool(hostSessionId, { calls: [{ memberId: afterRestart.members[0]!.memberId, question: '混合轮次问题' }] })
-  f.hostFinishIdle(hostSessionId)
   await waitFor(() => expect(f.memberPrompts.length).toBe(promptsBeforeRestart + 1))
 
   const memberPromptRpc = f.memberPrompts.at(-1)!.rpcId
@@ -1066,9 +1061,6 @@ it('shares groups across sharedAdmins under the same runtimeOwner while isolatin
   await f.api('shared', 'POST', `/api/mais-bot/groups/${group.groupId}/messages`, {
     clientMessageId: 'rev-1', text: '问测试', scopeKind: 'members', memberIds: [snap.members[0]!.memberId],
   })
-  await waitFor(() => expect(f.hostPrompts.length).toBe(1))
-  await f.callGroupTool(group.hostSessionId, { calls: [{ memberId: snap.members[0]!.memberId, question: '测试问题' }] })
-  f.hostFinishIdle(group.hostSessionId)
   await waitFor(() => expect(f.memberPrompts.some(p => p.sessionId === 's-qa')).toBe(true))
 
   await f.api('shared', 'POST', '/api/mais-bot/session-access/revoke', { serverId: 'node-a', sessionId: 's-qa' })
@@ -1088,11 +1080,9 @@ it('shares groups across sharedAdmins under the same runtimeOwner while isolatin
   await f.api('host', 'POST', `/api/mais-bot/groups/${dedGroup.groupId}/messages`, {
     clientMessageId: 'ded-1', text: '独立上下文问题', scopeKind: 'members', memberIds: [dedSnap.members[0]!.memberId],
   })
-  await waitFor(() => expect(f.hostPrompts.some(p => p.text.includes('独立上下文问题'))).toBe(true))
-  await f.callGroupTool(dedGroup.hostSessionId, { calls: [{ memberId: dedSnap.members[0]!.memberId, question: '独立核对' }] })
-  f.hostFinishIdle(dedGroup.hostSessionId)
   await waitFor(() => expect(f.memberPrompts.some(p => p.sessionId === dedSnap.members[0]!.sessionId)).toBe(true))
-  expect(f.memberPrompts.some(p => p.sessionId === 's-backend' && p.text.includes('独立核对'))).toBe(false)
+  expect(f.memberPrompts.some(p => p.sessionId === dedSnap.members[0]!.sessionId && p.text.includes('独立上下文问题'))).toBe(true)
+  expect(f.memberPrompts.some(p => p.sessionId === 's-backend' && p.text.includes('独立上下文问题'))).toBe(false)
 
   // Pure ACP member end-to-end reply extraction.
   const pureCreated = await f.api('host', 'POST', '/api/mais-bot/groups', {
@@ -1104,13 +1094,83 @@ it('shares groups across sharedAdmins under the same runtimeOwner while isolatin
   await f.api('host', 'POST', `/api/mais-bot/groups/${pureGroup.groupId}/messages`, {
     clientMessageId: 'pure-1', text: '纯 ACP 测试', scopeKind: 'members', memberIds: [pureSnap.members[0]!.memberId],
   })
-  await waitFor(() => expect(f.hostPrompts.some(p => p.sessionId === pureGroup.hostSessionId)).toBe(true))
-  await f.callGroupTool(pureGroup.hostSessionId, { calls: [{ memberId: pureSnap.members[0]!.memberId, question: '你好 ACP' }] })
-  f.hostFinishIdle(pureGroup.hostSessionId)
   await waitFor(async () => {
     const s = await f.getSnapshot('host', pureGroup.groupId)
     return s.calls.some(c => c.status === 'replied')
   }, { timeout: 10000 })
   const pureFinal = await f.getSnapshot('host', pureGroup.groupId)
   expect(pureFinal.messages.some(m => m.authorKind === 'member' && m.text.includes('纯ACP回复：'))).toBe(true)
+})
+
+it('dispatches @members directly in collecting without initial planning, including queued promotion and final summary', async () => {
+  const f = await createFixture({ batchWaitMs: 8000 })
+  await f.joinBot('host', 'node-a', 's-backend')
+  await f.joinBot('host', 'node-a', 's-qa')
+  await f.joinBot('host', 'node-a', 's-ops')
+  const sessions = ((await f.api('host', 'GET', '/api/mais-bot/sessions')).body['sessions']) as Array<{ shareId: string; label: string }>
+  const created = await f.api('host', 'POST', '/api/mais-bot/groups', {
+    name: '直接点名群',
+    members: ['后端', '测试', '运维'].map(label => ({ shareId: sessions.find(s => s.label === label)!.shareId })),
+  })
+  expect(created.status).toBe(201)
+  const groupId = (created.body['group'] as { groupId: string }).groupId
+  const hostSessionId = (created.body['group'] as { hostSessionId: string }).hostSessionId
+  const snap = await f.getSnapshot('host', groupId)
+  const beMember = snap.members.find(m => m.sessionId === 's-backend')!
+  const qaMember = snap.members.find(m => m.sessionId === 's-qa')!
+
+  const observedStatuses = new Set<string>()
+
+  const first = await f.api('host', 'POST', `/api/mais-bot/groups/${groupId}/messages`, {
+    clientMessageId: 'direct-1', text: '@后端 帮忙看下接口耗时', scopeKind: 'members', memberIds: [beMember.memberId],
+  })
+  expect(first.status).toBe(201)
+  expect((first.body['round'] as { status: string }).status).toBe('collecting')
+  const firstRoundId = (first.body['round'] as { roundId: string }).roundId
+
+  await waitFor(() => expect(f.memberPrompts.length).toBe(1))
+  expect(f.memberPrompts[0]!.sessionId).toBe('s-backend')
+  expect(f.memberPrompts[0]!.text).toContain('帮忙看下接口耗时')
+  expect(f.hostPrompts).toHaveLength(0)
+
+  // While round 1 is collecting, queue another explicit @members round; it must promote straight to collecting.
+  const queued = await f.api('host', 'POST', `/api/mais-bot/groups/${groupId}/messages`, {
+    clientMessageId: 'direct-2', text: '@测试 跑一下回归', scopeKind: 'members', memberIds: [qaMember.memberId],
+  })
+  expect((queued.body['round'] as { status: string }).status).toBe('queued')
+  const queuedRoundId = (queued.body['round'] as { roundId: string }).roundId
+
+  const trackTimer = setInterval(() => {
+    void f.getSnapshot('host', groupId).then(s => {
+      for (const r of s.rounds) observedStatuses.add(`${r.roundId}:${r.status}`)
+    }).catch(() => undefined)
+  }, 15)
+
+  f.replyAs('node-a', 's-backend', '接口耗时 32ms，正常')
+  await waitFor(() => expect(f.hostPrompts.length).toBe(1))
+  expect(f.hostPrompts[0]!.text).not.toContain('本轮分工如下')
+  f.hostEmitText(hostSessionId, '后端反馈接口耗时 32ms。')
+  await waitFor(async () => (await f.getSnapshot('host', groupId)).rounds.find(r => r.roundId === firstRoundId)?.status === 'completed')
+
+  await waitFor(() => expect(f.memberPrompts.some(p => p.sessionId === 's-qa')).toBe(true))
+  const promotedSnap = await f.getSnapshot('host', groupId)
+  expect(promotedSnap.rounds.find(r => r.roundId === queuedRoundId)!.status).toBe('collecting')
+  expect(promotedSnap.calls.filter(c => c.roundId === queuedRoundId).map(c => c.memberId)).toEqual([qaMember.memberId])
+  expect(promotedSnap.messages.some(m => m.roundId === queuedRoundId && m.kind === 'call_card' && m.roleLabel === '点名')).toBe(true)
+  expect(f.hostPrompts).toHaveLength(1) // no plan turn for queued promotion
+  expect(f.memberPrompts.every(p => p.sessionId !== 's-ops')).toBe(true)
+
+  f.replyAs('node-a', 's-qa', '回归全部通过')
+  await waitFor(() => expect(f.hostPrompts.length).toBe(2))
+  f.hostEmitText(hostSessionId, '测试回归通过，议题完成。')
+  await waitFor(async () => (await f.getSnapshot('host', groupId)).rounds.find(r => r.roundId === queuedRoundId)?.status === 'completed')
+  clearInterval(trackTimer)
+  await new Promise(resolve => setTimeout(resolve, 40))
+
+  for (const entry of observedStatuses) {
+    if (entry.startsWith(`${firstRoundId}:`)) expect(entry).not.toBe(`${firstRoundId}:planning`)
+    if (entry.startsWith(`${queuedRoundId}:`)) expect(entry).not.toBe(`${queuedRoundId}:planning`)
+  }
+  const finalSnap = await f.getSnapshot('host', groupId)
+  expect(finalSnap.messages.some(m => m.roundId === firstRoundId && m.authorKind === 'host' && m.roleLabel !== '点名' && m.kind === 'summary')).toBe(true)
 })

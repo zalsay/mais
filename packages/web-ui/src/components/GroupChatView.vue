@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
 import {
-  callStatusLabel, groupReplyProgress, isActiveRoundStatus, roundStatusLabel, scopePreviewText,
+  activeMentionToken, callStatusLabel, extractMentionedMemberIds, filterMentionCandidates,
+  groupReplyProgress, isActiveRoundStatus, roundStatusLabel, scopePreviewText,
   type GroupCall, type GroupMessage, type GroupMember, type GroupScopeKind,
 } from '../api/groupChat.js'
 import ImageLightbox from './ImageLightbox.vue'
@@ -35,6 +36,13 @@ const scopeKind = ref<GroupScopeKind>('auto')
 const chipMemberIds = ref<string[]>([])
 const quoteIds = ref<string[]>([])
 const draftText = ref('')
+const textareaEl = ref<HTMLTextAreaElement | null>(null)
+const mentionQuery = ref<string | null>(null)
+const mentionRange = ref<{ start: number; end: number } | null>(null)
+const mentionIndex = ref(0)
+const mentionCandidates = computed(() =>
+  mentionQuery.value !== null ? filterMentionCandidates(mentionQuery.value, activeMembers.value).slice(0, 8) : [],
+)
 const busyRoundIds = ref<string[]>([])
 const busyCallIds = ref<string[]>([])
 const previewImage = ref<{ src: string; alt: string } | null>(null)
@@ -138,7 +146,8 @@ function cardProgress(rows: readonly GroupCall[]): string {
   return `已回复 ${rows.filter(c => c.status === 'replied').length}/${rows.length}`
 }
 
-function cardOriginLabel(rows: readonly GroupCall[]): string {
+function cardOriginLabel(rows: readonly GroupCall[], roleLabel?: string): string {
+  if (roleLabel === '点名') return '指定成员派发'
   const origin = rows[0]?.origin
   if (origin === 'followup') return '主 Bot · 追问'
   if (origin === 'user_append') return '主 Bot · 补充点名'
@@ -334,11 +343,59 @@ function removeQuote(messageId: string): void {
   quoteIds.value = quoteIds.value.filter(id => id !== messageId)
 }
 
+function onComposerBlur(): void {
+  setTimeout(() => {
+    if (document.activeElement !== textareaEl.value) closeMention()
+  }, 120)
+}
+
+function closeMention(): void {
+  mentionQuery.value = null
+  mentionRange.value = null
+  mentionIndex.value = 0
+}
+
+function updateMentionState(): void {
+  const el = textareaEl.value
+  if (!el) { closeMention(); return }
+  const token = activeMentionToken(draftText.value, el.selectionStart ?? draftText.value.length)
+  if (!token) { closeMention(); return }
+  mentionQuery.value = token.query
+  mentionRange.value = { start: token.start, end: token.end }
+  mentionIndex.value = 0
+}
+
+async function pickMentionCandidate(member: { memberId: string; label: string }): Promise<void> {
+  const el = textareaEl.value
+  const caret = el?.selectionStart ?? draftText.value.length
+  const range = mentionRange.value ?? (() => {
+    const token = activeMentionToken(draftText.value, caret)
+    return token ? { start: token.start, end: token.end } : null
+  })()
+  if (!range) { closeMention(); return }
+  const insert = `@${member.label} `
+  const nextText = `${draftText.value.slice(0, range.start)}${insert}${draftText.value.slice(range.end)}`
+  draftText.value = nextText
+  addChip(member.memberId)
+  closeMention()
+  const nextCaret = range.start + insert.length
+  await nextTick()
+  if (textareaEl.value) {
+    textareaEl.value.focus()
+    textareaEl.value.setSelectionRange(nextCaret, nextCaret)
+  }
+}
+
 async function submitComposer(overrideAppend?: boolean): Promise<void> {
   const text = draftText.value.trim()
   if (!text || gc.sending) return
   const append = overrideAppend ?? (appendMode.value && Boolean(activeRound.value))
-  const eff = effectiveScope.value
+  const typedIds = extractMentionedMemberIds(text, activeMembers.value)
+  const baseEff = effectiveScope.value
+  const eff = typedIds.length > 0
+    ? { kind: 'members' as const, memberIds: [...new Set([...baseEff.memberIds, ...typedIds])] }
+    : baseEff
+  closeMention()
   const ok = await gc.sendMessage({
     text,
     scopeKind: eff.kind,
@@ -359,6 +416,29 @@ async function submitComposer(overrideAppend?: boolean): Promise<void> {
 }
 
 function onComposerKeydown(event: KeyboardEvent): void {
+  if (mentionQuery.value !== null) {
+    if (event.key === 'ArrowDown' && mentionCandidates.value.length > 0) {
+      event.preventDefault()
+      mentionIndex.value = (mentionIndex.value + 1) % mentionCandidates.value.length
+      return
+    }
+    if (event.key === 'ArrowUp' && mentionCandidates.value.length > 0) {
+      event.preventDefault()
+      mentionIndex.value = (mentionIndex.value - 1 + mentionCandidates.value.length) % mentionCandidates.value.length
+      return
+    }
+    if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.isComposing && mentionCandidates.value.length > 0) {
+      event.preventDefault()
+      const chosen = mentionCandidates.value[mentionIndex.value]
+      if (chosen) void pickMentionCandidate(chosen)
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      closeMention()
+      return
+    }
+  }
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
     void submitComposer()
@@ -660,7 +740,7 @@ onBeforeUnmount(() => {
                 :class="{ 'ring-2 ring-studio-accent': highlightMessageId === message.id }"
               >
                 <div class="mb-2 flex items-center justify-between text-xs">
-                  <span class="font-semibold text-studio-ink">{{ cardOriginLabel(callRowsForMessage(message)) }}</span>
+                  <span class="font-semibold text-studio-ink">{{ cardOriginLabel(callRowsForMessage(message), message.roleLabel) }}</span>
                   <span class="text-studio-muted">{{ cardProgress(callRowsForMessage(message)) }} · {{ formatTime(message.createdAt) }}</span>
                 </div>
                 <p v-if="message.text" class="bt-md mb-3 text-sm text-studio-ink" v-html="renderSafeMarkdown(message.text)" @click="onMarkdownClick"></p>
@@ -788,7 +868,7 @@ onBeforeUnmount(() => {
                 @touchcancel.passive="cancelLongPress"
               >
                 <div class="mb-1 flex flex-wrap items-center gap-1.5 text-xs">
-                  <span data-group-sender-name class="inline-flex items-center rounded-lg px-2 py-0.5 text-base font-bold leading-6" :class="message.authorKind === 'host' ? 'bg-studio-accent text-white' : 'bg-studio-accent-soft text-studio-ink ring-1 ring-studio-accent/35'">{{ message.authorKind === 'host' ? `主 Bot · ${message.authorLabel}` : message.authorLabel }}</span>
+                  <span data-group-sender-name class="inline-flex items-center rounded-lg px-2 py-0.5 text-base font-bold leading-6" :class="message.authorKind === 'host' ? 'bg-studio-accent text-white' : 'bg-studio-accent-soft text-studio-ink ring-1 ring-studio-accent/35'">{{ message.authorKind === 'host' ? 'Mais' : message.authorLabel }}</span>
                   <span v-if="message.roleLabel" class="rounded bg-studio-panel px-1.5 py-0.5 text-[10px] text-studio-muted">{{ message.roleLabel }}</span>
                   <span v-if="message.late" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-400">补充</span>
                   <span class="text-[11px] text-studio-muted">{{ formatTime(message.createdAt) }}</span>
@@ -982,25 +1062,54 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div data-group-input-box class="flex items-end gap-2 rounded-2xl border border-studio-border/70 bg-studio-panel/55 p-2.5 shadow-sm backdrop-blur-xl transition-colors focus-within:border-studio-accent/70">
-          <textarea
-            v-model="draftText"
-            rows="2"
-            maxlength="16000"
-            class="max-h-36 min-h-[40px] min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1 text-sm leading-5 text-studio-ink outline-none placeholder:text-studio-muted"
-            placeholder="交给主 Bot 分工，或 @ 指定成员"
-            aria-label="群消息输入框"
-            @keydown="onComposerKeydown"
-          />
-          <button
-            type="button"
-            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-studio-accent/85 text-white shadow-sm backdrop-blur-md transition-colors hover:bg-studio-accent disabled:opacity-40"
-            aria-label="发送群消息"
-            :disabled="!draftText.trim() || gc.sending"
-            @click="submitComposer()"
+        <div class="relative">
+          <div
+            v-if="mentionQuery !== null && mentionCandidates.length"
+            class="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-full rounded-xl border border-studio-border bg-studio-panel p-1.5 shadow-2xl"
+            role="listbox"
+            aria-label="@ 选择要派发的成员"
+            data-mention-menu
           >
-            <span class="material-symbols-outlined text-lg">{{ gc.sending ? 'hourglass_top' : 'arrow_upward' }}</span>
-          </button>
+            <div class="px-2 py-1 text-[11px] text-studio-muted">选择成员（Enter 选中后按指定成员派发，Esc 关闭）</div>
+            <button
+              v-for="(m, idx) in mentionCandidates"
+              :key="m.memberId"
+              type="button"
+              role="option"
+              :aria-selected="idx === mentionIndex"
+              data-mention-option
+              class="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-studio-ink"
+              :class="idx === mentionIndex ? 'bg-studio-accent-soft text-studio-accent' : 'hover:bg-studio-bg'"
+              @mousedown.prevent="pickMentionCandidate(m)"
+            >
+              <span class="font-semibold">@{{ m.label }}</span>
+              <span class="text-[11px] text-studio-muted">{{ m.role || '团队 Bot' }}</span>
+            </button>
+          </div>
+          <div data-group-input-box class="flex items-end gap-2 rounded-2xl border border-studio-border/70 bg-studio-panel/55 p-2.5 shadow-sm backdrop-blur-xl transition-colors focus-within:border-studio-accent/70">
+            <textarea
+              ref="textareaEl"
+              v-model="draftText"
+              rows="2"
+              maxlength="16000"
+              class="max-h-36 min-h-[40px] min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1 text-sm leading-5 text-studio-ink outline-none placeholder:text-studio-muted"
+              placeholder="交给主 Bot 分工，或输入 @ 选择成员"
+              aria-label="群消息输入框"
+              @input="updateMentionState"
+              @click="updateMentionState"
+              @blur="onComposerBlur"
+              @keydown="onComposerKeydown"
+            />
+            <button
+              type="button"
+              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-studio-accent/85 text-white shadow-sm backdrop-blur-md transition-colors hover:bg-studio-accent disabled:opacity-40"
+              aria-label="发送群消息"
+              :disabled="!draftText.trim() || gc.sending"
+              @click="submitComposer()"
+            >
+              <span class="material-symbols-outlined text-lg">{{ gc.sending ? 'hourglass_top' : 'arrow_upward' }}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>
