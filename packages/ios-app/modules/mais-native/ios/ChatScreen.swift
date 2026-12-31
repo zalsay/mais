@@ -79,10 +79,6 @@ struct ChatScreen: View {
     _chat = StateObject(wrappedValue: ChatStore(client: client, target: target, expire: expire))
   }
 
-  private var contextLabel: String {
-    nodeInfo?.displayName ?? "Mais 主 Bot"
-  }
-
   private var connectionTitle: String {
     if chat.connected { return chat.running ? "生成中" : "在线" }
     return chat.connecting ? "连接中" : "未连接"
@@ -132,9 +128,6 @@ struct ChatScreen: View {
           stopping: chat.stopping,
           sending: chat.sending,
           supportsNonTextFiles: chat.supportsNonTextFiles,
-          contextLabel: contextLabel,
-          statusTitle: connectionTitle,
-          statusColor: connectionColor,
           focused: $composerFocused,
           onSend: { text, attachments in
             followsLatest = true
@@ -703,9 +696,6 @@ private struct ChatComposer: View {
   let stopping: Bool
   let sending: Bool
   let supportsNonTextFiles: Bool
-  let contextLabel: String
-  let statusTitle: String
-  let statusColor: Color
   let focused: FocusState<Bool>.Binding
   let onSend: (String, [DraftAttachment]) async -> Bool
   let onStop: () async -> Void
@@ -724,9 +714,7 @@ private struct ChatComposer: View {
 
   var body: some View {
     let showsStop = canStop || running || stopping
-    let folded = focused.wrappedValue
-    let outerShape = RoundedRectangle(cornerRadius: 26, style: .continuous)
-    let innerShape = RoundedRectangle(cornerRadius: 21, style: .continuous)
+    let cardShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
 
     VStack(alignment: .leading, spacing: 6) {
       if let attachmentError {
@@ -736,169 +724,138 @@ private struct ChatComposer: View {
           .padding(.horizontal, 12)
       }
 
-      VStack(spacing: 0) {
-        // Inner lifted editor card (Kettu ComposerTray silhouette)
-        VStack(alignment: .leading, spacing: 6) {
-          if !draftAttachments.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-              HStack(spacing: 8) {
-                ForEach(draftAttachments) { attachment in
-                  HStack(spacing: 6) {
-                    if let preview = attachment.thumbnail {
-                      Image(uiImage: preview).resizable().scaledToFill()
-                        .frame(width: 24, height: 24).clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    } else {
-                      Image(systemName: "doc")
-                        .font(.system(size: 12))
-                        .foregroundStyle(MaisTheme.lavender)
-                    }
-                    Text(attachment.name)
+      VStack(alignment: .leading, spacing: 6) {
+        if !draftAttachments.isEmpty {
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+              ForEach(draftAttachments) { attachment in
+                HStack(spacing: 6) {
+                  if let preview = attachment.thumbnail {
+                    Image(uiImage: preview).resizable().scaledToFill()
+                      .frame(width: 24, height: 24).clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                  } else {
+                    Image(systemName: "doc")
                       .font(.system(size: 12))
-                      .foregroundStyle(MaisTheme.ink)
-                      .lineLimit(1)
-                      .frame(maxWidth: 130)
-                    Button {
-                      draftAttachments.removeAll { $0.id == attachment.id }
-                      attachmentError = nil
-                    } label: {
-                      Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 13))
-                        .foregroundStyle(MaisTheme.ink3)
-                        .padding(3)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("移除\(attachment.name)")
-                    .disabled(sending)
+                      .foregroundStyle(MaisTheme.lavender)
                   }
-                  .padding(.horizontal, 8)
-                  .padding(.vertical, 5)
-                  .background(MaisTheme.subtle, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                  Text(attachment.name)
+                    .font(.system(size: 12))
+                    .foregroundStyle(MaisTheme.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: 130)
+                  Button {
+                    draftAttachments.removeAll { $0.id == attachment.id }
+                    attachmentError = nil
+                  } label: {
+                    Image(systemName: "xmark.circle.fill")
+                      .font(.system(size: 13))
+                      .foregroundStyle(MaisTheme.ink3)
+                      .padding(3)
+                  }
+                  .buttonStyle(.plain)
+                  .accessibilityLabel("移除\(attachment.name)")
+                  .disabled(sending)
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(MaisTheme.subtle, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
               }
-              .padding(.horizontal, 4)
             }
+            .padding(.horizontal, 4)
           }
+        }
 
-          TextField("输入消息…", text: $draft, prompt: Text("输入消息…").foregroundColor(MaisTheme.ink3), axis: .vertical)
-            .focused(focused)
-            .font(.system(size: 15.5))
-            .foregroundStyle(MaisTheme.ink)
-            .lineLimit(1...5)
-            .padding(.horizontal, 6)
-            .padding(.top, 4)
-            .frame(minHeight: 34, alignment: .top)
+        TextField("输入消息…", text: $draft, prompt: Text("输入消息…").foregroundColor(MaisTheme.ink3), axis: .vertical)
+          .focused(focused)
+          .font(.system(size: 15.5))
+          .foregroundStyle(MaisTheme.ink)
+          .lineLimit(1...5)
+          .padding(.horizontal, 6)
+          .padding(.top, 4)
+          .frame(minHeight: 34, alignment: .top)
 
-          HStack(spacing: 8) {
-            Menu {
-              Button("照片图库", systemImage: "photo") {
-                focused.wrappedValue = false
-                photoPickerVisible = true
+        HStack(spacing: 8) {
+          Menu {
+            Button("照片图库", systemImage: "photo") {
+              focused.wrappedValue = false
+              photoPickerVisible = true
+            }
+            Button("浏览文件", systemImage: "folder") {
+              focused.wrappedValue = false
+              filePickerVisible = true
+            }
+          } label: {
+            Group {
+              if importingPhoto {
+                ProgressView().controlSize(.small).tint(MaisTheme.lavender)
+              } else {
+                Image(systemName: "plus")
+                  .font(.system(size: 16, weight: .semibold))
+                  .foregroundStyle(MaisTheme.ink2)
               }
-              Button("浏览文件", systemImage: "folder") {
-                focused.wrappedValue = false
-                filePickerVisible = true
-              }
-            } label: {
-              Group {
-                if importingPhoto {
-                  ProgressView().controlSize(.small).tint(MaisTheme.lavender)
-                } else {
-                  Image(systemName: "plus")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(MaisTheme.ink2)
+            }
+            .frame(width: 34, height: 34)
+            .background(MaisTheme.subtle, in: Circle())
+            .overlay {
+              Circle().strokeBorder(MaisTheme.line, lineWidth: 0.5)
+            }
+            .contentShape(Circle())
+          }
+          .accessibilityLabel("添加图片或文件")
+          .disabled(sending || importingPhoto)
+
+          Spacer(minLength: 8)
+
+          let sendEnabled = !showsStop && canSend && hasDraft && !importingPhoto
+          Button {
+            attachmentError = nil
+            if showsStop {
+              Task { await onStop() }
+            } else {
+              let textToSend = draft
+              let attachmentsToSend = draftAttachments
+              guard canSend, hasDraft else { return }
+              draft = ""
+              draftAttachments = []
+              Task {
+                let accepted = await onSend(textToSend, attachmentsToSend)
+                if !accepted {
+                  draft = draft.isEmpty ? textToSend : textToSend + "\n" + draft
+                  draftAttachments = attachmentsToSend + draftAttachments
                 }
               }
+            }
+          } label: {
+            Image(systemName: showsStop ? (stopping ? "hourglass" : "stop.fill") : "arrow.up")
+              .font(.system(size: 15, weight: .bold))
+              .foregroundStyle(showsStop ? MaisTheme.error : (sendEnabled ? .white : MaisTheme.ink3))
               .frame(width: 34, height: 34)
-              .background(MaisTheme.subtle, in: Circle())
-              .overlay {
-                Circle().strokeBorder(MaisTheme.line, lineWidth: 0.5)
+              .background {
+                if showsStop {
+                  Circle().fill(MaisTheme.errorTint)
+                    .overlay { Circle().strokeBorder(MaisTheme.error.opacity(0.28), lineWidth: 0.5) }
+                } else if sendEnabled {
+                  Circle().fill(MaisTheme.glass)
+                } else {
+                  Circle().fill(MaisTheme.subtle)
+                }
               }
               .contentShape(Circle())
-            }
-            .accessibilityLabel("添加图片或文件")
-            .disabled(sending || importingPhoto)
-
-            Spacer(minLength: 8)
-
-            let sendEnabled = !showsStop && canSend && hasDraft && !importingPhoto
-            Button {
-              attachmentError = nil
-              if showsStop {
-                Task { await onStop() }
-              } else {
-                let textToSend = draft
-                let attachmentsToSend = draftAttachments
-                guard canSend, hasDraft else { return }
-                draft = ""
-                draftAttachments = []
-                Task {
-                  let accepted = await onSend(textToSend, attachmentsToSend)
-                  if !accepted {
-                    draft = draft.isEmpty ? textToSend : textToSend + "\n" + draft
-                    draftAttachments = attachmentsToSend + draftAttachments
-                  }
-                }
-              }
-            } label: {
-              Image(systemName: showsStop ? (stopping ? "hourglass" : "stop.fill") : "arrow.up")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(showsStop ? MaisTheme.error : (sendEnabled ? .white : MaisTheme.ink3))
-                .frame(width: 34, height: 34)
-                .background {
-                  if showsStop {
-                    Circle().fill(MaisTheme.errorTint)
-                      .overlay { Circle().strokeBorder(MaisTheme.error.opacity(0.28), lineWidth: 0.5) }
-                  } else if sendEnabled {
-                    Circle().fill(MaisTheme.glass)
-                  } else {
-                    Circle().fill(MaisTheme.subtle)
-                  }
-                }
-                .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(showsStop ? (stopping ? "正在停止" : "停止生成") : "发送")
-            .disabled(showsStop ? !canStop : !sendEnabled)
           }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
-        .background {
-          innerShape.fill(MaisTheme.composerCard)
-            .shadow(color: Color.black.opacity(0.2), radius: 6, y: 2)
-        }
-        .overlay {
-          innerShape.strokeBorder(MaisTheme.line, lineWidth: 0.5).allowsHitTesting(false)
-        }
-        .padding([.horizontal, .top], 5)
-
-        if !folded {
-          HStack(spacing: 6) {
-            Circle()
-              .fill(statusColor)
-              .frame(width: 5, height: 5)
-            Text(contextLabel)
-              .font(.system(size: 12, weight: .medium))
-              .foregroundStyle(MaisTheme.ink2)
-              .lineLimit(1)
-            Text("·")
-              .foregroundStyle(MaisTheme.ink3)
-            Text(statusTitle)
-              .font(.system(size: 12))
-              .foregroundStyle(MaisTheme.ink3)
-            Spacer(minLength: 0)
-          }
-          .padding(.horizontal, 16)
-          .frame(height: 30)
-          .transition(.opacity)
+          .buttonStyle(.plain)
+          .accessibilityLabel(showsStop ? (stopping ? "正在停止" : "停止生成") : "发送")
+          .disabled(showsStop ? !canStop : !sendEnabled)
         }
       }
-      .padding(.bottom, folded ? 5 : 0)
-      .background(MaisTheme.tray, in: outerShape)
+      .padding(.horizontal, 10)
+      .padding(.vertical, 9)
+      .background {
+        cardShape.fill(MaisTheme.composerCard)
+          .shadow(color: Color.black.opacity(0.2), radius: 6, y: 2)
+      }
       .overlay {
-        outerShape.strokeBorder(MaisTheme.lineStrong, lineWidth: 0.5).allowsHitTesting(false)
+        cardShape.strokeBorder(MaisTheme.lineStrong, lineWidth: 0.5).allowsHitTesting(false)
       }
-      .animation(.easeOut(duration: 0.18), value: folded)
     }
     .padding(.horizontal, 10)
     .padding(.top, 4)

@@ -46,6 +46,9 @@ final class ChatStore: ObservableObject {
   private var nodeTimeline = NodeEvent.TimelineState()
   private var maxNodeSeq = Int.min
   private var nodeFlushTask: Task<Void, Never>?
+  private var liveChunkText = ""
+  private var liveChunkMessageId: String?
+  private var liveChunkTime: Double?
   private var acpText = ""
   private var streamID = UUID()
   private var stateVersion = 0
@@ -249,7 +252,7 @@ final class ChatStore: ObservableObject {
       updateRunning(current.running)
       approval = nil
       question = projected
-      acpText = ""
+      resetLiveStream()
       transient = nil
       markConnected()
       while !Task.isCancelled {
@@ -282,6 +285,33 @@ final class ChatStore: ObservableObject {
       throw HubFailure(status: 404, code: "session_not_found", message: "该会话已不存在。")
     case "session/event":
       guard let raw = event.predecodedNodeEvent ?? HubDownlink.decode(event.body["event"]) else { return }
+      if raw.type == "assistant/chunk" {
+        let delta: String
+        switch raw.data.chunk?.type {
+        case "text-delta": delta = raw.data.chunk?.text ?? ""
+        case "text-chunks": delta = raw.data.chunk?.texts?.joined() ?? ""
+        default: delta = ""
+        }
+        guard !delta.isEmpty else { return }
+        if let messageId = raw.data.messageId,
+           let currentId = liveChunkMessageId,
+           messageId != currentId {
+          liveChunkText = delta
+          liveChunkMessageId = messageId
+          liveChunkTime = raw.time
+        } else {
+          if liveChunkMessageId == nil { liveChunkMessageId = raw.data.messageId }
+          if liveChunkTime == nil { liveChunkTime = raw.time }
+          liveChunkText += delta
+        }
+        scheduleNodeFlush()
+        return
+      }
+      if raw.type == "assistant/message" || raw.type == "turn/start" || raw.type == "turn/end" || raw.type == "user/message" {
+        liveChunkText = ""
+        liveChunkMessageId = nil
+        liveChunkTime = nil
+      }
       nodeHistory[raw.seq] = raw
       if raw.seq > maxNodeSeq {
         maxNodeSeq = raw.seq
@@ -300,11 +330,7 @@ final class ChatStore: ObservableObject {
           return
         }
       }
-      if raw.type == "assistant/chunk" {
-        scheduleNodeFlush()
-      } else {
-        flushNodeNow()
-      }
+      flushNodeNow()
     case "approval/requested":
       if var card: Approval = HubDownlink.decode(event.body) {
         card.rpcId = event.rpcId
@@ -379,11 +405,20 @@ final class ChatStore: ObservableObject {
     renderNode()
   }
 
+  private func resetLiveStream() {
+    liveChunkText = ""
+    liveChunkMessageId = nil
+    liveChunkTime = nil
+    acpText = ""
+  }
+
   private func renderNode() {
     var pending = transcript.pending
     var confirmed = nodeTimeline.messages.map { reconcile($0, pending: &pending) }
     var streaming: ChatMessage?
-    if !acpText.isEmpty {
+    if !liveChunkText.isEmpty {
+      streaming = ChatMessage(id: "node-live", seq: 0, role: "assistant", text: liveChunkText, time: liveChunkTime)
+    } else if !acpText.isEmpty {
       if nodeTimeline.openReply, let last = confirmed.last, last.role == "assistant" {
         var reply = confirmed.removeLast()
         reply.text += acpText
@@ -433,6 +468,9 @@ final class ChatStore: ObservableObject {
     running = state
     waitingForTurn = false
     if !state {
+      liveChunkText = ""
+      liveChunkMessageId = nil
+      liveChunkTime = nil
       transient = nil
       stopping = false
       approval = nil
