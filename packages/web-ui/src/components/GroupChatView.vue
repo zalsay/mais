@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
+import { botTextColorStyle, hexToRgba, resolveBotColor } from '../utils/botCatalog.js'
 import {
   activeMentionToken, callStatusLabel, extractMentionedMemberIds, filterMentionCandidates,
   groupReplyProgress, isActiveRoundStatus, roundStatusLabel, scopePreviewText,
@@ -53,6 +54,7 @@ const memberPanelTab = ref<'list' | 'add'>('list')
 const addPicks = ref<string[]>([])
 const addDedicated = ref<string[]>([])
 const memberBusy = ref(false)
+const removingMemberId = ref<string>()
 const memberError = ref('')
 const confirmRemoveId = ref<string>()
 
@@ -62,6 +64,26 @@ let longPressTimer: ReturnType<typeof setTimeout> | undefined
 
 const activeMembers = computed(() => gc.members.filter(m => m.active))
 const membersById = computed(() => new Map(activeMembers.value.map(m => [m.memberId, m])))
+
+function memberNodeBotColor(memberId?: string, label?: string): string | undefined {
+  const member = (memberId ? gc.members.find(m => m.memberId === memberId) : undefined)
+    ?? (label ? gc.members.find(m => m.label === label) : undefined)
+  return member ? store.nodeAppearance(member.serverId).botColor : undefined
+}
+
+function memberNameStyle(memberId?: string, label?: string): Record<string, string> {
+  return botTextColorStyle(memberNodeBotColor(memberId, label))
+}
+
+function memberTintStyle(memberId?: string, label?: string): Record<string, string> {
+  const hex = resolveBotColor(memberNodeBotColor(memberId, label)).hex
+  if (!hex) return {}
+  return {
+    color: hex,
+    backgroundColor: hexToRgba(hex, 0.12),
+    boxShadow: `inset 0 0 0 1px ${hexToRgba(hex, 0.28)}`,
+  }
+}
 const callsById = computed(() => gc.callsById)
 const roundsById = computed(() => new Map(gc.rounds.map(r => [r.roundId, r])))
 
@@ -509,20 +531,23 @@ async function addSelectedMembers(): Promise<void> {
 }
 
 async function removeMember(memberId: string): Promise<void> {
+  if (removingMemberId.value) return
   if (confirmRemoveId.value !== memberId) {
     confirmRemoveId.value = memberId
+    memberError.value = ''
     return
   }
-  if (memberBusy.value) return
-  memberBusy.value = true
+  removingMemberId.value = memberId
   memberError.value = ''
   try {
     await gc.removeMember(memberId)
     confirmRemoveId.value = undefined
   } catch (err) {
-    memberError.value = err instanceof Error ? err.message : '移出成员失败'
+    confirmRemoveId.value = undefined
+    try { await gc.refreshActiveGroupSnapshot() } catch { /* keep current list */ }
+    memberError.value = err instanceof Error ? err.message : '移出成员失败，已重新同步成员列表。'
   } finally {
-    memberBusy.value = false
+    removingMemberId.value = undefined
   }
 }
 
@@ -680,7 +705,7 @@ onBeforeUnmount(() => {
           @click="onCallRowClick(call)"
         >
           <div class="min-w-0 flex-1">
-            <div class="text-sm font-bold text-studio-ink">@{{ call.memberLabel }} <span class="ml-1 text-xs font-normal text-studio-muted">{{ call.role || '' }}</span></div>
+            <div class="text-sm font-bold" :style="memberNameStyle(call.memberId, call.memberLabel)">@{{ call.memberLabel }} <span class="ml-1 text-xs font-normal text-studio-muted">{{ call.role || '' }}</span></div>
             <div class="mt-0.5 line-clamp-2 text-studio-muted">{{ call.question }}</div>
           </div>
           <span class="shrink-0 rounded-full border border-studio-border px-2 py-0.5 text-[11px]" :class="{ 'text-emerald-500 border-emerald-500/40': call.status === 'replied', 'text-amber-400': call.status === 'unconfirmed' || call.status === 'timeout' }">
@@ -756,7 +781,7 @@ onBeforeUnmount(() => {
                     <div class="flex items-start justify-between gap-3">
                       <div class="min-w-0 flex-1">
                         <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                          <span class="text-sm font-bold text-studio-ink">@{{ call.memberLabel }}</span>
+                          <span class="text-sm font-bold" :style="memberNameStyle(call.memberId, call.memberLabel)">@{{ call.memberLabel }}</span>
                           <span v-if="call.role" class="rounded bg-studio-bg px-1.5 py-0.5 text-[10px] text-studio-muted">{{ call.role }}</span>
                         </div>
                         <p class="mt-1 text-sm leading-relaxed text-studio-ink">{{ call.question }}</p>
@@ -868,7 +893,7 @@ onBeforeUnmount(() => {
                 @touchcancel.passive="cancelLongPress"
               >
                 <div class="mb-1 flex flex-wrap items-center gap-1.5 text-xs">
-                  <span data-group-sender-name class="inline-flex items-center rounded-lg px-2 py-0.5 text-base font-bold leading-6" :class="message.authorKind === 'host' ? 'bg-studio-accent text-white' : 'bg-studio-accent-soft text-studio-ink ring-1 ring-studio-accent/35'">{{ message.authorKind === 'host' ? 'Mais' : message.authorLabel }}</span>
+                  <span data-group-sender-name class="inline-flex items-center rounded-lg px-2 py-0.5 text-base font-bold leading-6" :class="message.authorKind === 'host' ? 'bg-studio-accent text-white' : 'bg-studio-accent-soft text-studio-ink ring-1 ring-studio-accent/35'" :style="message.authorKind === 'host' ? undefined : memberTintStyle(message.memberId, message.authorLabel)">{{ message.authorKind === 'host' ? 'Mais' : message.authorLabel }}</span>
                   <span v-if="message.roleLabel" class="rounded bg-studio-panel px-1.5 py-0.5 text-[10px] text-studio-muted">{{ message.roleLabel }}</span>
                   <span v-if="message.late" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-400">补充</span>
                   <span class="text-[11px] text-studio-muted">{{ formatTime(message.createdAt) }}</span>
@@ -987,7 +1012,7 @@ onBeforeUnmount(() => {
             全员回答
             <button type="button" aria-label="移除全员回答标签" @click="removeScopeChip"><span class="material-symbols-outlined text-xs">close</span></button>
           </span>
-          <span v-for="memberId in chipMemberIds" :key="`chip-${memberId}`" class="inline-flex items-center gap-1 rounded-full bg-studio-accent-soft px-2.5 py-1 text-studio-accent">
+          <span v-for="memberId in chipMemberIds" :key="`chip-${memberId}`" class="inline-flex items-center gap-1 rounded-full bg-studio-accent-soft px-2.5 py-1 text-studio-accent" :style="memberTintStyle(memberId)">
             {{ memberChipLabel(memberId) }}
             <button type="button" :aria-label="`移除 ${memberChipLabel(memberId)} 标签`" @click="removeChip(memberId)"><span class="material-symbols-outlined text-xs">close</span></button>
           </span>
@@ -1032,7 +1057,7 @@ onBeforeUnmount(() => {
                   :aria-checked="chipMemberIds.includes(member.memberId)"
                   @click="chipMemberIds.includes(member.memberId) ? removeChip(member.memberId) : addChip(member.memberId)"
                 >
-                  <span class="truncate">{{ memberChipLabel(member.memberId) }} <span class="text-studio-muted">{{ member.role || '' }}</span></span>
+                  <span class="truncate" :style="memberNameStyle(member.memberId, member.label)">{{ memberChipLabel(member.memberId) }} <span class="text-studio-muted">{{ member.role || '' }}</span></span>
                   <span class="shrink-0 text-[10px] text-studio-muted">{{ member.contextMode === 'dedicated' ? '专用上下文' : '原会话' }}</span>
                 </button>
               </div>
@@ -1043,6 +1068,7 @@ onBeforeUnmount(() => {
               type="button"
               class="shrink-0 rounded-full border px-2.5 py-1 text-xs"
               :class="chipMemberIds.includes(member.memberId) ? 'border-studio-accent bg-studio-accent-soft text-studio-accent' : 'border-studio-border text-studio-muted hover:text-studio-ink'"
+              :style="memberNameStyle(member.memberId, member.label)"
               @click="chipMemberIds.includes(member.memberId) ? removeChip(member.memberId) : addChip(member.memberId)"
             >
               {{ memberChipLabel(member.memberId) }}
@@ -1082,7 +1108,7 @@ onBeforeUnmount(() => {
               :class="idx === mentionIndex ? 'bg-studio-accent-soft text-studio-accent' : 'hover:bg-studio-bg'"
               @mousedown.prevent="pickMentionCandidate(m)"
             >
-              <span class="font-semibold">@{{ m.label }}</span>
+              <span class="font-semibold" :style="memberNameStyle(m.memberId, m.label)">@{{ m.label }}</span>
               <span class="text-[11px] text-studio-muted">{{ m.role || '团队 Bot' }}</span>
             </button>
           </div>
@@ -1171,20 +1197,25 @@ onBeforeUnmount(() => {
             <button type="button" class="rounded-lg px-3 py-1.5" :class="memberPanelTab === 'add' ? 'bg-studio-accent text-white' : 'text-studio-muted'" @click="memberPanelTab = 'add'">添加成员</button>
           </div>
           <div class="flex-1 overflow-y-auto p-4">
-            <p v-if="memberError" role="alert" class="mb-3 rounded-lg bg-red-500/10 p-2 text-xs text-red-400">{{ memberError }}</p>
             <template v-if="memberPanelTab === 'list'">
-              <div v-for="member in activeMembers" :key="member.memberId" class="mb-2 flex items-start justify-between gap-2 rounded-xl border border-studio-border bg-studio-panel p-3">
+              <div v-for="member in activeMembers" :key="member.memberId" class="mb-2 flex items-start justify-between gap-2 rounded-xl border border-studio-border bg-studio-panel p-3" :data-member-row="member.memberId">
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="text-sm font-medium">{{ member.label }}</span>
+                    <span class="text-sm font-medium" :style="memberNameStyle(member.memberId, member.label)">{{ member.label }}</span>
                     <span class="rounded bg-studio-bg px-1.5 py-0.5 text-[10px] text-studio-muted">{{ member.role || '已加入 Bot' }}</span>
                     <span class="text-[10px] text-studio-accent">{{ member.contextMode === 'dedicated' ? '专用上下文' : '原会话' }}</span>
                   </div>
                   <div class="mt-1 text-xs text-studio-muted">{{ member.serverId }}</div>
                   <div class="mt-2 flex flex-wrap gap-2 text-[11px]">
                     <button type="button" class="text-studio-accent" @click="goMemberRawSession(member)">去原会话处理</button>
-                    <button type="button" class="text-red-400" :disabled="memberBusy" @click="removeMember(member.memberId)">
-                      {{ confirmRemoveId === member.memberId ? '确认移出（停止未完成的派发）' : '移出群' }}
+                    <button
+                      type="button"
+                      class="rounded px-1.5 py-0.5 font-medium text-red-400 hover:bg-red-500/10 disabled:opacity-50"
+                      :data-remove-member="member.memberId"
+                      :disabled="Boolean(removingMemberId)"
+                      @click="removeMember(member.memberId)"
+                    >
+                      {{ removingMemberId === member.memberId ? '正在移出…' : confirmRemoveId === member.memberId ? '确认移出（停止未完成的派发）' : '移出群' }}
                     </button>
                   </div>
                 </div>
@@ -1220,6 +1251,9 @@ onBeforeUnmount(() => {
                 {{ memberBusy ? '添加中…' : `添加所选成员（${addPicks.length}）` }}
               </button>
             </template>
+          </div>
+          <div v-if="memberError" class="shrink-0 border-t border-studio-border bg-studio-bg px-4 py-2.5" data-member-error-bar>
+            <p role="alert" class="rounded-lg bg-red-500/10 p-2 text-xs text-red-400">{{ memberError }}</p>
           </div>
         </div>
       </div>

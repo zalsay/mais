@@ -273,7 +273,24 @@ export async function removeGroupMemberRequest(
 ): Promise<{ members: GroupMember[]; calls: GroupCall[] }> {
   const url = groupEndpoint(baseUrl, groupId, `/members/${encodeURIComponent(memberId)}`)
   if (!url) throw new GroupChatApiError(503, '当前部署未开放群聊入口。')
-  return requestJson(url, { method: 'DELETE', signal })
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 15_000)
+  const onCallerAbort = () => ctrl.abort()
+  if (signal) {
+    if (signal.aborted) ctrl.abort()
+    else signal.addEventListener('abort', onCallerAbort, { once: true })
+  }
+  try {
+    return await requestJson(url, { method: 'DELETE', signal: ctrl.signal })
+  } catch (err) {
+    if (ctrl.signal.aborted && !signal?.aborted) {
+      throw new GroupChatApiError(504, '移出请求超时（可能网络或网关中断），正在重新同步成员列表。')
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onCallerAbort)
+  }
 }
 
 export async function postGroupMessageRequest(

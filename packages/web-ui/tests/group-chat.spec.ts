@@ -439,6 +439,91 @@ describe('useGroupChat store state and stream', () => {
   })
 })
 
+describe('group member removal store and UI resilience', () => {
+  function installRemoveMock(initialMembers: GroupMember[], initialVersion: number) {
+    let memberVersion = initialVersion
+    let currentMembers = [...initialMembers]
+    let staleMode = false
+    let failDeleteAfterServerCommit = false
+    const group = makeGroup('g1', { memberVersion })
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (method === 'DELETE' && url.includes('/members/')) {
+        memberVersion++
+        currentMembers = currentMembers.filter(m => !url.endsWith(`/${m.memberId}`))
+        if (failDeleteAfterServerCommit) throw new TypeError('Failed to fetch')
+        return new Response(JSON.stringify({ members: currentMembers, calls: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/events')) {
+        const stream = new ReadableStream({ start() {} })
+        return new Response(stream, { status: 200, headers: { 'content-type': 'application/x-ndjson' } })
+      }
+      if (method === 'GET' && /\/groups\/g1(\?|$)/.test(url)) {
+        return new Response(JSON.stringify({
+          group: { ...group, memberVersion: staleMode ? initialVersion : memberVersion },
+          members: staleMode ? initialMembers : currentMembers,
+          rounds: [], calls: [], messages: [], hasMoreMessages: false, lastEventId: memberVersion,
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ available: true, groups: [{ ...group, memberVersion, members: currentMembers, activeRound: null }] }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }))
+    return {
+      setStale: (v: boolean) => { staleMode = v },
+      failDeleteAfterCommit: (v: boolean) => { failDeleteAfterServerCommit = v },
+    }
+  }
+
+  it('updates members on remove and rejects stale lower-memberVersion snapshots', async () => {
+    vi.stubGlobal('location', new URL('https://mais.test/'))
+    const ctrl = installRemoveMock([makeMember('m1'), makeMember('m2')], 3)
+    const scope = effectScope()
+    const gc = scope.run(() => useGroupChat(ref('')))!
+    try {
+      await gc.openGroup('g1')
+      await gc.refreshGroups()
+      expect(gc.members.value.map(m => m.memberId)).toEqual(['m1', 'm2'])
+      expect(gc.groups.value.find(g => g.groupId === 'g1')?.members).toHaveLength(2)
+      await gc.removeMember('m2')
+      expect(gc.members.value.map(m => m.memberId)).toEqual(['m1'])
+      expect(gc.groups.value.find(g => g.groupId === 'g1')?.members.map(m => m.memberId)).toEqual(['m1'])
+      expect(gc.group.value?.memberVersion).toBe(4)
+
+      ctrl.setStale(true)
+      await gc.refreshActiveGroupSnapshot()
+      expect(gc.members.value.map(m => m.memberId)).toEqual(['m1'])
+      expect(gc.group.value?.memberVersion).toBe(4)
+    } finally {
+      scope.stop()
+    }
+  })
+
+  it('self-heals via snapshot when DELETE fails after server committed removal', async () => {
+    vi.stubGlobal('location', new URL('https://mais.test/'))
+    const ctrl = installRemoveMock([makeMember('m1'), makeMember('m2')], 1)
+    ctrl.failDeleteAfterCommit(true)
+    const scope = effectScope()
+    const gc = scope.run(() => useGroupChat(ref('')))!
+    try {
+      await gc.openGroup('g1')
+      await expect(gc.removeMember('m2')).rejects.toThrow('Failed to fetch')
+      expect(gc.members.value.map(m => m.memberId)).toEqual(['m1', 'm2'])
+      await gc.refreshActiveGroupSnapshot()
+      expect(gc.members.value.map(m => m.memberId)).toEqual(['m1'])
+    } finally {
+      scope.stop()
+    }
+  })
+
+  it('keeps remove feedback visible outside scroll container with busy label and self-heal', async () => {
+    const src = await readSource('packages/web-ui/src/components/GroupChatView.vue')
+    expect(src.indexOf('class="flex-1 overflow-y-auto p-4"')).toBeLessThan(src.indexOf('data-member-error-bar'))
+    expect(src).toContain("'正在移出…'")
+    expect(src).toContain('await gc.refreshActiveGroupSnapshot()')
+    expect(src).toContain(':disabled="Boolean(removingMemberId)"')
+  })
+})
+
 describe('group chat UI source contracts', () => {
   it('wires group sidebar, group view switch and Main Bot plus menu in BotWorkspaceView without touching existing menu items', async () => {
     const src = await readSource('packages/web-ui/src/components/BotWorkspaceView.vue')
@@ -618,5 +703,24 @@ describe('@ 提及解析', () => {
     expect(filterMentionCandidates('测试', members).map(m => m.memberId)).toEqual(['m-qa', 'm-qa2'])
     expect(filterMentionCandidates('qa', members).map(m => m.memberId)).toEqual(['m-qa2'])
     expect(filterMentionCandidates('', members)).toHaveLength(3)
+  })
+})
+
+describe('group member node color styling', () => {
+  it('resolves preset and hex node colors for member labels', async () => {
+    const { botTextColorStyle, hexToRgba } = await import('../src/utils/botCatalog.js')
+    expect(botTextColorStyle('deepseek').color).toBe('#4D6BFE')
+    expect(botTextColorStyle('#FF6B1A').color).toBe('#FF6B1A')
+    expect(botTextColorStyle(undefined).color).toBe('var(--color-studio-accent)')
+    expect(hexToRgba('#4D6BFE', 0.12)).toBe('rgba(77, 107, 254, 0.12)')
+  })
+
+  it('binds node appearance colors to member names across group chat surfaces', async () => {
+    const src = await readSource('packages/web-ui/src/components/GroupChatView.vue')
+    expect(src).toContain('store.nodeAppearance(member.serverId).botColor')
+    expect(src).toContain(':style="message.authorKind === \'host\' ? undefined : memberTintStyle(message.memberId, message.authorLabel)"')
+    expect(src).toContain(':style="memberNameStyle(call.memberId, call.memberLabel)"')
+    expect(src).toContain(':style="memberNameStyle(member.memberId, member.label)"')
+    expect(src).toContain(':style="memberNameStyle(m.memberId, m.label)"')
   })
 })

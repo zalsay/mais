@@ -119,11 +119,17 @@ export function useGroupChat(baseUrl: Readonly<Ref<string>>) {
     }, 300)
   }
 
+  function isStaleMemberMeta(next: GroupInfo): boolean {
+    return group.value?.groupId === next.groupId && next.memberVersion < group.value.memberVersion
+  }
+
   function applyGroupMeta(next: GroupInfo, nextMembers?: readonly GroupMember[]): void {
-    group.value = next
-    if (nextMembers) members.value = [...nextMembers]
+    if (!isStaleMemberMeta(next)) {
+      group.value = next
+      if (nextMembers) members.value = [...nextMembers]
+    }
     const existing = groups.value.find(item => item.groupId === next.groupId)
-    if (existing) {
+    if (existing && !isStaleMemberMeta(next)) {
       groups.value = sortGroupList(groups.value.map(item => item.groupId === next.groupId
         ? { ...next, members: nextMembers ?? item.members, activeRound: item.activeRound }
         : item))
@@ -158,6 +164,14 @@ export function useGroupChat(baseUrl: Readonly<Ref<string>>) {
       nextBeforeSeq.value = snap.nextBeforeSeq
     }
     lastEventId.value = Math.max(lastEventId.value, snap.lastEventId)
+  }
+
+  async function refreshActiveGroupSnapshot(): Promise<void> {
+    const gid = activeGroupId.value
+    if (!gid) return
+    const snap = await fetchGroupSnapshot(baseUrl.value, gid)
+    if (activeGroupId.value !== gid) return
+    mergeSnapshot(snap)
   }
 
   function runStream(groupId: string, epoch: number): void {
@@ -236,8 +250,10 @@ export function useGroupChat(baseUrl: Readonly<Ref<string>>) {
     try {
       const snap = await fetchGroupSnapshot(baseUrl.value, groupId, ctrl.signal)
       if (ctrl.signal.aborted || epoch !== openEpoch || activeGroupId.value !== groupId) return
-      group.value = snap.group
-      members.value = [...snap.members]
+      if (!isStaleMemberMeta(snap.group)) {
+        group.value = snap.group
+        members.value = [...snap.members]
+      }
       rounds.value = upsertGroupRounds([], snap.rounds)
       calls.value = upsertGroupCalls([], snap.calls)
       messages.value = mergeGroupMessages([], snap.messages)
@@ -319,9 +335,13 @@ export function useGroupChat(baseUrl: Readonly<Ref<string>>) {
     if (!gid) return
     const result = await removeGroupMemberRequest(baseUrl.value, gid, memberId)
     if (activeGroupId.value !== gid) return
-    members.value = [...result.members]
+    const nextMembers = result.members.filter(m => m.memberId !== memberId && m.active)
+    members.value = nextMembers
     calls.value = upsertGroupCalls(calls.value, result.calls)
-    void refreshGroups()
+    groups.value = sortGroupList(groups.value.map(item => item.groupId === gid
+      ? { ...item, members: nextMembers }
+      : item))
+    await Promise.allSettled([refreshGroups(), refreshActiveGroupSnapshot()])
   }
 
   async function syncLatestMessages(groupId: string): Promise<void> {
@@ -454,6 +474,7 @@ export function useGroupChat(baseUrl: Readonly<Ref<string>>) {
     togglePin,
     addMembers,
     removeMember,
+    refreshActiveGroupSnapshot,
     sendMessage,
     withdrawRound: (roundId: string) => roundAction(roundId, 'withdraw'),
     endRound: (roundId: string) => roundAction(roundId, 'end'),
