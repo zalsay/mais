@@ -11,6 +11,7 @@ import AddNodePanel from './AddNodePanel.vue'
 import ExternalApiKeyPanel from './ExternalApiKeyPanel.vue'
 import HubSettingsPanel from './HubSettingsPanel.vue'
 import MaisBotModelSettings from './MaisBotModelSettings.vue'
+import MaisSpeechSettings from './MaisSpeechSettings.vue'
 import ServerManagePanel from './ServerManagePanel.vue'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
 
@@ -35,7 +36,7 @@ const emit = defineEmits<{
 const store = useHubStore()
 const { settings, resetTypography, resetEditingTheme, resetAllAppearance } = useAppearanceSettings()
 
-type CenterSection = 'appearance' | 'mais-bot' | 'servers' | 'add-node' | 'connection' | 'external-api' | 'security' | 'users'
+type CenterSection = 'appearance' | 'mais-bot' | 'speech' | 'servers' | 'add-node' | 'connection' | 'external-api' | 'security' | 'users'
 const activeSection = ref<CenterSection>('appearance')
 const localMobileSubOpen = ref(false)
 const mobileDetailOpen = computed({
@@ -78,7 +79,12 @@ const navItems = computed(() => {
     { id: 'add-node', label: '接入服务器', icon: 'dns' },
     { id: 'connection', label: '连接设置', icon: 'tune' },
   ]
-  if (store.currentUser) items.splice(1, 0, { id: 'mais-bot', label: 'Mais Bot 模型', icon: 'smart_toy' })
+  if (store.currentUser) {
+    items.splice(1, 0,
+      { id: 'mais-bot', label: 'Mais Bot 模型', icon: 'smart_toy' },
+      { id: 'speech', label: '语音模型 (ASR/TTS)', icon: 'record_voice_over' },
+    )
+  }
   if (store.currentUser) {
     items.push({ id: 'external-api', label: '外部 API Key', icon: 'key' })
   }
@@ -632,6 +638,7 @@ async function handleLogout(): Promise<void> {
         </div>
 
         <MaisBotModelSettings v-else-if="activeSection === 'mais-bot'" />
+        <MaisSpeechSettings v-else-if="activeSection === 'speech'" />
 
         <!-- Server Management Section -->
         <ServerManagePanel

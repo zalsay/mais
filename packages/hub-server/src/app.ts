@@ -40,6 +40,7 @@ import {
   parseAttachmentQuery,
 } from './media.js'
 import { registerNativeChatRoutes } from './native-chat.js'
+import { registerSpeechRoutes } from './speech.js'
 import { createNativeWebAccess, nativeWebOwner } from './native-web-access.js'
 import type { AcpNodeConnection } from './node-connection.js'
 import { NodeRegistry } from './node-registry.js'
@@ -416,6 +417,11 @@ export async function buildHubApp(
 
   registerNativeChatRoutes(app, nativeWebIdentity, owner => nativeWeb?.runtime(owner), (owner, taskId) =>
     coordinator?.allows('taskBoard') ? coordination?.journal?.task(owner, taskId) : undefined)
+
+  registerSpeechRoutes(app, {
+    config,
+    authorize: (request, reply) => authenticateWebCaller(request, reply, config, userStore, sessionManager).ok,
+  })
 
   app.get('/_mais_internal/native-web', async (request, reply) => {
     void reply.header('cache-control', 'no-store')
@@ -1532,7 +1538,8 @@ export async function buildHubApp(
 
   // Optional static Vue 3 Web UI serving
   if (staticRoot) {
-    const indexHtml = readFileSync(join(staticRoot, 'index.html'))
+    const indexHtmlPath = join(staticRoot, 'index.html')
+    let lastGoodIndexHtml = readFileSync(indexHtmlPath)
     const mimeMap: Record<string, string> = {
       '.html': 'text/html; charset=utf-8',
       '.js': 'application/javascript; charset=utf-8',
@@ -1540,6 +1547,9 @@ export async function buildHubApp(
       '.svg': 'image/svg+xml',
       '.png': 'image/png',
       '.json': 'application/json; charset=utf-8',
+      '.webmanifest': 'application/manifest+json; charset=utf-8',
+      '.ico': 'image/x-icon',
+      '.woff2': 'font/woff2',
       '.tgz': 'application/gzip',
       '.md': 'text/markdown; charset=utf-8',
     }
@@ -1553,7 +1563,15 @@ export async function buildHubApp(
         const mime = mimeMap[extname(candidate)] ?? 'application/octet-stream'
         return reply.type(mime).send(readFileSync(candidate))
       }
-      return reply.type('text/html; charset=utf-8').send(indexHtml)
+      if (urlPath && (urlPath.startsWith('assets/') || extname(urlPath) !== '')) {
+        return reply.code(404).send({ error: 'not_found' })
+      }
+      try {
+        lastGoodIndexHtml = readFileSync(indexHtmlPath)
+      } catch {
+        // Serve last known good shell if a concurrent build is mid-write.
+      }
+      return reply.header('cache-control', 'no-cache').type('text/html; charset=utf-8').send(lastGoodIndexHtml)
     })
   }
 

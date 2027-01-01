@@ -433,7 +433,7 @@ function submitEditUserMessage(): void {
   const mainDisabled = nativeMainChat.value ? !store.nativeChat.canSubmit : !legacyMainChat.value || store.coordinatorBusy || store.maisBotModelSaving
   if (mainDisabled) return
   cancelEditUserMessage()
-  if (nativeMainChat.value) void store.sendNativeMainMessage(val)
+  if (nativeMainChat.value) void store.sendNativeMainMessage(val, 'steer')
   else void store.sendCoordinatorDispatch(val)
 }
 
@@ -452,7 +452,7 @@ function submitDispatch(): void {
   if (submitDisabled.value) return
   if (nativeMainChat.value) {
     inputText.value = ''
-    void store.sendNativeMainMessage(val, 'queue')
+    void store.sendNativeMainMessage(val, 'steer')
     void nextTick(scrollThreadToBottom)
     return
   }
@@ -616,6 +616,13 @@ defineExpose({
               :title="msg.steerError"
               class="material-symbols-outlined shrink-0 text-[20px] text-rose-500"
             >error</span>
+            <span
+              v-if="msg.steerPending && !msg.steerError"
+              role="img"
+              aria-label="正在插队等待响应"
+              title="正在插队等待响应"
+              class="material-symbols-outlined shrink-0 text-[20px] text-studio-accent motion-safe:animate-spin"
+            >progress_activity</span>
             <div class="coord-user-bubble w-full rounded-xl px-3.5 py-2.5 text-sm whitespace-pre-wrap">
               <span
                 v-for="mention in msg.mentions ?? []"

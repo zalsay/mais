@@ -97,6 +97,12 @@ export interface GroupChatConfig {
   readonly pollIntervalMs?: number
 }
 
+export interface MagpieConfig {
+  readonly baseUrl?: string
+  readonly apiKey?: string
+  readonly apiKeyEnv?: string
+}
+
 export interface HubServerConfig {
   readonly host: string
   readonly port: number
@@ -134,6 +140,8 @@ export interface HubServerConfig {
   /** Optional YAML file for external group-chat API keys (`msk_...`). Defaults beside usersFile. */
   readonly externalApiKeysFile?: string
   readonly webhookConnectors: readonly MaisWebhookConnectorConfig[]
+  readonly magpie?: MagpieConfig
+  readonly speechSettingsFile?: string
 }
 
 export interface RawHubConfigFile {
@@ -165,6 +173,8 @@ export interface RawHubConfigFile {
   apiKeyCopyKeyFile?: string
   externalApiKeysFile?: string
   webhookConnectors?: MaisWebhookConnectorConfig[]
+  magpie?: MagpieConfig
+  speechSettingsFile?: string
 }
 
 export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
@@ -229,6 +239,17 @@ export function resolveHubConfig(raw: RawHubConfigFile = {}): HubServerConfig {
     apiKeyCopyKeyFile: raw.apiKeyCopyKeyFile?.trim() || undefined,
     externalApiKeysFile: raw.externalApiKeysFile?.trim() || undefined,
     webhookConnectors: raw.webhookConnectors ?? [],
+    ...(raw.magpie
+      ? {
+          magpie: {
+            ...(raw.magpie.baseUrl?.trim() ? { baseUrl: raw.magpie.baseUrl.trim().replace(/\/+$/, '') } : {}),
+            ...(raw.magpie.apiKey?.trim() ? { apiKey: raw.magpie.apiKey.trim() } : {}),
+            ...(raw.magpie.apiKeyEnv?.trim() ? { apiKeyEnv: raw.magpie.apiKeyEnv.trim() } : {}),
+          },
+        }
+      : {}),
+    speechSettingsFile: raw.speechSettingsFile?.trim()
+      || (usersFile ? join(dirname(usersFile), 'speech-settings.json') : undefined),
   }
 }
 
@@ -252,6 +273,12 @@ export function loadHubConfigFromEnv(configPath?: string): HubServerConfig {
     authSessionsFile: process.env['DSH_HUB_AUTH_SESSIONS_FILE'] ?? fileRaw.authSessionsFile,
     apiKeysFile: process.env['DSH_HUB_API_KEYS_FILE'] ?? fileRaw.apiKeysFile ?? './data/api-keys.yaml',
     externalApiKeysFile: process.env['DSH_HUB_EXTERNAL_API_KEYS_FILE'] ?? fileRaw.externalApiKeysFile,
+    speechSettingsFile: process.env['DSH_HUB_SPEECH_SETTINGS_FILE'] ?? fileRaw.speechSettingsFile,
+    magpie: {
+      ...fileRaw.magpie,
+      ...(process.env['MAIS_MAGPIE_BASE_URL'] ? { baseUrl: process.env['MAIS_MAGPIE_BASE_URL'] } : {}),
+      ...(process.env['MAIS_MAGPIE_API_KEY'] ? { apiKey: process.env['MAIS_MAGPIE_API_KEY'] } : {}),
+    },
     webDistDir: process.env['DSH_HUB_WEB_DIST'] ?? fileRaw.webDistDir,
     webTokens: [
       ...(fileRaw.webTokens ?? []),

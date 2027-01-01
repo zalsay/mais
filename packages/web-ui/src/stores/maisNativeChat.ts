@@ -17,6 +17,7 @@ interface SteerBubble {
   text: string
   time: number
   baselineSeq: number
+  attachments?: NativeMessage['attachments']
   steerError?: string
 }
 
@@ -34,7 +35,7 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   const steerBubbles = ref<SteerBubble[]>([])
   const transient = ref<NativeMessage | null>(null)
   const messages = computed<Array<NativeMessage & { steerError?: string }>>(() => {
-    const steerItems = steerBubbles.value.map(b => ({
+    const steerItems: Array<NativeMessage & { steerError?: string }> = steerBubbles.value.map(b => ({
       id: b.id,
       seq: 0,
       role: 'user' as const,
@@ -42,8 +43,29 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       time: b.time,
       isSteer: true,
       ...(b.requestId ? { requestId: b.requestId } : {}),
-      ...(b.steerError ? { steerError: b.steerError } : {}),
+      ...(b.attachments ? { attachments: b.attachments } : {}),
+      ...(b.steerError ? { steerError: b.steerError } : { steerPending: true }),
     }))
+    const activeSteer = steerBubbles.value.filter(b => !b.steerError)
+    for (const item of serverQueue.value) {
+      if (item.placement !== 'steering') continue
+      const covered = activeSteer.some(b =>
+        b.itemId === item.id
+        || (item.rpcId && b.requestId === item.rpcId)
+        || b.text.trim() === item.text.trim(),
+      )
+      if (covered) continue
+      steerItems.push({
+        id: `steer-queue-${item.id}`,
+        seq: 0,
+        role: 'user',
+        text: item.text,
+        time: Date.now(),
+        isSteer: true,
+        ...(item.rpcId ? { requestId: item.rpcId } : {}),
+        steerPending: true,
+      })
+    }
     const base = [...durable.value, ...pendingMessages.value, ...steerItems]
     return transient.value
       ? [...base, { ...transient.value, id: `transient:${transient.value.id}` }]
@@ -67,11 +89,11 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
   const serverQueue = ref<QueuedMessageItem[]>([])
   const pendingQueue = ref<Array<QueuedMessageItem & { requestId: string }>>([])
   const queue = computed<QueuedMessageItem[]>(() => {
-    let base = serverQueue.value
+    let base = serverQueue.value.filter(item => item.placement !== 'steering')
     if (pendingQueue.value.length > 0) {
       const admittedRpcIds = new Set(serverQueue.value.map(item => item.rpcId).filter((id): id is string => Boolean(id)))
-      const unmatched = pendingQueue.value.filter(item => !admittedRpcIds.has(item.requestId))
-      if (unmatched.length > 0) base = [...serverQueue.value, ...unmatched]
+      const unmatched = pendingQueue.value.filter(item => item.placement !== 'steering' && !admittedRpcIds.has(item.requestId))
+      if (unmatched.length > 0) base = [...base, ...unmatched]
     }
     const active = steerBubbles.value.filter(b => !b.steerError)
     if (active.length === 0) return base
@@ -383,6 +405,10 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
       if (action === 'prompt' && body.requestId) {
         pendingQueue.value = pendingQueue.value.filter(item => item.requestId !== body.requestId)
         pendingMessages.value = pendingMessages.value.filter(item => item.requestId !== body.requestId)
+        if (body.mode === 'steer' && !durable.value.some(message => message.role === 'user' && message.requestId === body.requestId)) {
+          const detail = error instanceof Error ? error.message : String(error)
+          steerBubbles.value = steerBubbles.value.map(b => b.requestId === body.requestId ? { ...b, steerError: detail } : b)
+        }
       }
       if (!isValid(url) || !isActive() || recordUnauthorized(error)) return
       if (action === 'prompt' && !durable.value.some(message => message.role === 'user' && message.requestId === body.requestId)) {
@@ -413,16 +439,41 @@ export function useMaisNativeChat(endpoint: Readonly<Ref<string | undefined>>, i
     const trimmed = text.trim()
     if (!trimmed && attachments.length === 0) return
     if (running.value) {
-      pendingQueue.value = [
-        ...pendingQueue.value.filter(item => item.requestId !== requestId),
-        {
-          id: `pending:${requestId}`,
-          requestId,
-          placement: mode === 'steer' ? 'steering' : 'queued',
-          text: trimmed,
-          pending: true,
-        },
-      ]
+      if (mode === 'steer') {
+        const baselineSeq = durable.value.reduce((max, message) => Math.max(max, message.seq), 0)
+        const mappedAttachments = attachments.length
+          ? attachments.map(att => ({
+              kind: att.kind,
+              name: att.name,
+              mimeType: att.mimeType,
+              size: att.size,
+              ...(att.kind === 'image' ? { previewUrl: `data:${att.mimeType};base64,${att.dataBase64}` } : {}),
+            }))
+          : undefined
+        steerBubbles.value = [
+          ...steerBubbles.value.filter(b => b.requestId !== requestId),
+          {
+            id: `optimistic-user-steer-${requestId}`,
+            itemId: requestId,
+            requestId,
+            text: trimmed,
+            time: Date.now(),
+            baselineSeq,
+            ...(mappedAttachments ? { attachments: mappedAttachments } : {}),
+          },
+        ]
+      } else {
+        pendingQueue.value = [
+          ...pendingQueue.value.filter(item => item.requestId !== requestId),
+          {
+            id: `pending:${requestId}`,
+            requestId,
+            placement: 'queued',
+            text: trimmed,
+            pending: true,
+          },
+        ]
+      }
     } else {
       const baselineSeq = durable.value.reduce((max, message) => Math.max(max, message.seq), 0)
       pendingMessages.value = [

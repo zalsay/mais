@@ -760,6 +760,7 @@ export const useHubStore = defineStore('hub', () => {
           ...(message.attachments?.length ? { attachments: [...message.attachments] } : {}),
           ...(message.isSteer ? { isSteer: true } : {}),
           ...(message.steerError ? { steerError: message.steerError } : {}),
+          ...(message.steerPending ? { steerPending: true } : {}),
         })),
         ...coordinatorRemoteMessages.value].sort((a, b) => a.time - b.time)
     : legacyMainMessages.value)
@@ -1396,8 +1397,50 @@ export const useHubStore = defineStore('hub', () => {
 
   function syncVisibleQueue(k: string, incoming: QueuedMessageItem[]): QueuedMessageItem[] {
     const ids = steeringQueueIds.get(k)
-    if (!ids || ids.size === 0) return incoming
-    return incoming.filter(item => !ids.has(item.id))
+    return incoming.filter(item => item.placement !== 'steering' && !(ids && ids.has(item.id)))
+  }
+
+  function projectSteerQueueState(
+    k: string,
+    incoming: QueuedMessageItem[],
+    currentMessages: ChatTimelineNode[],
+  ): { queue: QueuedMessageItem[]; messages: ChatTimelineNode[] } {
+    const queue = syncVisibleQueue(k, incoming)
+    const steerItems = incoming.filter(item => item.placement === 'steering')
+    const steerIds = new Set(steerItems.map(item => item.id))
+    const steeringIds = steeringQueueIds.get(k)
+    const steerTexts = new Set(steerItems.map(item => item.text.trim()))
+    const messages = currentMessages.filter((m) => {
+      if (!m.steerPending || m.steerError || !m.id.startsWith('optimistic-user-steer-')) return true
+      const suffix = m.id.slice('optimistic-user-steer-'.length)
+      if (steerIds.has(suffix) || steeringIds?.has(suffix)) return true
+      return steerTexts.has(m.text.trim())
+    })
+    const renames = new Map<string, string>()
+    for (const item of steerItems) {
+      const bubbleId = `optimistic-user-steer-${item.id}`
+      if (messages.some(m => m.id === bubbleId)) continue
+      const matchIdx = messages.findIndex(m => m.steerPending && !m.steerError && m.id.startsWith('optimistic-user-steer-') && m.text.trim() === item.text.trim())
+      if (matchIdx >= 0) {
+        const oldId = messages[matchIdx]!.id
+        messages[matchIdx] = { ...messages[matchIdx]!, id: bubbleId }
+        renames.set(oldId.slice('optimistic-user-steer-'.length), item.id)
+      } else {
+        messages.push({ id: bubbleId, seq: 0, role: 'user', time: Date.now(), text: item.text, isSteer: true, steerPending: true })
+      }
+    }
+    if (renames.size > 0) {
+      let ids = steeringQueueIds.get(k)
+      if (!ids) {
+        ids = new Set<string>()
+        steeringQueueIds.set(k, ids)
+      }
+      for (const [from, to] of renames) {
+        ids.delete(from)
+        ids.add(to)
+      }
+    }
+    return { queue, messages }
   }
 
   function upsertSessionFromSummary(s: HubSessionSummary): HubSessionView {
@@ -1440,7 +1483,7 @@ export const useHubStore = defineStore('hub', () => {
       goal: projGoal !== undefined ? projGoal : (existing?.goal ?? null),
       jobs: existing?.jobs ?? [],
       todos: projTodos ?? existing?.todos ?? [],
-      messages: existing?.messages ?? [],
+      messages: projQueue ? projectSteerQueueState(k, projQueue, existing?.messages ?? []).messages : (existing?.messages ?? []),
       hasMoreHistory: existing?.hasMoreHistory ?? false,
       historyLoaded: existing?.historyLoaded ?? false,
     }
@@ -1762,7 +1805,8 @@ export const useHubStore = defineStore('hub', () => {
             placement: i.placement,
             text: extractTextFromBlocks(i.message?.content),
           }))
-        sessionsMap.value.set(k, { ...cur, queue: syncVisibleQueue(k, queue) })
+        const qs = projectSteerQueueState(k, queue, cur.messages)
+        sessionsMap.value.set(k, { ...cur, queue: qs.queue, messages: qs.messages })
       } else if (f['type'] === 'session/jobs') {
         const jobs = (f['jobs'] as BackgroundJobItem[]) ?? []
         sessionsMap.value.set(k, { ...cur, jobs })
@@ -1770,7 +1814,8 @@ export const useHubStore = defineStore('hub', () => {
         if (f['key'] === 'title' && typeof f['value'] === 'string') {
           sessionsMap.value.set(k, { ...cur, title: f['value'] })
         } else if (f['key'] === 'inbox') {
-          sessionsMap.value.set(k, { ...cur, queue: syncVisibleQueue(k, projectInboxQueue(f['value'])) })
+          const qs = projectSteerQueueState(k, projectInboxQueue(f['value']), cur.messages)
+          sessionsMap.value.set(k, { ...cur, queue: qs.queue, messages: qs.messages })
         } else if (f['key'] === 'goal') {
           const nextGoal = parseNativeGoal(f['value'])
           if (nextGoal !== undefined) sessionsMap.value.set(k, { ...cur, goal: nextGoal })
@@ -1801,13 +1846,14 @@ export const useHubStore = defineStore('hub', () => {
         const changes = Array.isArray(f['changes']) ? f['changes'] as Array<{ key?: unknown; value?: unknown; val?: unknown }> : []
         let next = cur
         let changed = false
+        let inboxQueue: QueuedMessageItem[] | undefined
         for (const change of changes) {
           const val = change?.value ?? change?.val
           if (change?.key === 'title' && typeof val === 'string') {
             next = { ...next, title: val }
             changed = true
           } else if (change?.key === 'inbox') {
-            next = { ...next, queue: syncVisibleQueue(k, projectInboxQueue(val)) }
+            inboxQueue = projectInboxQueue(val)
             changed = true
           } else if (change?.key === 'goal') {
             const nextGoal = parseNativeGoal(val)
@@ -1840,6 +1886,10 @@ export const useHubStore = defineStore('hub', () => {
               changed = true
             }
           }
+        }
+        if (inboxQueue) {
+          const qs = projectSteerQueueState(k, inboxQueue, next.messages)
+          next = { ...next, queue: qs.queue, messages: qs.messages }
         }
         if (changed) sessionsMap.value.set(k, next)
       } else if (f['type'] === 'session/event') {
@@ -2637,11 +2687,14 @@ export const useHubStore = defineStore('hub', () => {
     }
 
     let optimisticId: string | undefined
-    if (!cur.running) {
-      optimisticId = `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const isRunningSteer = cur.running && mode === 'steer'
+    if (!cur.running || isRunningSteer) {
+      optimisticId = isRunningSteer
+        ? `optimistic-user-steer-pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        : `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
       const latestBefore = sessionsMap.value.get(cur.key) ?? cur
       const baseMessages = [...latestBefore.messages]
-      finalizeOpenAssistants(baseMessages)
+      if (!isRunningSteer) finalizeOpenAssistants(baseMessages)
       const optimisticAttachments = attachments.length > 0
         ? attachments.map(att => ({
             kind: att.kind,
@@ -2653,6 +2706,14 @@ export const useHubStore = defineStore('hub', () => {
               : undefined,
           }))
         : undefined
+      if (isRunningSteer) {
+        let ids = steeringQueueIds.get(cur.key)
+        if (!ids) {
+          ids = new Set<string>()
+          steeringQueueIds.set(cur.key, ids)
+        }
+        ids.add(optimisticId.slice('optimistic-user-steer-'.length))
+      }
       sessionsMap.value.set(cur.key, {
         ...latestBefore,
         blank: false,
@@ -2667,6 +2728,7 @@ export const useHubStore = defineStore('hub', () => {
             text: trimmed,
             attachments: optimisticAttachments,
             isSteer: mode === 'steer' ? true : undefined,
+            ...(isRunningSteer ? { steerPending: true } : {}),
           },
         ],
       })
@@ -2680,6 +2742,9 @@ export const useHubStore = defineStore('hub', () => {
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       })
     } catch (error) {
+      if (isRunningSteer && optimisticId) {
+        steeringQueueIds.get(cur.key)?.delete(optimisticId.slice('optimistic-user-steer-'.length))
+      }
       const latest = sessionsMap.value.get(cur.key)
       const msg = error instanceof Error ? error.message : String(error)
       if (latest) {
@@ -2744,7 +2809,7 @@ export const useHubStore = defineStore('hub', () => {
       queue: latest.queue.filter(item => item.id !== itemId),
       messages: [
         ...latest.messages.filter(m => m.id !== optimisticId),
-        { id: optimisticId, seq: 0, role: 'user', time: Date.now(), text: target.text, isSteer: true },
+        { id: optimisticId, seq: 0, role: 'user', time: Date.now(), text: target.text, isSteer: true, steerPending: true },
       ],
     })
     try {
@@ -2765,7 +2830,7 @@ export const useHubStore = defineStore('hub', () => {
       sessionsMap.value.set(k, {
         ...after,
         queue: restoredQueue,
-        messages: after.messages.map(m => m.id === optimisticId ? { ...m, steerError: msg } : m),
+        messages: after.messages.map(m => m.id === optimisticId ? { ...m, steerError: msg, steerPending: false } : m),
       })
     }
   }

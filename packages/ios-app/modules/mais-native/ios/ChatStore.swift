@@ -516,7 +516,7 @@ final class ChatStore: ObservableObject {
       case .bot:
         if attachments.isEmpty {
           let _: HubReceipt = try await client.json("mais-bot/chat/prompt", body: [
-            "requestId": id, "text": text, "mode": "queue"
+            "requestId": id, "text": text, "mode": "steer"
           ])
         } else {
           try await client.sendNativeAttachments(requestId: id, content: content)

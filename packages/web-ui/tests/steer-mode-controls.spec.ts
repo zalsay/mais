@@ -40,10 +40,18 @@ describe('steer and text sending guards removed, steer badge is an icon', () => 
     expect(scv).not.toContain('session.value.running ? (overrideMode ?? sendMode.value)')
     expect(scv).not.toContain("session.value.running ? sendMode.value")
     expect(scv).not.toContain("sendMode.value = 'queue'")
+  })
 
+  it('uses steer as the default send mode for main Bot composers', async () => {
     const bvw = await readSource('packages/web-ui/src/components/BotWorkspaceView.vue')
     expect(bvw).not.toContain('isCurrentRunning.value && (event.metaKey || event.ctrlKey)')
-    expect(bvw).toContain("const mode = event.metaKey || event.ctrlKey ? 'steer' : 'queue'")
+    expect(bvw).toContain("const effectiveMode = mode ?? (selectedBotKey.value === 'main' ? 'steer' : 'queue')")
+    expect(bvw).toContain("? (event.metaKey || event.ctrlKey ? 'queue' : 'steer')")
+    expect(bvw).toContain('输入消息，默认插话发送（⌘/Ctrl+Enter 排队发送）…')
+
+    const lcp = await readSource('packages/web-ui/src/components/LeftCoordinatorPanel.vue')
+    expect(lcp).not.toContain("store.sendNativeMainMessage(val, 'queue')")
+    expect(lcp).toContain("store.sendNativeMainMessage(val, 'steer')")
   })
 
   it('marks native optimistic steer bubbles with isSteer and never drops concurrent text prompts', async () => {

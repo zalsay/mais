@@ -275,7 +275,7 @@ struct HubClient {
     let request = try request(path + "api/" + method, body: [
       "type": "client-request", "rpcId": requestId, "method": method,
       "payload": ["args": ["request": [
-        "sessionId": session.sessionId, "requestId": requestId, "mode": "queue", "content": content
+        "sessionId": session.sessionId, "requestId": requestId, "mode": "steer", "content": content
       ]]]
     ], atOrigin: true)
     let (data, response) = try await Self.network.data(for: request)

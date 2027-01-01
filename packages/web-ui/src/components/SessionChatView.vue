@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useHubStore } from '../stores/hubStore.js'
 import type { HubSessionView, SessionStatusCategory, ToolCallEntry } from '../types.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
+import { loadDraftCache, saveDraftCache } from '../utils/draftCache.js'
 import type { MarkdownImageContext } from '../utils/mediaUrl.js'
 import { nodeAvatarBoxStyle, serverThemeStyle } from '../utils/botCatalog.js'
 import BotIcon from './BotIcon.vue'
@@ -12,6 +13,7 @@ import ImageLightbox from './ImageLightbox.vue'
 import MaisGoalBar from './MaisGoalBar.vue'
 import MaisInteractionCards from './MaisInteractionCards.vue'
 import StatusDot from './StatusDot.vue'
+import MessageTtsButton from './MessageTtsButton.vue'
 
 const store = useHubStore()
 const session = computed<HubSessionView>(() => store.activeSession!)
@@ -36,7 +38,11 @@ const scrollContainerEl = ref<HTMLElement | null>(null)
 const switcherButton = ref<HTMLButtonElement | null>(null)
 const closeSwitcherButton = ref<HTMLButtonElement | null>(null)
 const mobileActionSheetOpen = ref(false)
-const promptText = ref('')
+function sessionDraftScope(key?: string): string {
+  return `session:${store.currentUser?.username ?? 'anon'}:${key || session.value?.key || ''}`
+}
+
+const promptText = ref(loadDraftCache(sessionDraftScope()))
 const sendMode = ref<'queue' | 'steer'>('queue')
 const editingTitle = ref(false)
 const titleDraft = ref('')
@@ -160,7 +166,9 @@ async function toggleActiveSessionMaisBot(): Promise<void> {
 
 watch(
   () => session.value?.key,
-  () => {
+  (nextKey, prevKey) => {
+    if (prevKey && prevKey !== nextKey) saveDraftCache(sessionDraftScope(prevKey), promptText.value)
+    if (nextKey !== prevKey) promptText.value = nextKey ? loadDraftCache(sessionDraftScope(nextKey)) : ''
     membershipRequest?.abort()
     membershipRequest = undefined
     membershipPending.value = false
@@ -173,6 +181,11 @@ watch(
     copiedMessageKey.value = ''
   },
 )
+
+watch(promptText, (text) => {
+  const key = session.value?.key
+  if (key) saveDraftCache(sessionDraftScope(key), text)
+})
 
 onBeforeUnmount(() => {
   membershipRequest?.abort()
@@ -821,6 +834,13 @@ watch(() => session.value?.queue.map(item => item.id), (ids) => {
                   :title="m.steerError"
                   class="material-symbols-outlined shrink-0 text-[20px] text-rose-500"
                 >error</span>
+                <span
+                  v-if="m.steerPending && !m.steerError"
+                  role="img"
+                  aria-label="正在插队等待响应"
+                  title="正在插队等待响应"
+                  class="material-symbols-outlined shrink-0 text-[20px] text-studio-accent motion-safe:animate-spin"
+                >progress_activity</span>
                 <div class="bg-studio-accent text-studio-on-accent font-medium rounded-2xl rounded-tr-sm px-4 py-2.5 text-sm leading-relaxed flex min-w-0 flex-col gap-2">
                   <ChatImageGallery
                     v-if="m.attachments?.some(a => a.kind === 'image')"
@@ -993,6 +1013,12 @@ watch(() => session.value?.queue.map(item => item.id), (ids) => {
                     {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
                   </span>
                 </button>
+                <MessageTtsButton
+                  v-if="m.text.trim() && !m.isStreaming"
+                  :message-key="`session-tts:${m.id}`"
+                  :text="m.text"
+                  class="text-studio-muted"
+                />
               </div>
             </div>
           </template>

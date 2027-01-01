@@ -8,6 +8,7 @@ import { botAccentStyle, botStatusDotStyle, botTextColorStyle, effectiveBotColor
 import { buildBotDisplayMessages, buildJoinedBotsList, formatCoordinatorThinkingLabel, formatRecentMessageTime, isJoinedBotHistoryLoading, isJoinedBotsListLoading, resolveMentionAppearance, resolveMentionMarkdownImageContext, type JoinedBotItem } from '../utils/botWorkspace.js'
 import { createMobilePaneSwipeHandlers } from '../utils/mobileSwipe.js'
 import { handleMarkdownClick, renderSafeMarkdown } from '../utils/markdown.js'
+import { loadDraftCache, saveDraftCache } from '../utils/draftCache.js'
 import type { MarkdownImageContext } from '../utils/mediaUrl.js'
 import BotIcon from './BotIcon.vue'
 import ChatImageGallery from './ChatImageGallery.vue'
@@ -27,6 +28,10 @@ import { useResizableSidebar } from '../utils/resizableSidebar.js'
 import GroupCreateModal from './GroupCreateModal.vue'
 import GroupChatView from './GroupChatView.vue'
 import { maisGroupsEndpoint } from '../api/groupChat.js'
+import { transcribeAudio } from '../api/speech.js'
+import { VoicePcmRecorder } from '../utils/speechAudio.js'
+import { stopTtsPlayback } from '../utils/ttsPlayback.js'
+import MessageTtsButton from './MessageTtsButton.vue'
 
 const props = withDefaults(defineProps<{
   desktopRosterOpen?: boolean
@@ -195,7 +200,12 @@ watch(() => props.mobileDetailsOpen, (open) => {
 })
 const searchOpen = ref(false)
 const searchQuery = ref('')
-const draftText = ref('')
+function botDraftScope(key: string): string {
+  return `bot:${store.currentUser?.username ?? 'anon'}:${key || 'main'}`
+}
+
+let draftBotKey = selectedBotKey.value
+const draftText = ref(loadDraftCache(botDraftScope(draftBotKey)))
 const isMultiline = ref(false)
 const composerEl = ref<HTMLTextAreaElement | null>(null)
 const scrollContainerEl = ref<HTMLElement | null>(null)
@@ -231,6 +241,93 @@ const copiedMessageKey = ref('')
 const editingUserMessageId = ref<string | null>(null)
 const editingUserText = ref('')
 let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+
+const voiceState = ref<'idle' | 'starting' | 'recording' | 'transcribing'>('idle')
+const voiceError = ref('')
+let voiceRecorder: VoicePcmRecorder | null = null
+let voiceRun = 0
+
+const voiceButtonIcon = computed(() => {
+  if (voiceState.value === 'starting' || voiceState.value === 'transcribing') return 'progress_activity'
+  return 'mic'
+})
+
+const voiceButtonLabel = computed(() => {
+  if (voiceState.value === 'recording') return '停止录音并识别'
+  if (voiceState.value === 'starting') return '正在开启麦克风…'
+  if (voiceState.value === 'transcribing') return '正在识别语音…'
+  return '语音输入（调用 Magpie ASR）'
+})
+
+function appendVoiceTranscript(text: string): void {
+  const prev = draftText.value.trimEnd()
+  if (!prev) {
+    draftText.value = text
+    return
+  }
+  const needSpace = /[A-Za-z0-9]$/.test(prev) && /^[A-Za-z0-9]/.test(text)
+  draftText.value = prev + (needSpace ? ' ' : '') + text
+}
+
+async function finishVoiceRecording(): Promise<void> {
+  if (voiceState.value !== 'recording' || !voiceRecorder) return
+  const recorder = voiceRecorder
+  voiceRecorder = null
+  voiceState.value = 'transcribing'
+  const run = ++voiceRun
+  try {
+    const captured = recorder.stop()
+    if (captured.durationMs < 300 || !captured.audioBase64) throw new Error('录音时间太短，请说话后再停止。')
+    const text = (await transcribeAudio(store.hubBaseUrl, store.webToken, {
+      audioBase64: captured.audioBase64,
+      mimeType: captured.mimeType,
+    })).trim()
+    if (run !== voiceRun) return
+    if (!text) voiceError.value = '未识别到清晰语音，请靠近麦克风再试。'
+    else appendVoiceTranscript(text)
+  } catch (error) {
+    if (run === voiceRun) voiceError.value = error instanceof Error ? error.message : '语音识别失败。'
+  } finally {
+    if (run === voiceRun) voiceState.value = 'idle'
+  }
+}
+
+async function toggleVoiceInput(): Promise<void> {
+  voiceError.value = ''
+  if (voiceState.value === 'recording') {
+    await finishVoiceRecording()
+    return
+  }
+  if (voiceState.value !== 'idle') return
+  stopTtsPlayback()
+  const recorder = new VoicePcmRecorder({
+    onAutoStop: () => { void finishVoiceRecording() },
+    onStreamEnd: () => { void finishVoiceRecording() },
+  })
+  voiceRecorder = recorder
+  voiceState.value = 'starting'
+  try {
+    await recorder.start()
+    if (voiceRecorder !== recorder) {
+      recorder.cancel()
+      return
+    }
+    voiceState.value = 'recording'
+  } catch (error) {
+    recorder.cancel()
+    if (voiceRecorder === recorder) voiceRecorder = null
+    voiceState.value = 'idle'
+    voiceError.value = error instanceof Error ? error.message : '无法开启麦克风录音。'
+  }
+}
+
+watch(selectedBotKey, () => {
+  if (voiceState.value === 'idle') return
+  voiceRun += 1
+  voiceRecorder?.cancel()
+  voiceRecorder = null
+  voiceState.value = 'idle'
+})
 
 function copyMessageText(key: string, text: string): void {
   if (!text) return
@@ -464,6 +561,11 @@ const currentGoalBusy = computed(() =>
 const supportsQueueWhileRunning = computed(() =>
   isCurrentRunning.value && (selectedBotKey.value !== 'main' || nativeMainChat.value),
 )
+
+const sendButtonLabel = computed(() => {
+  if (selectedBotKey.value === 'main') return isCurrentRunning.value ? '插话发送' : '发送消息'
+  return supportsQueueWhileRunning.value ? '排队发送' : '发送消息'
+})
 
 const canSendToCurrent = computed(() => {
   if (selectedBotKey.value === 'main') return nativeMainChat.value ? store.nativeChat.canSubmit : legacyMainChat.value && !store.maisBotModelSaving
@@ -812,8 +914,16 @@ function resizeTextarea(): void {
   isMultiline.value = h > 36 || draftText.value.includes('\n')
 }
 
-watch(draftText, () => {
+watch(draftText, (text) => {
+  saveDraftCache(botDraftScope(draftBotKey), text)
   void nextTick(resizeTextarea)
+})
+
+watch(selectedBotKey, (key) => {
+  if (key !== draftBotKey) {
+    draftBotKey = key
+    draftText.value = loadDraftCache(botDraftScope(key))
+  }
 })
 
 function readFileAsBase64(file: File): Promise<string> {
@@ -877,7 +987,7 @@ async function dispatchCurrentBotPrompt(
   outgoingAttachments: PendingAttachment[] = [],
   mode?: 'queue' | 'steer',
 ): Promise<void> {
-  const effectiveMode = mode ?? 'queue'
+  const effectiveMode = mode ?? (selectedBotKey.value === 'main' ? 'steer' : 'queue')
   if (selectedBotKey.value === 'main') {
     if (nativeMainChat.value) await store.sendNativeMainMessage(text, effectiveMode, outgoingAttachments)
     else void store.sendCoordinatorDispatch(text)
@@ -972,13 +1082,15 @@ function handleComposerKeydown(event: KeyboardEvent): void {
   if (isMobileViewport.value) {
     if (event.ctrlKey || event.metaKey) {
       event.preventDefault()
-      void submitMessage()
+      void submitMessage(selectedBotKey.value === 'main' ? 'steer' : undefined)
     }
     return
   }
   if (!event.shiftKey) {
     event.preventDefault()
-    const mode = event.metaKey || event.ctrlKey ? 'steer' : 'queue'
+    const mode: 'queue' | 'steer' = selectedBotKey.value === 'main'
+      ? (event.metaKey || event.ctrlKey ? 'queue' : 'steer')
+      : (event.metaKey || event.ctrlKey ? 'steer' : 'queue')
     void submitMessage(mode)
   }
 }
@@ -1402,6 +1514,9 @@ const {
 })
 
 onBeforeUnmount(() => {
+  voiceRun += 1
+  voiceRecorder?.cancel()
+  voiceRecorder = null
   stopSidebarResize()
   mobileMediaQuery?.removeEventListener('change', syncMobileViewport)
   if (typeof window !== 'undefined') {
@@ -1977,6 +2092,13 @@ onBeforeUnmount(() => {
                           :title="m.steerError"
                           class="material-symbols-outlined bt-steer-error text-rose-500"
                         >error</span>
+                        <span
+                          v-if="m.steerPending && !m.steerError"
+                          role="img"
+                          aria-label="正在插队等待响应"
+                          title="正在插队等待响应"
+                          class="material-symbols-outlined bt-steer-loading text-studio-accent motion-safe:animate-spin"
+                        >progress_activity</span>
                         <div class="bt-ubody">
                         <span v-if="m.mentions?.length" class="dsb-mention-tags">
                           <span
@@ -2102,6 +2224,11 @@ onBeforeUnmount(() => {
                             {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
                           </span>
                         </button>
+                        <MessageTtsButton
+                          v-if="m.text.trim()"
+                          :message-key="`main-tts:${m.id}`"
+                          :text="m.text"
+                        />
                       </div>
                     </div>
                   </div>
@@ -2179,6 +2306,13 @@ onBeforeUnmount(() => {
                             :title="m.steerError"
                             class="material-symbols-outlined bt-steer-error text-rose-500"
                           >error</span>
+                          <span
+                            v-if="m.steerPending && !m.steerError"
+                            role="img"
+                            aria-label="正在插队等待响应"
+                            title="正在插队等待响应"
+                            class="material-symbols-outlined bt-steer-loading text-studio-accent motion-safe:animate-spin"
+                          >progress_activity</span>
                           <div class="bt-ubody">
                           <ChatImageGallery
                             v-if="m.attachments?.some(a => a.kind === 'image')"
@@ -2325,6 +2459,11 @@ onBeforeUnmount(() => {
                               {{ copiedMessageKey === m.id ? 'check' : 'content_copy' }}
                             </span>
                           </button>
+                          <MessageTtsButton
+                            v-if="m.textParts.length > 0"
+                            :message-key="`joined-tts:${m.id}`"
+                            :text="m.textParts.join('\n\n')"
+                          />
                         </div>
                       </div>
                     </div>
@@ -2392,8 +2531,9 @@ onBeforeUnmount(() => {
               {{ store.nativeChat.actionNotice || store.nativeChat.syncNotice }}
               <button v-if="store.nativeChat.syncNotice" type="button" class="mobile-tap px-2 text-studio-accent" @click="store.nativeChat.retryConnection()">重新连接</button>
             </p>
-            <p v-if="removeError || attachmentError || modelError || (selectedBotKey === 'main' && legacyMainChat && store.maisBotModelError)" class="dsb-composer-error">
-              {{ removeError || attachmentError || modelError || (selectedBotKey === 'main' && legacyMainChat ? store.maisBotModelError : '') }}
+            <p v-if="removeError || attachmentError || modelError || voiceError || (selectedBotKey === 'main' && legacyMainChat && store.maisBotModelError)" class="dsb-composer-error">
+              {{ removeError || attachmentError || modelError || voiceError || (selectedBotKey === 'main' && legacyMainChat ? store.maisBotModelError : '') }}
+              <button v-if="voiceError" type="button" class="ml-2 underline" @click="voiceError = ''">关闭</button>
             </p>
 
             <MaisGoalBar
@@ -2538,22 +2678,7 @@ onBeforeUnmount(() => {
                   <input ref="fileInputEl" type="file" multiple class="hidden" @change="handlePickedFiles(($event.target as HTMLInputElement).files); ($event.target as HTMLInputElement).value = ''" />
                 </div>
 
-                <div class="dsb-composer-input">
-                  <textarea
-                    ref="composerEl"
-                    v-model="draftText"
-                    rows="1"
-                    :disabled="!canSendToCurrent"
-                    :placeholder="!canSendToCurrent
-                      ? '当前不可发送'
-                      : supportsQueueWhileRunning
-                        ? '输入消息，将默认排队发送（在上方点击“引导”可插话）…'
-                        : `给 ${currentBotName} 发消息`"
-                    @keydown="handleComposerKeydown"
-                  />
-                </div>
-
-                <div class="dsb-composer-trailing hidden md:flex">
+                <div class="dsb-composer-models-left hidden md:flex items-end gap-1.5 shrink-0">
                   <StudioSelect
                     v-if="selectedBotKey === 'main' && legacyMainChat && (store.currentUser || store.maisBotModelConfig)"
                     key="desktop-main-model"
@@ -2561,7 +2686,7 @@ onBeforeUnmount(() => {
                     variant="icon"
                     icon="auto_awesome"
                     placement="top"
-                    align="right"
+                    align="left"
                     menu-min-width-class="min-w-[17rem] max-w-[20rem]"
                     trigger-class="dsb-model-btn"
                     :title="mainModelButtonTitle"
@@ -2607,7 +2732,7 @@ onBeforeUnmount(() => {
                     variant="icon"
                     icon="auto_awesome"
                     placement="top"
-                    align="right"
+                    align="left"
                     menu-min-width-class="min-w-[17rem] max-w-[20rem]"
                     trigger-class="dsb-model-btn"
                     :model-value="nativeMainCurrentModelValue"
@@ -2658,7 +2783,7 @@ onBeforeUnmount(() => {
                     variant="icon"
                     icon="auto_awesome"
                     placement="top"
-                    align="right"
+                    align="left"
                     menu-min-width-class="min-w-[17rem] max-w-[20rem]"
                     trigger-class="dsb-model-btn"
                     :accent-color="activeJoinedBot.botColor"
@@ -2691,12 +2816,45 @@ onBeforeUnmount(() => {
                       </p>
                     </template>
                   </StudioSelect>
+                </div>
+
+                <div class="dsb-composer-input">
+                  <textarea
+                    ref="composerEl"
+                    v-model="draftText"
+                    rows="1"
+                    :disabled="!canSendToCurrent"
+                    :placeholder="!canSendToCurrent
+                      ? '当前不可发送'
+                      : selectedBotKey === 'main' && isCurrentRunning
+                        ? '输入消息，默认插话发送（⌘/Ctrl+Enter 排队发送）…'
+                        : supportsQueueWhileRunning
+                          ? '输入消息，将默认排队发送（在上方点击“引导”可插话）…'
+                          : `给 ${currentBotName} 发消息`"
+                    @keydown="handleComposerKeydown"
+                  />
+                </div>
+
+                <div class="dsb-composer-trailing hidden md:flex">
+                  <button
+                    type="button"
+                    class="dsb-voice-btn"
+                    :class="{ 'dsb-voice-btn--recording': voiceState === 'recording' }"
+                    :aria-label="voiceButtonLabel"
+                    :title="voiceButtonLabel"
+                    :disabled="voiceState === 'starting' || voiceState === 'transcribing'"
+                    data-voice-input-btn
+                    @click="toggleVoiceInput"
+                  >
+                    <span v-if="voiceState === 'recording'" aria-hidden="true" class="dsb-voice-wave"><i></i><i></i><i></i><i></i></span>
+                    <span v-else aria-hidden="true" class="material-symbols-outlined ui-icon-sm" :class="{ 'motion-safe:animate-spin': voiceState === 'starting' || voiceState === 'transcribing' }">{{ voiceButtonIcon }}</span>
+                  </button>
                   <button
                     v-if="isCurrentRunning && !draftText.trim() && attachments.length === 0"
                     type="button"
                     class="dsb-stop"
                     aria-label="停止响应"
-                     :disabled="selectedBotKey === 'main' && nativeMainChat && (store.nativeChat.cancelling || store.nativeChat.cancelRequested)"
+                    :disabled="selectedBotKey === 'main' && nativeMainChat && (store.nativeChat.cancelling || store.nativeChat.cancelRequested)"
                     @click="submitMessage()"
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">stop</span>
@@ -2705,8 +2863,8 @@ onBeforeUnmount(() => {
                     v-else
                     type="button"
                     class="dsb-send"
-                    :aria-label="supportsQueueWhileRunning ? '排队发送' : '发送消息'"
-                    :title="supportsQueueWhileRunning ? '排队发送' : '发送消息'"
+                    :aria-label="sendButtonLabel"
+                    :title="sendButtonLabel"
                     :disabled="!canSendToCurrent || (!draftText.trim() && attachments.length === 0)"
                     @click="submitMessage()"
                   >
@@ -2730,9 +2888,6 @@ onBeforeUnmount(() => {
                   >
                     <span aria-hidden="true" class="material-symbols-outlined ui-icon-sm">add</span>
                   </button>
-                </div>
-
-                <div class="ml-auto flex shrink-0 items-center gap-2">
                   <StudioSelect
                     v-if="selectedBotKey === 'main' && legacyMainChat && (store.currentUser || store.maisBotModelConfig)"
                     key="mobile-main-model"
@@ -2857,6 +3012,23 @@ onBeforeUnmount(() => {
                       </p>
                     </template>
                   </StudioSelect>
+                </div>
+
+                <div class="ml-auto flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    class="dsb-voice-btn dsb-voice-btn--mobile"
+                    :class="{ 'dsb-voice-btn--recording': voiceState === 'recording' }"
+                    :aria-label="voiceButtonLabel"
+                    :title="voiceButtonLabel"
+                    :disabled="voiceState === 'starting' || voiceState === 'transcribing'"
+                    data-voice-input-btn
+                    @mousedown.prevent
+                    @click="toggleVoiceInput"
+                  >
+                    <span v-if="voiceState === 'recording'" aria-hidden="true" class="dsb-voice-wave"><i></i><i></i><i></i><i></i></span>
+                    <span v-else aria-hidden="true" class="material-symbols-outlined ui-icon-sm" :class="{ 'motion-safe:animate-spin': voiceState === 'starting' || voiceState === 'transcribing' }">{{ voiceButtonIcon }}</span>
+                  </button>
                   <button
                     v-if="isCurrentRunning && !draftText.trim() && attachments.length === 0"
                     type="button"
@@ -2870,7 +3042,7 @@ onBeforeUnmount(() => {
                     v-else
                     type="button"
                     class="dsb-send dsb-send--mobile"
-                    :aria-label="supportsQueueWhileRunning ? '排队发送' : '发送消息'"
+                    :aria-label="sendButtonLabel"
                     :disabled="!canSendToCurrent || (!draftText.trim() && attachments.length === 0)"
                     @click="submitMessage()"
                   >
@@ -4293,6 +4465,11 @@ onBeforeUnmount(() => {
   color: #f43f5e;
 }
 
+.bt-steer-loading {
+  flex-shrink: 0;
+  font-size: 20px;
+}
+
 .bt-ubody {
   max-width: 100%;
   width: fit-content;
@@ -4826,6 +5003,75 @@ onBeforeUnmount(() => {
 .dsb-plus-btn:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+.dsb-voice-btn {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--bt-hover);
+  color: var(--bt-ink-2);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.dsb-voice-btn:hover:not(:disabled) {
+  background: var(--bt-active);
+  color: var(--bt-ink);
+}
+
+.dsb-voice-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.dsb-voice-btn--recording {
+  background: rgba(244, 63, 94, 0.16);
+  color: #f43f5e;
+  animation: voice-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes voice-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.35); }
+  50% { box-shadow: 0 0 0 5px rgba(244, 63, 94, 0); }
+}
+
+.dsb-voice-wave {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2.5px;
+  width: 20px;
+  height: 18px;
+}
+
+.dsb-voice-wave > i {
+  display: block;
+  width: 2.5px;
+  height: 14px;
+  border-radius: 999px;
+  background: currentColor;
+  transform-origin: center;
+  animation: dsb-voice-wave 0.9s ease-in-out infinite;
+}
+
+.dsb-voice-wave > i:nth-child(1) { animation-delay: -0.45s; }
+.dsb-voice-wave > i:nth-child(2) { animation-delay: -0.15s; }
+.dsb-voice-wave > i:nth-child(3) { animation-delay: -0.6s; }
+.dsb-voice-wave > i:nth-child(4) { animation-delay: -0.3s; }
+
+@keyframes dsb-voice-wave {
+  0%, 100% { transform: scaleY(0.3); }
+  50% { transform: scaleY(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dsb-voice-wave > i,
+  .dsb-voice-btn--recording {
+    animation: none;
+  }
 }
 
 .dsb-cmenu {
@@ -5380,6 +5626,7 @@ onBeforeUnmount(() => {
 
   .dsb-plus-btn--mobile,
   .dsb-send--mobile,
+  .dsb-voice-btn--mobile,
   :deep(.dsb-model-btn--mobile) {
     width: 36px;
     height: 36px;

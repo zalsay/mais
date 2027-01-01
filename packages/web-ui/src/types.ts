@@ -44,6 +44,7 @@ export interface ChatTimelineNode {
   readonly turnEnded?: boolean
   readonly isSteer?: boolean
   readonly steerError?: string
+  readonly steerPending?: boolean
   readonly noticeKind?: 'error' | 'max-tokens' | 'compaction'
   readonly questionReply?: {
     readonly callId?: string
@@ -204,6 +205,7 @@ export interface CoordinatorMessage {
   readonly time: number
   readonly isSteer?: boolean
   readonly steerError?: string
+  readonly steerPending?: boolean
 }
 
 export interface PublicUserView {
