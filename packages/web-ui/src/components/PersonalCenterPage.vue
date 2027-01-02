@@ -14,6 +14,12 @@ import MaisBotModelSettings from './MaisBotModelSettings.vue'
 import MaisSpeechSettings from './MaisSpeechSettings.vue'
 import ServerManagePanel from './ServerManagePanel.vue'
 import StudioSelect, { type StudioSelectOption } from './StudioSelect.vue'
+import {
+  CENTER_SECTION_IDS,
+  loadMobileCenterSection,
+  matchesMobileLayout,
+  saveMobileCenterSection,
+} from '../utils/mobileLastPage.js'
 
 const uiFontSelectOptions: ReadonlyArray<StudioSelectOption> = UI_FONT_OPTIONS.map(f => ({ value: f.value, label: f.label }))
 const codeFontSelectOptions: ReadonlyArray<StudioSelectOption> = CODE_FONT_OPTIONS.map(f => ({ value: f.value, label: f.label }))
@@ -37,7 +43,12 @@ const store = useHubStore()
 const { settings, resetTypography, resetEditingTheme, resetAllAppearance } = useAppearanceSettings()
 
 type CenterSection = 'appearance' | 'mais-bot' | 'speech' | 'servers' | 'add-node' | 'connection' | 'external-api' | 'security' | 'users'
-const activeSection = ref<CenterSection>('appearance')
+const initialMobileSection = matchesMobileLayout() ? loadMobileCenterSection() : null
+const activeSection = ref<CenterSection>(
+  initialMobileSection && (CENTER_SECTION_IDS as readonly string[]).includes(initialMobileSection)
+    ? initialMobileSection as CenterSection
+    : 'appearance',
+)
 const localMobileSubOpen = ref(false)
 const mobileDetailOpen = computed({
   get: () => props.mobileSubOpen || localMobileSubOpen.value,
@@ -128,6 +139,7 @@ watch(activeSection, (section) => {
   if (section === 'users' && store.currentUser?.role === 'admin') {
     void store.fetchUsersList().catch(() => undefined)
   }
+  if (matchesMobileLayout()) saveMobileCenterSection(section)
 })
 
 const activeResolvedTheme = computed(() =>
@@ -265,9 +277,9 @@ async function handleLogout(): Promise<void> {
         <div class="mobile-topbar__side mobile-topbar__side--right" />
       </header>
 
-      <div class="mobile-scroll-hidden flex-1 overflow-y-auto overscroll-contain px-4 pb-6 pt-2 flex flex-col gap-4">
+      <div class="mobile-scroll-hidden flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-4 pb-6 pt-2">
         <!-- MobileAccountSummary-style Card -->
-        <section aria-label="账户概览" class="rounded-2xl border border-studio-border bg-studio-panel/85 p-4 flex flex-col gap-3.5">
+        <section aria-label="账户概览" class="flex shrink-0 flex-col gap-3.5 rounded-2xl border border-studio-border bg-studio-panel/85 p-4">
           <div class="flex items-center gap-3">
             <div class="flex size-12 shrink-0 items-center justify-center rounded-full bg-studio-accent-soft border border-studio-accent/30 text-base font-semibold text-studio-accent">
               {{ (store.currentUser?.displayName || store.currentUser?.username || 'M').slice(0, 1).toUpperCase() }}
@@ -300,7 +312,7 @@ async function handleLogout(): Promise<void> {
         </section>
 
         <!-- Grouped Settings List -->
-        <section aria-label="设置项" class="rounded-2xl border border-studio-border bg-studio-panel/80 divide-y divide-studio-border/60 overflow-hidden">
+        <section aria-label="设置项" class="shrink-0 divide-y divide-studio-border/60 overflow-hidden rounded-2xl border border-studio-border bg-studio-panel/80">
           <button
             v-for="item in navItems"
             :key="item.id"
@@ -322,7 +334,7 @@ async function handleLogout(): Promise<void> {
         <button
           v-if="store.currentUser"
           type="button"
-          class="min-h-[48px] w-full rounded-2xl border border-rose-500/35 bg-rose-500/10 text-sm font-medium text-rose-300 active:opacity-80"
+          class="min-h-[48px] w-full shrink-0 rounded-2xl border border-rose-500/35 bg-rose-500/10 text-sm font-medium text-rose-300 active:opacity-80"
           @click="handleLogout"
         >
           退出登录

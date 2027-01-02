@@ -14,12 +14,20 @@ import SessionChatView from './components/SessionChatView.vue'
 import TopHeader from './components/TopHeader.vue'
 import { useHubStore } from './stores/hubStore.js'
 import { getKeyboardViewportHeight, isEditableTarget, isMobileKeyboardVisible } from './utils/responsive.js'
+import {
+  loadMobileLastPage,
+  matchesMobileLayout,
+  saveMobileLastPage,
+  type MobileLastPageState,
+  type MobilePageTab,
+} from './utils/mobileLastPage.js'
 
 const store = useHubStore()
 const leftPanelRef = ref<InstanceType<typeof LeftCoordinatorPanel> | null>(null)
 const coordinatorOpen = ref(false)
 const botRosterMobileOpen = ref(false)
 const botDetailsMobileOpen = ref(false)
+const initialMobilePage = matchesMobileLayout() ? loadMobileLastPage() : null
 const personalCenterSubOpen = ref(false)
 const isDesktop = ref(true)
 const keyboardHeight = ref<number>()
@@ -33,6 +41,14 @@ const showNewSession = ref(false)
 const newSessionServerId = ref<string | undefined>()
 const showPersonalCenter = ref(false)
 const viewMode = ref<'todos' | 'bot' | 'workspace'>('bot')
+if (initialMobilePage) {
+  if (initialMobilePage.tab === 'account') {
+    showPersonalCenter.value = true
+    personalCenterSubOpen.value = initialMobilePage.subOpen
+  } else {
+    viewMode.value = initialMobilePage.tab
+  }
+}
 const todoCount = ref(0)
 let todoCountAbort: AbortController | undefined
 
@@ -180,6 +196,57 @@ function onBreakpointChange(): void {
   syncViewport()
 }
 
+function persistMobileLastPage(): void {
+  if (!matchesMobileLayout() || store.authRequiresLogin) return
+  const tab: MobilePageTab = showPersonalCenter.value ? 'account' : viewMode.value
+  const active = store.activeSession
+  saveMobileLastPage({
+    tab,
+    groupId: store.groupChat?.activeGroupId ?? null,
+    session: active ? { serverId: active.serverId, sessionId: active.sessionId } : null,
+    subOpen: personalCenterSubOpen.value,
+    username: store.currentUser?.username ?? null,
+  })
+}
+
+function onVisibilityPersist(): void {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') persistMobileLastPage()
+}
+
+async function applyInitialMobilePage(saved: MobileLastPageState): Promise<void> {
+  if (saved.groupId) {
+    store.groupChat.activeGroupId = saved.groupId
+  } else if (store.groupChat.activeGroupId) {
+    store.groupChat.closeGroup()
+  }
+
+  if (saved.tab === 'workspace' && saved.session) {
+    await store.openSession(saved.session.serverId, saved.session.sessionId)
+  }
+}
+
+async function connectAndRestoreInitialMobilePage(): Promise<void> {
+  await store.connectHub()
+  if (!initialMobilePage || isDesktop.value || store.authRequiresLogin) return
+
+  if (store.currentUser && initialMobilePage.username !== (store.currentUser?.username ?? null)) {
+    viewMode.value = 'bot'
+    showPersonalCenter.value = false
+    personalCenterSubOpen.value = false
+    store.groupChat.closeGroup()
+    return
+  }
+  if (!store.hubConnected) {
+    const stop = watch(() => store.hubConnected, (connected) => {
+      if (!connected) return
+      stop()
+      void applyInitialMobilePage(initialMobilePage)
+    })
+    return
+  }
+  await applyInitialMobilePage(initialMobilePage)
+}
+
 watch(() => store.authRequiresLogin, (required) => {
   if (required) {
     closeCoordinator(false)
@@ -202,9 +269,25 @@ function handleKeydown(e: KeyboardEvent): void {
   }
 }
 
+watch(
+  [
+    viewMode,
+    showPersonalCenter,
+    personalCenterSubOpen,
+    () => store.groupChat?.activeGroupId,
+    () => store.activeSession?.serverId,
+    () => store.activeSession?.sessionId,
+    () => store.currentUser?.username,
+    () => store.authRequiresLogin,
+  ],
+  persistMobileLastPage,
+)
+
 onMounted(() => {
-  void store.connectHub()
+  void connectAndRestoreInitialMobilePage()
   window.addEventListener('keydown', handleKeydown)
+  window.addEventListener('pagehide', persistMobileLastPage)
+  document.addEventListener('visibilitychange', onVisibilityPersist)
   desktopMedia = window.matchMedia('(min-width: 48rem)')
   isDesktop.value = desktopMedia.matches
   desktopMedia.addEventListener('change', onBreakpointChange)
@@ -217,6 +300,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
+  window.removeEventListener('pagehide', persistMobileLastPage)
+  document.removeEventListener('visibilitychange', onVisibilityPersist)
   todoCountAbort?.abort()
   todoCountAbort = undefined
   desktopMedia?.removeEventListener('change', onBreakpointChange)

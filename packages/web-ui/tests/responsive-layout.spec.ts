@@ -57,5 +57,7 @@ describe('cc-sandbox mobile dedicated shell & swipe contracts', () => {
     expect(botView).toMatch(/@media \(max-width: 767px\)[\s\S]*\.dsb-composer-tools[\s\S]*\.dsb-composer-trailing\s*\{\s*display:\s*none;/)
     expect(select).toContain('mobile-bottom-sheet')
     expect(account).toContain('aria-label="账户概览"')
+    expect(account).toMatch(/<section aria-label="设置项" class="[^"]*\bshrink-0\b[^"]*"/)
+    expect(account).toMatch(/<section aria-label="账户概览" class="[^"]*\bshrink-0\b[^"]*"/)
   })
 })
